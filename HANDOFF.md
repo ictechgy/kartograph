@@ -56,9 +56,9 @@ PR #230(round 5)은 `main`에 squash 머지됐다(8301442). 이 브랜치는 그
   - 수정(`KotlinTypeAnnotationEdges`, `KotlinMetadataEnricher`가 부른다): metadata 타입을 걸어 class의 상위 타입·타입 매개변수 상한은 그 class,
     함수의 상한·receiver·context 매개변수·매개변수(vararg 원소)·반환은 그 method, 생성자 매개변수는 그 생성자, property의 타입·receiver·context
     매개변수·상한·직접 작성한 setter 매개변수는 이 class의 getter·setter·backing field에서 어노테이션 class로 ANNOTATION, 값의 class(`KClass`·enum·
-    중첩 어노테이션, 배열 안 포함)로 REFERENCE를 `kotlinMetadata` 출처로 낸다. 타입 인자와 inner class 타입의 바깥 타입(`outerType`)을 재귀
-    없이 걷는다. typealias 약어(`abbreviatedType`)와 flexible 상한은 걷지 않는다(kotlinc 2.4.21은 쓰는 자리 어노테이션을 펼친 타입·하한에도
-    적는다. 표본 p1·k5 확인). 타입 매개변수 어노테이션은 kotlinc가 class 파일(property는 getter)에도 남겨 걷지 않는다. value class 내부 타입은
+    중첩 어노테이션, 배열 안 포함)로 REFERENCE를 `kotlinMetadata` 출처로 낸다. 타입 인자, inner class 타입의 바깥 타입(`outerType`),
+    typealias 약어(`abbreviatedType`)를 재귀 없이 걷는다(약어는 리뷰 S1로 더했다, 아래). flexible 상한은 걷지 않는다(표본 k7·k8에서 Java
+    선언의 어노테이션은 두 경계에 함께 적혔다. 상한에만 있는 입력은 확인하지 못했다). 타입 매개변수 어노테이션은 kotlinc가 class 파일(property는 getter)에도 남겨 걷지 않는다. value class 내부 타입은
     class에서 잇지 않는다(그 property·생성자가 같은 타입을 가진다. class에서 이으면 round 5 nit 1처럼 class만 도달해도 숨는다). 같은 정점에서
     같은 대상·종류의 class 파일 간선이 이미 있으면 더하지 않고, 정점·대상·종류마다 한 번(weight 1)이다. 정점 `annotations` 목록에는 더하지
     않는다. compiler가 타입 성질을 적는 `kotlin/ExtensionFunctionType`·`ParameterName`·`ContextFunctionTypeParams`와 class가 없는 내부 표시
@@ -79,7 +79,8 @@ PR #230(round 5)은 `main`에 squash 머지됐다(8301442). 이 브랜치는 그
     이제 metadata 간선으로 도달). 변이 24개를 모두 잡는다: 수정 전체 제거(5개 실패), compiler 표시 필터·`EnhancedNullability` 항목·`kotlin/` 값
     건너뛰기·class 파일 중복 건너뛰기·타입 인자·바깥 타입·생성자·property·setter 매개변수·상위 타입·값 종류 5가지·상한·`toJvmInternalName`·
     context 매개변수·vararg·receiver·반환·중복 제거·class 밖 property 정점 거르기. `EnhancedNullability`·context 매개변수 변이는 env-gated
-    테스트만 잡는다(CI에는 변수가 없어 skip, 로컬 실행). `ArrayKClassValue` 가지는 kotlinc 2.4.21 표본에서 만들지 못해 변이하지 않았다.
+    테스트만 잡는다(CI에는 변수가 없어 skip, 로컬 실행). 처음 기록한 "`ArrayKClassValue` 가지는 kotlinc 2.4.21 표본에서 만들지 못했다"는
+    틀렸다(`Array<T>::class` 값이 만든다. 리뷰 S2, 아래에서 테스트를 더했다).
   - index-cost: kartograph 자신의 class에는 metadata 타입 어노테이션이 `ExtensionFunctionType` 6·`ParameterName` 3뿐이다(모두 거른다).
     gradle-plugin은 AGP가 없어 build할 수 없어, AGP를 import하지 않는 30개 파일을 Gradle 9.8.2 API와 작은 stub 2개(`AndroidCompilerInputs`·
     `AndroidTasks`)로 kotlinc compile해 metadata를 덤프했다: `EnhancedNullability` 2개(거른다)뿐이다. AGP를 import하는 4개 파일의 추론 타입
@@ -101,6 +102,31 @@ PR #230(round 5)은 `main`에 squash 머지됐다(8301442). 이 브랜치는 그
     시간: 이 환경은 부하 10~25에서 ABBA 측정이 크게 흔들렸다(자기 분석 `dead` wall 4.2~9.9초). `IndexCostProbe dead` 8라운드의 parse 단계(이 수정이
     도는 곳) 중앙값은 base 2,281ms·head 2,273ms였다. performance·index-cost 판정은 CI가 근거다.
   - CI만: `:gradle-plugin`·6개 root smoke gate·Android fixture·koverVerify(AGP 필요), performance·index-cost.
+- **독립 리뷰(PR #231, head 5a946ec) 반영**: blocker 없음(소유 정점·값·compiler 표시 필터·결정성 확인, 거짓 간선과 숨은 미사용 class 없음).
+  should-fix 2건·nit 3건을 리뷰어 표본(r1–r5·j1, kotlinc 2.4.21)으로 재현한 뒤 고쳤다.
+  - S1: `typealias Id<T> = String`·`typealias Fn<T> = () -> Unit`을 `Id<@Phantom Int>`·`Fn<@OnPhantomFunType Int>`로 쓰면 어노테이션이 metadata
+    약어(`abbreviatedType`)의 타입 인자에만 있다(펼친 타입에 T가 없다). 5a946ec는 약어를 걷지 않아 r1에서 둘 다 보고됐고, "kotlinc가 펼친 타입에도
+    적는다"는 KDoc·HANDOFF·PR 설명이 이 모양에서 틀렸다. 이제 약어도 걷는다(쓴 그대로의 타입이고 중복 제거로 weight는 1이다). fixture에
+    `Ignoring<@OnAbbreviationOnly Int>`를 더했다(약어 걷기를 빼면 `abbreviated -> OnAbbreviationOnly`에서 실패).
+  - S2: `Array<ArrTarget>::class` 값은 `ArrayKClassValue`를 만든다. `WithValues`에 `Array<ArrayTypeValueOnly>::class`를 더했다(그 가지를 빼면
+    `annotation value ArrayTypeValueOnly`에서 실패).
+  - N1: PR 본문의 정책 문장을 고쳤다. 새로 도달하는 것은 metadata의 실제 사용으로 도달하는 어노테이션·값 class와, 그로부터 전이적으로 보존되는
+    것(meta-어노테이션, 값 class의 상위 타입, 바깥 class 등)이다. "base에 없던 보고가 없다"는 `dead`에만 맞다. 새 간선은 package 의존이기도
+    해서 타입에만 쓴 어노테이션으로 두 package가 서로 의존하면 `cycles --strict`가 새 cycle을 보고해 1로 끝날 수 있다(r5 `r5.a -> r5.b -> r5.a`).
+    Java 선언에서 추론한 타입은 Kotlin 소스가 이름을 쓰지 않은 package 의존을 더할 수 있다. CHANGELOG 호환성 문장에 둘 다 적었다.
+  - N2: CHANGELOG의 stub 출처에 Kotlin 코드가 직접 쓴 외부 TYPE 어노테이션(`@JvmSuppressWildcards`·`@UnsafeVariance`·Compose
+    `@Composable () -> Unit`)을 더했다(KGP 새 stub 6개 중 `JvmWildcard`·`JvmSuppressWildcards`·`NoInfer`가 이 경우다).
+  - N3: `collect`는 어노테이션을 먼저 모으고, 없으면 정점 ID를 만들거나 class 파일 간선 집합을 찾지 않는다(출력 불변).
+  - 검증(리뷰 반영 head): 리뷰어 표본 r1은 5a946ec 대비 `Phantom`·`OnPhantomFunType`만 사라지고(남는 `StarArg`는 어디에도 안 씀), r2·r3은
+    5a946ec와 같다. r5 `cycles --strict`는 base 0 → head 1(`r5.a -> r5.b -> r5.a`, 위 N1). 내 표본 k1–k3·k10(세 mode)·k11은 base에 없던 보고가
+    없고 수가 이전과 같다. stub 모드에서 새 정점은 r3의 `java/lang/Integer`(사용자가 쓴 `java.lang.Integer::class` 값)뿐이고 compiler 표시·`kotlin/`
+    값 stub은 없다. 새 테스트의 변이: 약어 걷기 제거·`ArrayKClassValue` 가지 제거가 각각 실패하고, 재구성한 `collect`에 다시 건 변이 12개(수정 전체·
+    중복 건너뛰기·생성자·property·setter 매개변수·상위 타입·상한·context 매개변수·receiver·반환·중복 제거·class 밖 property 정점)도 모두 잡힌다.
+    `:core`·`:index`·`:analysis`·`:export`·`:cli` test 실패 0(index 1063, env-gated 포함), `:cli:installDist`, `verify-cli-contract.sh`(`통과`)·
+    `verify-agent-surface.sh`(`Agent surface verified`). 자기 분석 5개 root는 base와 dead·private dead·cycles·rules·metrics·graph JSON·stub graph
+    JSON이 바이트 동일하다. `IndexEquivalenceProbe`(5개 root + gradle-plugin 대리 class 139개)의 raw payload 1,515개와 graph가 base와 같다.
+    실제 라이브러리 일곱 개의 graph·stub graph·dead는 5a946ec 때 수치와 같다(약어 걷기가 더한 간선 없음). stdlib `kotlin.collections.**` keep은
+    2072/212 그대로다.
 
 ### 2026-11-25 브랜치 `ccr-37904670-hxdjsx`(eaeffec 기준, round 5)
 
