@@ -50,6 +50,13 @@ internal annotation class OnSetterParameter
 @Target(AnnotationTarget.TYPE)
 internal annotation class InAlias
 
+/**
+ * 타입 인자를 버리는 typealias를 쓴 자리의 타입 인자에만 쓰는 타입 어노테이션이다. 펼친 타입(`String`)에는 없고 metadata의 약어
+ * (`abbreviatedType`) 타입 인자에만 남는다.
+ */
+@Target(AnnotationTarget.TYPE)
+internal annotation class OnAbbreviationOnly
+
 /** 아무도 쓰지 않는 typealias 선언에만 쓰는 타입 어노테이션이다. 보고돼야 한다. */
 @Target(AnnotationTarget.TYPE)
 internal annotation class InUnusedAlias
@@ -76,7 +83,9 @@ internal annotation class OnFunctionAndType
 
 /** 값으로 class·enum·중첩 어노테이션·class 배열을 가진 타입 어노테이션이다. */
 @Target(AnnotationTarget.TYPE)
-internal annotation class WithValues(val type: KClass<*>, val mode: ValueMode, val nested: NestedValue, val types: Array<KClass<*>>)
+internal annotation class WithValues(
+    val type: KClass<*>, val mode: ValueMode, val nested: NestedValue, val types: Array<KClass<*>>, val arrayType: KClass<*>,
+)
 
 /** [WithValues]의 값으로만 쓰는 중첩 어노테이션이다. */
 internal annotation class NestedValue(val type: KClass<*>)
@@ -93,6 +102,9 @@ internal class NestedValueOnly
 /** [WithValues]의 class 배열 값으로만 쓰는 class다. */
 internal class ArrayValueOnly
 
+/** [WithValues]의 배열 class 값(`Array<ArrayTypeValueOnly>::class`, metadata의 `ArrayKClassValue`)으로만 쓰는 class다. */
+internal class ArrayTypeValueOnly
+
 /** 중첩 어노테이션 class를 가진 바깥 class다. metadata는 중첩 class 이름을 `Container.Inner`로 적는다. */
 internal class Container {
     /** 중첩 class인 타입 어노테이션이다. */
@@ -108,6 +120,9 @@ internal class Generic<T> {
 
 /** 선언에 타입 어노테이션을 붙인 함수 타입 별칭이다. */
 internal typealias Callback = @InAlias (Int) -> Unit
+
+/** 타입 인자를 쓰지 않는 별칭이다. */
+internal typealias Ignoring<T> = String
 
 /** 아무도 쓰지 않는 함수 타입 별칭이다. */
 internal typealias UnusedCallback = @InUnusedAlias (Int) -> Unit
@@ -156,8 +171,13 @@ internal class MetadataTypeHolder(val size: @OnConstructorParameter Int) {
     fun outer(value: Generic<@OnOuterTypeArgument String>.Inner): Int = value.hashCode()
 
     /** 값을 가진 타입 어노테이션을 쓴다. `Int::class`는 metadata에 `kotlin/Int`로 적힌다. */
-    fun valued(value: @WithValues(ValueOnly::class, ValueMode.FIRST, NestedValue(NestedValueOnly::class), [ArrayValueOnly::class, Int::class]) String): String =
-        value
+    fun valued(
+        value: @WithValues(ValueOnly::class, ValueMode.FIRST, NestedValue(NestedValueOnly::class), [ArrayValueOnly::class, Int::class],
+            Array<ArrayTypeValueOnly>::class) String,
+    ): String = value
+
+    /** 타입 인자를 버리는 별칭의 타입 인자에 어노테이션을 둔다. */
+    fun abbreviated(value: Ignoring<@OnAbbreviationOnly Int>): String = value
 
     /** 선언 어노테이션과 매개변수 타입 어노테이션으로 같은 class를 쓴다. */
     @OnFunctionAndType
@@ -184,6 +204,6 @@ internal fun useMetadataTypeAnnotations(holder: MetadataTypeHolder): Int {
     holder.label = holder.label + holder.describe<Any>("v", 1, names = listOf("n"))
     holder.register({}, {}, {}, {})
     holder.tagged = "t"
-    return holder.size + holder.callTwice().length + holder.nested(1) + holder.outer(Generic<String>().Inner()) + holder.valued("w").length + holder.both(2) + holder.body("b") +
+    return holder.size + holder.callTwice().length + holder.nested(1) + holder.outer(Generic<String>().Inner()) + holder.valued("w").length + holder.abbreviated("x").length + holder.both(2) + holder.body("b") +
         Boxed().hashCode()
 }

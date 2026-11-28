@@ -94,22 +94,26 @@
   타입(`KmType.annotations`, kotlin-reflect의 `KType.annotations`가 읽는 곳)에만 기록한다. 이제 그 타입을 걸어 class의 상위 타입·타입
   매개변수 상한은 그 class에서, 함수의 타입 매개변수 상한·receiver·context 매개변수·매개변수(vararg 원소)·반환은 그 method에서, 생성자
   매개변수는 그 생성자에서, property의 타입·receiver·context 매개변수·타입 매개변수 상한·직접 작성한 setter 매개변수는 그 property의
-  getter·setter·backing field에서 어노테이션 class로 ANNOTATION 간선을, 어노테이션 값의 class(`KClass`·enum·중첩 어노테이션)로 REFERENCE
-  간선을 `kotlinMetadata` 출처로 잇는다(타입 인자와 inner class 타입의 바깥 타입 안의 것 포함). typealias를 쓰는 자리는 kotlinc가
-  typealias 선언의 어노테이션을 펼친 타입에 함께 적어 도달한다. 같은 정점에서 같은 class로 가는 class 파일 간선이 이미 있으면
-  (`-Xemit-jvm-type-annotations`, 같은 어노테이션의 선언 사용) 더하지 않고, 한 선언에 여러 번 나와도 이 간선은 정점·대상마다
-  하나(weight 1)다(같은 property 정점의 property 대상 어노테이션 간선과 겹치면 합쳐져 weight가 는다). 정점의 `annotations` 목록에는 더하지 않는다.
-  compiler가 함수 타입 문법을 적는 `kotlin/ExtensionFunctionType`·`kotlin/ParameterName`·`kotlin/ContextFunctionTypeParams`와 class가
-  없는 compiler 내부 표시 `kotlin/jvm/internal/EnhancedNullability`·`EnhancedMutability`는 잇지 않고, `kotlin` package의 class
-  값(`Int::class`가 `kotlin/Int`로 적힌다)은 REFERENCE를 내지 않는다. 보존이 넓어지는 방향이라 일부 기존 class finding이 사라진다.
-  도달하지 않는 선언·쓰지 않는 typealias의 것은 계속 보고된다. graph·snapshot·query와 package·module 단위 `cycles`·`rules`·`metrics`가
-  읽는 의존 간선에 이 간선이 새로 나오고, `graph --include-external-stubs`에는 Java 선언에서 추론한 Kotlin 타입에 kotlinc가 옮겨 적는
-  외부 타입 사용 어노테이션(예: JSpecify `@Nullable`)의 stub과 간선이 더해질 수 있다(새 enum·attribute·cache 형식 변경은 없다). 남는
-  경계: inline 함수(호출이 펼쳐져 정점이 도달하지 않는다, 선언 어노테이션과 같다), property 정점이 그 class에 없는 경우(field가 바깥
-  class에 있고 accessor가 없는 companion property, field가 facade에 있는 multi-file `const val`), `-jvm-default=disable` interface
-  default 함수를 구현 class 타입으로 부른 경우의 것은 계속 보고될 수 있고, property 정점 하나라도 도달하면(생성자의 field 쓰기 포함)
-  읽지 않는 property의 타입 어노테이션도 도달한다. 함수 본문 위치(지역 변수·cast·lambda 매개변수)의 것은 metadata에도 남지 않아 여전히
-  복원할 수 없다([LIMITATIONS](docs/LIMITATIONS.md)).
+  getter·setter·backing field에서 어노테이션 class로 ANNOTATION 간선을, 어노테이션 값의 class(`KClass`·`Array<T>::class`의
+  원소·enum·중첩 어노테이션)로 REFERENCE 간선을 `kotlinMetadata` 출처로 잇는다(타입 인자, inner class 타입의 바깥 타입, typealias를 쓴
+  자리의 약어(`abbreviatedType`) 안의 것 포함. 타입 인자를 버리는 `typealias Id<T> = String`의 `Id<@A Int>`는 어노테이션이 약어에만
+  남는다). 같은 정점에서 같은 class로 가는 class 파일 간선이 이미 있으면(`-Xemit-jvm-type-annotations`, 같은 어노테이션의 선언 사용)
+  더하지 않고, 한 선언에 여러 번 나와도 이 간선은 정점·대상마다 하나(weight 1)다(같은 property 정점의 property 대상 어노테이션 간선과
+  겹치면 합쳐져 weight가 는다). 정점의 `annotations` 목록에는 더하지 않는다. compiler가 함수 타입 문법을 적는
+  `kotlin/ExtensionFunctionType`·`kotlin/ParameterName`·`kotlin/ContextFunctionTypeParams`와 class가 없는 compiler 내부 표시
+  `kotlin/jvm/internal/EnhancedNullability`·`EnhancedMutability`는 잇지 않고, `kotlin` package의 class 값(`Int::class`가 `kotlin/Int`로
+  적힌다)은 REFERENCE를 내지 않는다. 보존이 넓어지는 방향이라 일부 기존 class finding이 사라진다. 도달하지 않는 선언·쓰지 않는
+  typealias의 것은 계속 보고된다. graph·snapshot·query와 package·module 단위 `cycles`·`rules`·`metrics`가 읽는 의존 간선에 이 간선이
+  새로 나온다. 그래서 타입에만 쓴 어노테이션으로 두 package가 서로 의존하면 `cycles --strict`가 새 package cycle을 보고해 1로 끝날 수
+  있고, Java 선언에서 추론한 Kotlin 타입은 Kotlin 소스가 이름을 쓰지 않은 package로 가는 의존을 더할 수 있다.
+  `graph --include-external-stubs`에는 Kotlin 코드가 직접 쓴 외부 TYPE 어노테이션(`@JvmSuppressWildcards`·`@UnsafeVariance`·Compose
+  `@Composable () -> Unit` 등)과, Java 선언에서 추론한 Kotlin 타입에 kotlinc가 옮겨 적는 외부 타입 사용 어노테이션(예: JSpecify
+  `@Nullable`)의 stub과 간선이 더해질 수 있다(새 enum·attribute·cache 형식 변경은 없다). 남는 경계: inline 함수(호출이 펼쳐져 정점이
+  도달하지 않는다, 선언 어노테이션과 같다), property 정점이 그 class에 없는 경우(field가 바깥 class에 있고 accessor가 없는 companion
+  property, field가 facade에 있는 multi-file `const val`), `-jvm-default=disable` interface default 함수를 구현 class 타입으로 부른
+  경우의 것은 계속 보고될 수 있고, property 정점 하나라도 도달하면(생성자의 field 쓰기 포함) 읽지 않는 property의 타입 어노테이션도
+  도달한다. 함수 본문 위치(지역 변수·cast·lambda 매개변수)의 것은 metadata에도 남지 않아 여전히 복원할 수
+  없다([LIMITATIONS](docs/LIMITATIONS.md)).
 
 ### Added
 

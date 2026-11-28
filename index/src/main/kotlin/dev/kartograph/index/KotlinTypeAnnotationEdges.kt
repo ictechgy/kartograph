@@ -27,9 +27,11 @@ import kotlin.metadata.jvm.toJvmInternalName
  * 소유 정점은 class 파일 타입 어노테이션과 같다. class의 타입 매개변수 상한·상위 타입은 그 class, 함수의
  * 타입 매개변수 상한·receiver·context 매개변수·매개변수(vararg 원소 포함)·반환은 그 method, 생성자 매개변수는 그 생성자, property의
  * 타입 매개변수 상한·receiver·context 매개변수·타입·setter 매개변수는 이 class에 있는 property 정점(getter·setter·backing field)이다.
- * 타입 인자와 바깥 class 타입(`Outer<@A T>.Inner`) 안의 어노테이션도 같은 정점이 소유한다. typealias를 쓰는 자리는 kotlinc가 그 어노테이션을
- * 펼친 타입에 함께 적어 약어(`abbreviatedType`)는 걷지 않는다. flexible 타입은 하한만 걷는다. 어노테이션 class로 ANNOTATION 간선,
- * 값이 가리키는 class(`KClass`·enum·중첩 어노테이션)로 REFERENCE 간선을 `kotlinMetadata` 출처로 낸다. 같은 정점에서 같은 대상·종류로
+ * 타입 인자, 바깥 class 타입(`Outer<@A T>.Inner`), typealias를 쓴 자리의 약어(`abbreviatedType`, 쓴 그대로의 타입) 안의 어노테이션도 같은
+ * 정점이 소유한다. 약어는 펼친 타입에 없는 어노테이션을 가질 수 있다(`typealias Id<T> = String`의 `Id<@A Int>`는 `@A`가 약어의 타입
+ * 인자에만 남는다, kotlinc 2.4.21 확인). flexible 타입은 하한만 걷는다(kotlinc 2.4.21 표본에서는 Java 선언의 어노테이션이 두 경계에
+ * 함께 적혔다. 상한에만 있는 입력은 확인하지 못했다). 어노테이션 class로 ANNOTATION 간선, 값이 가리키는 class(`KClass`·
+ * `Array<T>::class`의 원소·enum·중첩 어노테이션)로 REFERENCE 간선을 `kotlinMetadata` 출처로 낸다. 같은 정점에서 같은 대상·종류로
  * class 파일 간선이 이미 있으면(`-Xemit-jvm-type-annotations`로 compile한 경우, 같은 어노테이션을 선언에도 쓴 경우) 더하지 않고, 한
  * 선언에 여러 번 나와도 간선은 하나다. 정점의 `annotations` 목록에는 더하지 않는다(JVM 선언 어노테이션 목록이다).
  *
@@ -68,29 +70,33 @@ internal object KotlinTypeAnnotationEdges {
         existing: List<GraphEdge>,
         propertyVertices: (KmProperty) -> List<NodeId>,
     ): List<GraphEdge> {
+        // 어노테이션이 없는 선언(대부분)은 정점 ID를 만들거나 class 파일 간선 집합을 찾지 않고 넘어간다.
         val collector = Collector(existing)
         if (kmClass != null) {
-            val classId = JvmNodeId.classId(owner)
-            collector.add(listOf(classId), kmClass.supertypes, kmClass.typeParameters)
+            collector.link(listOf(JvmNodeId.classId(owner)), annotationsIn(kmClass.supertypes, kmClass.typeParameters))
             kmClass.constructors.forEach { constructor ->
+                val annotations = annotationsIn(constructor.valueParameters.flatMap { listOfNotNull(it.type, it.varargElementType) }, emptyList())
+                if (annotations.isEmpty()) return@forEach
                 val signature = constructor.signature ?: return@forEach
                 val id = JvmNodeId.methodId(owner, signature.name, signature.descriptor).takeIf { it in declared } ?: return@forEach
-                collector.add(listOf(id), constructor.valueParameters.flatMap { listOfNotNull(it.type, it.varargElementType) }, emptyList())
+                collector.link(listOf(id), annotations)
             }
         }
         functions.forEach { function ->
-            val signature = function.signature ?: return@forEach
-            val id = JvmNodeId.methodId(owner, signature.name, signature.descriptor).takeIf { it in declared } ?: return@forEach
             val types = listOfNotNull(function.receiverParameterType, function.returnType) +
                 (function.contextParameters + function.valueParameters).flatMap { listOfNotNull(it.type, it.varargElementType) }
-            collector.add(listOf(id), types, function.typeParameters)
+            val annotations = annotationsIn(types, function.typeParameters)
+            if (annotations.isEmpty()) return@forEach
+            val signature = function.signature ?: return@forEach
+            val id = JvmNodeId.methodId(owner, signature.name, signature.descriptor).takeIf { it in declared } ?: return@forEach
+            collector.link(listOf(id), annotations)
         }
         properties.forEach { property ->
-            val vertices = propertyVertices(property).filter { it in declared }
-            if (vertices.isEmpty()) return@forEach
             val types = listOfNotNull(property.receiverParameterType, property.returnType, property.setterParameter?.type) +
                 property.contextParameters.map { it.type }
-            collector.add(vertices, types, property.typeParameters)
+            val annotations = annotationsIn(types, property.typeParameters)
+            if (annotations.isEmpty()) return@forEach
+            collector.link(propertyVertices(property).filter { it in declared }, annotations)
         }
         return collector.edges.toList()
     }
@@ -103,10 +109,8 @@ internal object KotlinTypeAnnotationEdges {
         /** 모은 `kotlinMetadata` 간선이다. 처음 본 순서를 지킨다. */
         val edges = LinkedHashSet<GraphEdge>()
 
-        /** [sources] 정점마다 [types]와 [typeParameters]의 상한 안의 모든 타입 어노테이션을 잇는다. */
-        fun add(sources: List<NodeId>, types: List<KmType>, typeParameters: List<KmTypeParameter>) {
-            val annotations = annotationsIn(types, typeParameters)
-            if (annotations.isEmpty()) return
+        /** [sources] 정점마다 [annotations]를 잇는다. */
+        fun link(sources: List<NodeId>, annotations: List<KmAnnotation>) {
             sources.forEach { source -> annotations.forEach { annotation -> link(source, annotation) } }
         }
 
@@ -146,7 +150,7 @@ internal object KotlinTypeAnnotationEdges {
     /** 간선 identity에서 출처를 뺀 부분이다. class 파일 간선과 겹치는지 볼 때 쓴다. */
     private data class Link(val source: NodeId, val target: NodeId, val kind: EdgeKind)
 
-    /** [types]와 [typeParameters]의 상한 안의 모든 타입 어노테이션이다. 타입 인자와 바깥 class 타입을 재귀 없이 따라간다. */
+    /** [types]와 [typeParameters]의 상한 안의 모든 타입 어노테이션이다. 타입 인자·바깥 class 타입·typealias 약어를 재귀 없이 따라간다. */
     private fun annotationsIn(types: List<KmType>, typeParameters: List<KmTypeParameter>): List<KmAnnotation> {
         val found = mutableListOf<KmAnnotation>()
         val pending = ArrayDeque(types)
@@ -156,6 +160,7 @@ internal object KotlinTypeAnnotationEdges {
             found += type.annotations
             type.arguments.forEach { argument -> argument.type?.let(pending::addLast) }
             type.outerType?.let(pending::addLast)
+            type.abbreviatedType?.let(pending::addLast)
         }
         return found
     }

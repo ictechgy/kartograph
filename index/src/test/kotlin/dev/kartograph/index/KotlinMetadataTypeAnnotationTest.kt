@@ -59,6 +59,7 @@ class KotlinMetadataTypeAnnotationTest {
             method("nested", "(I)I") to "Container\$Inner",
             method("outer", "(L$pkg/Generic\$Inner;)I") to "OnOuterTypeArgument",
             valued to "WithValues",
+            method("abbreviated", "(Ljava/lang/String;)Ljava/lang/String;") to "OnAbbreviationOnly",
         )) {
             assertEquals(1, metadataEdge(graph, source, annotation, EdgeKind.ANNOTATION)?.weight, "$source -> $annotation")
         }
@@ -66,7 +67,7 @@ class KotlinMetadataTypeAnnotationTest {
         val function1 = "Lkotlin/jvm/functions/Function1;"
         val register = method("register", "($function1$function1$function1$function1)V")
         assertEquals(1, metadataEdge(graph, register, "InAlias", EdgeKind.ANNOTATION)?.weight, "typealias expansion")
-        for (value in listOf("ValueOnly", "ValueMode", "NestedValue", "NestedValueOnly", "ArrayValueOnly")) {
+        for (value in listOf("ValueOnly", "ValueMode", "NestedValue", "NestedValueOnly", "ArrayValueOnly", "ArrayTypeValueOnly")) {
             assertTrue(metadataEdge(graph, valued, value, EdgeKind.REFERENCE) != null, "annotation value $value")
         }
         // 같은 정점에서 같은 class로 가는 class 파일 간선(여기서는 선언 어노테이션)이 있으면 metadata 간선을 겹쳐 내지 않는다.

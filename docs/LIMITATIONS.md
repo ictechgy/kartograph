@@ -34,12 +34,15 @@ kartograph는 컴파일러 산출물에서 관찰한 dependency graph를 질의�
   타입 매개변수 상한·상위 타입은 그 class에서(value class의 내부 타입은 그 property·생성자 쪽에서), 함수의 타입 매개변수
   상한·receiver·context 매개변수·매개변수(vararg 원소)·반환은 그 method에서, 생성자 매개변수는 그 생성자에서, property의
   타입·receiver·context 매개변수·타입 매개변수 상한·직접 작성한 setter 매개변수는 그 property의 getter·setter·backing field에서
-  어노테이션 class로 ANNOTATION 간선을, 어노테이션 값의 class(`KClass`·enum·중첩 어노테이션)로 REFERENCE 간선을 `kotlinMetadata` 출처로
-  잇는다(타입 인자와 `Outer<@A T>.Inner`의 바깥 타입 안의 것 포함). typealias를 쓰는 자리는 kotlinc가 그 선언의 어노테이션을 펼친 타입에
-  함께 적어 도달하고, 쓰지 않는 typealias 선언의 것은 보고된다. 같은 정점에서 같은 class로 가는 class 파일 간선이 이미 있으면(그
-  옵션으로 compile한 경우, 같은 어노테이션을 선언에도 쓴 경우) 더하지 않고, 한 선언에 여러 번 나와도 이 간선은 정점·대상마다
-  하나(weight 1)다(같은 property 정점의 property 대상 어노테이션 간선과 대상이 같으면 같은 `kotlinMetadata` 간선으로 합쳐져 weight가 는다). 정점의
-  `annotations` 목록에는 더하지 않는다. compiler가 함수 타입 문법을 적는
+  어노테이션 class로 ANNOTATION 간선을, 어노테이션 값의 class(`KClass`·`Array<T>::class`의 원소·enum·중첩 어노테이션)로 REFERENCE 간선을
+  `kotlinMetadata` 출처로 잇는다(타입 인자와 `Outer<@A T>.Inner`의 바깥 타입 안의 것 포함). typealias를 쓴 자리는 펼친 타입과 쓴
+  그대로의 약어(`abbreviatedType`)를 함께 걷는다. 타입 인자를 버리는 `typealias Id<T> = String`의 `Id<@A Int>`처럼 어노테이션이 약어에만
+  남을 수 있기 때문이다. typealias 선언 본문의 어노테이션은 펼친 타입에 남아 쓰는 자리에서 도달하고, 쓰지 않는 typealias 선언의 것은
+  보고된다. flexible 타입(Java에서 추론한 타입)은 하한만 걷는다(kotlinc 2.4.21 표본에서는 같은 어노테이션이 두 경계에 함께 적혔고,
+  상한에만 있는 입력은 확인하지 못했다). 같은 정점에서 같은 class로 가는 class 파일 간선이 이미 있으면(그 옵션으로 compile한 경우, 같은
+  어노테이션을 선언에도 쓴 경우) 더하지 않고, 한 선언에 여러 번 나와도 이 간선은 정점·대상마다 하나(weight 1)다(같은 property 정점의
+  property 대상 어노테이션 간선과 대상이 같으면 같은 `kotlinMetadata` 간선으로 합쳐져 weight가 는다). 정점의 `annotations` 목록에는
+  더하지 않는다. compiler가 함수 타입 문법을 적는
   `kotlin/ExtensionFunctionType`·`kotlin/ParameterName`·`kotlin/ContextFunctionTypeParams`와 class가 없는 compiler 내부 표시
   `kotlin/jvm/internal/EnhancedNullability`·`kotlin/jvm/internal/EnhancedMutability`는 잇지 않는다. `kotlin` package의 class 값은
   metadata가 Kotlin 이름(`kotlin/Int`, `kotlin/collections/List`)으로 적어 그 이름의 JVM class가 없을 수 있으므로 REFERENCE를 내지
