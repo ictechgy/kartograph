@@ -4,7 +4,7 @@ package dev.kartograph.index.fixture.typeannotations
 @Target(AnnotationTarget.TYPE_PARAMETER)
 internal annotation class OnKotlinTypeParameter
 
-/** 타입 사용 위치 어노테이션이다. `-Xemit-jvm-type-annotations` 없이는 Kotlin metadata에만 남는다. */
+/** 타입 사용 위치 어노테이션이다. `-Xemit-jvm-type-annotations` 없이는 Kotlin metadata에만 남아 metadata 간선으로 잇는다. */
 @Target(AnnotationTarget.TYPE)
 internal annotation class OnKotlinType
 
