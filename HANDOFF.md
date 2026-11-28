@@ -1,6 +1,6 @@
 # HANDOFF
 
-마지막 갱신: 2026-11-25. 작업 규칙은 [AGENTS.md](AGENTS.md), 분석 한계는 [LIMITATIONS](docs/LIMITATIONS.md)다.
+마지막 갱신: 2026-11-28. 작업 규칙은 [AGENTS.md](AGENTS.md), 분석 한계는 [LIMITATIONS](docs/LIMITATIONS.md)다.
 2026-09-30 이전 원문은 [HANDOFF-HISTORY.md](HANDOFF-HISTORY.md)로 옮겼다. 그 안의 "진행 중"·재개 프롬프트는 현재 지시가 아니다.
 
 ## 현재 상태
@@ -24,8 +24,9 @@
     재구성 1회 절약). performance 게이트가 1.0524배로 넘던 원인이었고 수정 뒤 1.0219배다.
   - CLI와 Gradle plugin의 dead `confidence` 규칙 공유(`FindingConfidences`), test 전용 도달 정책을 analysis로 이동.
   - `dynamicScope` 생산자 규칙과 isthmus 벡터 재벤더링(`c76e105`, `sql-relations` 추가).
-  - 그 뒤 #226·#227(round 3)·#228(round 4: suspend inline 사본 `$$forInline` 표시, property 어노테이션 도달성)과 이 브랜치
-    (round 5: 타입 어노테이션·record component 어노테이션 도달성)도 `[Unreleased]`에 더해졌다(아래 브랜치 절).
+  - 그 뒤 #226·#227(round 3)·#228(round 4: suspend inline 사본 `$$forInline` 표시, property 어노테이션 도달성)·#230(round 5:
+    타입 어노테이션·record component 어노테이션 도달성)과 이 브랜치(round 6: Kotlin metadata 전용 타입 어노테이션 도달성)도
+    `[Unreleased]`에 더해졌다(아래 브랜치 절).
 - 리뷰: 이 환경에 GLM `packet-ask`가 없어 독립 Claude 리뷰로 대신했다(PR 본문 Verification에 명시). 지적 should-fix 3건과
   nit 5건을 반영했다.
 - **index-cost baseline 이동(완료)**: #223 검토 중에는 고정 baseline 78153c3 대비 구조 계수·CLI 출력·semantic graph 차이를
@@ -35,6 +36,71 @@
   profile 계수·CLI 출력·semantic graph·raw payload는 다시 두 arm의 완전 동일 비교다. 엔진(index·core)을 바꾸지 않는 PR은 엔진 jar
   바이트가 같아 same-engine control로 통과한다. 다음에 의도적으로 구조를 바꾸는 PR은 같은 방식으로 임시 delta를 두거나 머지 뒤
   baseline을 다시 옮긴다(장치는 `git show c7c1049:Scripts/verify-index-cost.py`로 복원할 수 있다).
+
+### 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(8301442 기준, round 6)
+
+PR #230(round 5)은 `main`에 squash 머지됐다(8301442). 이 브랜치는 그 위에서 다시 시작했다. 열린 Dependabot PR #229는 건드리지 않았다.
+사용자 결정 항목(F2·N2·다음 후보 13 `EXTERNAL_RETENTIONS` 표기·Kotlin 본문 위치 TYPE 어노테이션을 세는 일)은 손대지 않았다.
+
+- **Kotlin metadata 전용 타입 어노테이션의 도달성(다음 후보 12의 metadata 부분)**: kotlinc는 `@Target(AnnotationTarget.TYPE)` 어노테이션을
+  `-Xemit-jvm-type-annotations` 없이는 class 파일이 아니라 metadata의 타입(`KmType.annotations`, kotlin-reflect `KType.annotations`가 읽는 곳)에만
+  남긴다. 그래서 함수 매개변수·반환·receiver·context 매개변수·생성자 매개변수·property·상위 타입 인자에만 쓰는 어노테이션 class는 쓰여도
+  class-only·private `dead` 모두 `unreachable`로 보고됐다.
+  - 재현(kotlinc 2.4.21, base 8301442 설치본, `Entry#run` keep): 표본 k1(매개변수·반환·receiver·상한·타입 인자·vararg·생성자·property·
+    상위 타입 인자·typealias·함수 타입 인자·BINARY·값 class/enum/중첩/배열·setter로만 쓰는 property·flexible 추론 타입)의 class-only 보고
+    29개가 수정 후 7개(`InUnusedAlias NeverReached NeverUsed OnLambdaParam OnLocal OnUnreachedClassMember OnUnusedFun`, 쓰지 않는
+    typealias·도달하지 않는 class와 그 member·어디에도 안 씀·본문 위치·안 쓰는 함수)다. private은 29 → 6(안 쓰는 public 함수는 진입점).
+    k2(companion·context 매개변수·inline·data·enum·value class·suspend·interface default·abstract override·익명 object·지역 class·
+    지역 delegated·중첩 어노테이션·바깥 타입 인자·`@JvmOverloads`)는 25 → 8(남는 것: companion의 private·`const`·`@JvmField` 경계 3,
+    쓰지 않는 interface `K`와 그 어노테이션 2, 호출하지 않는 익명 object 함수, inline 함수, 지역 delegated property).
+  - 수정(`KotlinTypeAnnotationEdges`, `KotlinMetadataEnricher`가 부른다): metadata 타입을 걸어 class의 상위 타입·타입 매개변수 상한은 그 class,
+    함수의 상한·receiver·context 매개변수·매개변수(vararg 원소)·반환은 그 method, 생성자 매개변수는 그 생성자, property의 타입·receiver·context
+    매개변수·상한·직접 작성한 setter 매개변수는 이 class의 getter·setter·backing field에서 어노테이션 class로 ANNOTATION, 값의 class(`KClass`·enum·
+    중첩 어노테이션, 배열 안 포함)로 REFERENCE를 `kotlinMetadata` 출처로 낸다. 타입 인자와 inner class 타입의 바깥 타입(`outerType`)을 재귀
+    없이 걷는다. typealias 약어(`abbreviatedType`)와 flexible 상한은 걷지 않는다(kotlinc 2.4.21은 쓰는 자리 어노테이션을 펼친 타입·하한에도
+    적는다. 표본 p1·k5 확인). 타입 매개변수 어노테이션은 kotlinc가 class 파일(property는 getter)에도 남겨 걷지 않는다. value class 내부 타입은
+    class에서 잇지 않는다(그 property·생성자가 같은 타입을 가진다. class에서 이으면 round 5 nit 1처럼 class만 도달해도 숨는다). 같은 정점에서
+    같은 대상·종류의 class 파일 간선이 이미 있으면 더하지 않고, 정점·대상·종류마다 한 번(weight 1)이다. 정점 `annotations` 목록에는 더하지
+    않는다. compiler가 타입 성질을 적는 `kotlin/ExtensionFunctionType`·`ParameterName`·`ContextFunctionTypeParams`와 class가 없는 내부 표시
+    `kotlin/jvm/internal/EnhancedNullability`·`EnhancedMutability`(compiler `JvmAnnotationNames`에 있는 이름. 후자는 표본에서 나오지 않았다)는
+    잇지 않고, `kotlin/`로 시작하는 값 class(`Int::class`가 `kotlin/Int`로 적힌다)는 REFERENCE를 내지 않는다(외부 stub을 지어내지 않게).
+    property 정점은 그 class에 있는 것만 쓴다(multi-file facade의 `const` field처럼 다른 class 정점은 존재를 확인할 수 없고, 없으면 외부 대상
+    간선이 짝 없는 stub을 만든다). 기존 property 어노테이션 짝 계산은 같은 `propertyVertices`를 쓰도록 꺼냈을 뿐 결과가 같다. cache 형식(v10)은
+    그대로이고 engine identity가 바뀌어 옛 항목을 재사용하지 않는다.
+  - 남는 경계(LIMITATIONS·다음 후보 12(b)): inline 함수(선언 어노테이션과 같다. 표본 k3), property 정점이 그 class에 없는 경우(companion
+    private·`const`·`@JvmField`, multi-file `const val`. k10 `OnMultiConst`), `-jvm-default=disable` interface default 함수를 구현 class 타입으로
+    부른 경우(k10·k11: kotlinc는 선언 어노테이션을 `DefaultImpls` 본문에도 복사해 그쪽은 도달하지만 이 수정의 짝 정점은 interface 선언이다.
+    `enable`·`no-compatibility`에서는 도달한다), 지역 delegated property·contract·class lambda metadata·폐기된 context receiver. 넓어지는 경계:
+    property 정점 하나라도 도달하면(생성자의 field 쓰기 포함) 읽지 않는 property의 타입 어노테이션도 도달한다(k1 `OnUnreadProperty`. 같은
+    자리 Java field 타입 어노테이션과 같은 규칙).
+  - 회귀 테스트 `KotlinMetadataTypeAnnotationTest`(fixture `fixture/metadatatypeannotations`·`fixture/metadatatypemultifile`, 5개 중 2개는
+    `KARTOGRAPH_KOTLIN_COMPILER_LIB` env-gated: context 매개변수와 `-Xemit-jvm-type-annotations` 중복, Java 선언에서 추론한 타입의 JSpecify·
+    프로젝트 어노테이션과 `EnhancedNullability`)와 `TypeAnnotationReferenceTest`의 Kotlin 테스트(round 5에서 "보고된다"로 고정했던 `OnKotlinType`이
+    이제 metadata 간선으로 도달). 변이 24개를 모두 잡는다: 수정 전체 제거(5개 실패), compiler 표시 필터·`EnhancedNullability` 항목·`kotlin/` 값
+    건너뛰기·class 파일 중복 건너뛰기·타입 인자·바깥 타입·생성자·property·setter 매개변수·상위 타입·값 종류 5가지·상한·`toJvmInternalName`·
+    context 매개변수·vararg·receiver·반환·중복 제거·class 밖 property 정점 거르기. `EnhancedNullability`·context 매개변수 변이는 env-gated
+    테스트만 잡는다(CI에는 변수가 없어 skip, 로컬 실행). `ArrayKClassValue` 가지는 kotlinc 2.4.21 표본에서 만들지 못해 변이하지 않았다.
+  - index-cost: kartograph 자신의 class에는 metadata 타입 어노테이션이 `ExtensionFunctionType` 6·`ParameterName` 3뿐이다(모두 거른다).
+    gradle-plugin은 AGP가 없어 build할 수 없어, AGP를 import하지 않는 30개 파일을 Gradle 9.8.2 API와 작은 stub 2개(`AndroidCompilerInputs`·
+    `AndroidTasks`)로 kotlinc compile해 metadata를 덤프했다: `EnhancedNullability` 2개(거른다)뿐이다. AGP를 import하는 4개 파일의 추론 타입
+    선언은 함수 지역 변수와 `Set<String>` 상수뿐이다(소스 확인). base·head 설치본의 `IndexEquivalenceProbe`(5개 root + 그 139개 class)는 raw
+    payload 1,515개와 두 graph 형식이 같다(engine은 다르다). CI index-cost가 근거다.
+  - 실제 라이브러리(base 8301442 대비, graph·stub graph NDJSON과 `-keep public class * { *; }` dead class-only·private): coroutines 1.8.0·
+    kover 0.9.11·kotlin-metadata-jvm 2.4.21·postgresql 42.7.8·log4j-api 2.25.2는 모두 같다. stdlib 2.4.21은 graph·stub에 ANNOTATION
+    6개(`kotlin/internal/NoInfer` 4·`Exact` 2, stdlib 소스의 `@NoInfer`·`@Exact`)가 더해진다. KGP 2.4.21(15,296 class)은 graph가 같고 stub
+    graph에 외부 stub 6개(`JvmWildcard`·`JvmSuppressWildcards`·`NoInfer`·JSpecify `Nullable`·JetBrains `SystemIndependent`·IntelliJ `NlsSafe`)와
+    ANNOTATION 28개가 더해진다(Java 선언에서 추론한 타입의 어노테이션은 대부분 lambda metadata라 걷지 않는다). dead는 일곱 라이브러리 모두 같다.
+    stdlib을 `-keep public class kotlin.collections.** { *; }`로 좁히면 class-only 2073 → 2072(`kotlin/internal/Exact`, `MapAccessorsKt#getValue`의
+    receiver 타입 인자)·private 214 → 212(`Exact`와 inline `filterIsInstance`의 반환 타입 인자 `NoInfer`)다. base에 없던 보고는 없다.
+  - 로컬 검증(JDK 17, Gradle 9.8.2, `--max-workers=2`, `LC_ALL=C.UTF-8`): `:core`·`:index`·`:analysis`·`:export`·`:cli` test 실패 0(core 118·
+    index 1063·analysis 263·export 270·cli 380. index는 env-gated 테스트 포함. core·analysis·export는 입력이 같아 Gradle up-to-date), `:cli:installDist`,
+    `verify-cli-contract.sh`(`통과`)·`verify-agent-surface.sh`(`Agent surface verified`). 자기 분석(gradle-plugin을 뺀 5개 root): base·head 설치본의
+    dead·private dead·cycles·rules·metrics 출력과 graph JSON·stub graph JSON이 바이트 동일하다(class-only 11개는 plugin만 쓰는 index class, 나머지 0).
+    `python3 -m unittest discover -s Scripts/tests`는 641개 중 실패 5·오류 2로 알려진 환경 요인뿐이다(smoke gate 5개는 gradle-plugin class root
+    부재, index-cost 2개는 `JAVA_TOOL_OPTIONS`. 그 변수를 빼고 JDK 17로 다시 돌리면 2개 모두 통과).
+    시간: 이 환경은 부하 10~25에서 ABBA 측정이 크게 흔들렸다(자기 분석 `dead` wall 4.2~9.9초). `IndexCostProbe dead` 8라운드의 parse 단계(이 수정이
+    도는 곳) 중앙값은 base 2,281ms·head 2,273ms였다. performance·index-cost 판정은 CI가 근거다.
+  - CI만: `:gradle-plugin`·6개 root smoke gate·Android fixture·koverVerify(AGP 필요), performance·index-cost.
 
 ### 2026-11-25 브랜치 `ccr-37904670-hxdjsx`(eaeffec 기준, round 5)
 
@@ -428,16 +494,16 @@ PR #226의 원격 head와 이 브랜치의 차이는 `git log origin/ccr-3790467
    multi-file `const val`만 facade field로 고치고 이 형태는 남겼다). typealias 어노테이션(`<Alias>$annotations`)은
    typealias 사용이 bytecode에서 지워진다(metadata `abbreviatedType`으로 일부 복원할 수 있는지 검토가 먼저다).
    두 형태는 `dead` 출력에 한계 줄이 없다(리뷰 N2). 세려면 새 정적 한계 또는 계량 한계가 필요해 출력 계약과 함께 결정한다.
-12. Kotlin 타입 사용 위치 어노테이션(`@Target(AnnotationTarget.TYPE)`, round 5에서 확인): kotlinc 2.4.21은
-   `-Xemit-jvm-type-annotations` 없이는 class 파일 타입 어노테이션을 남기지 않고 metadata(`d2` 문자열, kotlin-metadata-jvm
-   `KmType.annotations`)에만 기록한다. 그래서 함수 매개변수·반환·receiver·property·상위 타입 인자에만 쓰는 프로젝트 어노테이션
-   class(예: 함수 타입 receiver에만 붙인 `@DslMarker` 어노테이션)는 계속 보고된다(재현: 위 round 5 Kotlin 적대 표본의 `OnPropertyType`·
-   `OnReceiverType`·`OnSupertypeArg`). metadata의 KmType을 모든 위치(`abbreviatedType`·인자·bound·context 매개변수 포함)에서 걸어
-   함수·생성자·property 정점과 class에서 `kotlinMetadata` 간선을 내는 방법이 있다. property는 round 4와 같은 backing field 경계가 생긴다.
-   지역 변수 타입·cast(`val s: @A String = o as @B String`) 같은 함수 본문 위치의 Kotlin 타입 어노테이션은 `-Xemit-jvm-type-annotations`를
-   써도 class 파일과 metadata 어디에도 남지 않는다(리뷰 k07·k08, kotlinc 2.4.21: 그 어노테이션 이름은 자기 class 파일에만 있다). 그래서
-   SOURCE retention처럼 복원할 수 없고 그런 어노테이션 class는 쓰여도 보고된다. 이것을 셀지(SOURCE_RETENTION_ANNOTATIONS 같은 정적 한계
-   또는 계량 한계)는 11번·N2와 함께 출력 계약 결정으로 남긴다.
+12. Kotlin 타입 사용 위치 어노테이션(`@Target(AnnotationTarget.TYPE)`): metadata(`KmType.annotations`)에 남는 위치는 round 6에서
+   `kotlinMetadata` 간선으로 이었다(위 round 6 절). 남은 것: (a) 지역 변수 타입·cast·lambda 매개변수 같은 함수 본문 위치는
+   `-Xemit-jvm-type-annotations`를 써도 class 파일과 metadata 어디에도 남지 않아(리뷰 k07·k08) SOURCE retention처럼 복원할 수 없다.
+   이것을 셀지(SOURCE_RETENTION_ANNOTATIONS 같은 정적 한계 또는 계량 한계)는 11번·N2와 함께 출력 계약 결정으로 남긴다(사용자 결정).
+   (b) round 6이 잇지 않는 metadata 위치: 이 class에 정점이 없는 property(field가 바깥 class에 있고 accessor가 없는 companion
+   property, field가 facade에 있는 multi-file `const val`. 다른 class 정점으로 잇는 일은 11번과 같은 조립 단계 확인이 필요하다),
+   `-jvm-default=disable` interface default 함수를 구현 class 타입으로 부르는 경우(구현 class bridge와 `DefaultImpls` 본문만 도달한다.
+   kotlinc는 선언 어노테이션은 `DefaultImpls` 본문에도 복사해 도달하지만 metadata 타입 어노테이션의 짝 정점은 다른 class라 잇지 않았다),
+   inline 함수(선언 어노테이션과 같은 기존 경계), 지역 delegated property·contract·class lambda metadata·폐기된 context receiver.
+   (b)는 거짓 사실 없이 넓힐 수 있는 후보지만 다른 class 정점의 존재 확인(외부 stub 오염 방지)을 함께 설계해야 한다.
 13. `dead`의 text·gradle·github-actions·markdown 보고는 `--external-retentions` 없이도 source 경로 해석 진단
    (`unresolved-source-paths:`·`unavailable-source-paths:`)과 `unknown-keep-rule:` 진단을 `limitation\tEXTERNAL_RETENTIONS\t…`(github은
    `kartograph external retentions`)로 표시한다(`AdoptionReporter.render`가 `diagnostics`를 외부 보존 caveat와 합친다. `--explain`·
