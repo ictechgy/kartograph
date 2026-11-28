@@ -114,7 +114,7 @@ class TypeAnnotationReferenceTest {
     }
 
     @Test
-    fun `Kotlin type parameter annotations reach their class while metadata-only type annotations stay reported`(@TempDir root: Path) {
+    fun `Kotlin type parameter annotations reach their class from bytecode and metadata-only type annotations from metadata`(@TempDir root: Path) {
         val pkg = "dev/kartograph/index/fixture/typeannotations"
         val anchor = Class.forName(pkg.replace('/', '.') + ".TypeAnnotationFixturesKt")
         val source = Path.of(anchor.protectionDomain.codeSource.location.toURI()).resolve(pkg)
@@ -126,12 +126,15 @@ class TypeAnnotationReferenceTest {
         assertTrue(graph.outgoingEdgesFrom(identity).any { edge ->
             edge.target == JvmNodeId.classId("$pkg/OnKotlinTypeParameter") && edge.kind == EdgeKind.ANNOTATION && edge.origin == EdgeOrigin.BYTECODE
         }, "kotlinc records type parameter annotations as JVM type annotations")
+        // 타입 사용 위치 어노테이션은 이 build의 kotlinc 설정에서 metadata에만 남아 metadata 간선으로 잇는다.
+        val count = JvmNodeId.methodId("$pkg/TypeAnnotationHolder", "count", "(Ljava/util/List;)I")
+        assertTrue(graph.outgoingEdgesFrom(count).any { edge ->
+            edge.target == JvmNodeId.classId("$pkg/OnKotlinType") && edge.kind == EdgeKind.ANNOTATION && edge.origin == EdgeOrigin.KOTLIN_METADATA
+        }, "metadata-only type annotation")
         val roots = listOf(RetentionEvidence(JvmNodeId.methodId("$pkg/TypeAnnotationFixturesKt", "useTypeAnnotations",
             "(L$pkg/TypeAnnotationHolder;)I"), RetentionReason.KEEP_RULE, null))
-        // 타입 사용 위치 어노테이션은 이 build의 kotlinc 설정에서 metadata에만 남아 잇지 못한다(LIMITATIONS의 남은 경계).
-        assertEquals(listOf("class:$pkg/OnKotlinType"),
-            DeadFindings.collect(graph, ReachabilityAnalyzer.analyze(graph, roots)).map { it.nodeId.value }
-                .filter { it.startsWith("class:$pkg/On") })
+        assertEquals(emptyList(), DeadFindings.collect(graph, ReachabilityAnalyzer.analyze(graph, roots)).map { it.nodeId.value }
+            .filter { it.startsWith("class:$pkg/On") })
     }
 
     private fun method(name: String, descriptor: String): NodeId = JvmNodeId.methodId("probe/Holder", name, descriptor)

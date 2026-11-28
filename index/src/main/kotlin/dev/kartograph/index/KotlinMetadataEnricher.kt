@@ -74,12 +74,16 @@ internal object KotlinMetadataEnricher {
         enrichDefaultBridges(facts, functions, nodes)
         markJvmOverloads(functions, nodes)
         markSuspendInlineCopies(facts.internalName, functions, nodes)
-        val holderOwner = annotationHolderOwner(facts.internalName, (metadata as? KotlinClassMetadata.Class)?.kmClass)
+        val kmClass = (metadata as? KotlinClassMetadata.Class)?.kmClass
+        val holderOwner = annotationHolderOwner(facts.internalName, kmClass)
         val constFieldOwner = (metadata as? KotlinClassMetadata.MultiFileClassPart)?.facadeClassName ?: facts.internalName
+        val propertyVertices = { property: KmProperty -> propertyVertices(facts.internalName, constFieldOwner, property, nodes.keys) }
         return facts.copy(
             nodes = facts.nodes.map { node -> nodes.getValue(node.id) },
             edges = facts.edges + runtimeEdges +
-                propertyAnnotationHolders(facts.internalName, holderOwner, constFieldOwner, properties, nodes.keys),
+                propertyAnnotationHolders(holderOwner, properties, propertyVertices) +
+                KotlinTypeAnnotationEdges.collect(facts.internalName, kmClass, functions, properties, nodes.keys, facts.edges,
+                    propertyVertices),
         )
     }
 
@@ -165,24 +169,32 @@ internal object KotlinMetadataEnricher {
      * (`get<Name>$annotations`)에 기록된다. 그 method는 호출되지 않아, property를 써도 어노테이션 class가 도달 불가로 보였다.
      * 이 class에 있는 같은 property의 getter·setter·backing field와 그 method의 짝을 class 사실의 내부 짝 간선으로 남긴다. 짝 간선은
      * 그래프에 들어가지 않고, 모든 class를 모은 뒤 [PropertyAnnotationHolders]가 method의 어노테이션 간선으로 바꾸고 지운다.
-     * multi-file part의 `const val` field는 part가 아니라 facade([constFieldOwner])에 있어(kotlinc로 확인) 그 field와 잇는다. 다른 class의
-     * 정점이므로 존재 확인은 조립 단계가 한다.
+     * property 정점은 [propertyVertices]가 준다.
      */
     private fun propertyAnnotationHolders(
-        owner: String, holderOwner: String, constFieldOwner: String, properties: List<KmProperty>, declared: Set<NodeId>,
+        holderOwner: String, properties: List<KmProperty>, propertyVertices: (KmProperty) -> List<NodeId>,
     ): List<GraphEdge> =
         properties.flatMap { property ->
             val holder = property.syntheticMethodForAnnotations ?: return@flatMap emptyList()
             val holderId = JvmNodeId.methodId(holderOwner, holder.name, holder.descriptor)
-            val fieldOwner = if (property.isConst) constFieldOwner else owner
-            val accessors = listOfNotNull(
-                property.getterSignature?.let { JvmNodeId.methodId(owner, it.name, it.descriptor) },
-                property.setterSignature?.let { JvmNodeId.methodId(owner, it.name, it.descriptor) },
-            ).filter { member -> member in declared }
-            val field = property.fieldSignature?.let { JvmNodeId.fieldId(fieldOwner, it.name, it.descriptor) }
-                ?.takeIf { member -> fieldOwner != owner || member in declared }
-            (accessors + listOfNotNull(field)).map { member -> PropertyAnnotationHolders.link(member, holderId) }
+            propertyVertices(property).map { member -> PropertyAnnotationHolders.link(member, holderId) }
         }
+
+    /**
+     * [property]를 대신하는 JVM 정점이다. [owner]에 있는 getter·setter와 backing field다. multi-file part의 `const val` field는
+     * part가 아니라 facade([constFieldOwner])에 있어(kotlinc로 확인) 그 field를 준다. 다른 class의 정점이므로 존재 확인은 조립 단계가
+     * 한다. companion object의 private·`@JvmField`·`const` property처럼 field가 바깥 class에 있고 accessor가 없으면 빈 목록이다.
+     */
+    private fun propertyVertices(owner: String, constFieldOwner: String, property: KmProperty, declared: Set<NodeId>): List<NodeId> {
+        val fieldOwner = if (property.isConst) constFieldOwner else owner
+        val accessors = listOfNotNull(
+            property.getterSignature?.let { JvmNodeId.methodId(owner, it.name, it.descriptor) },
+            property.setterSignature?.let { JvmNodeId.methodId(owner, it.name, it.descriptor) },
+        ).filter { member -> member in declared }
+        val field = property.fieldSignature?.let { JvmNodeId.fieldId(fieldOwner, it.name, it.descriptor) }
+            ?.takeIf { member -> fieldOwner != owner || member in declared }
+        return accessors + listOfNotNull(field)
+    }
 
     /**
      * property 어노테이션 합성 method가 있는 class다. interface는 method 본문을 interface에 두지 않거나(`-jvm-default=disable`) 호환

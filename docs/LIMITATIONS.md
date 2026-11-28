@@ -29,11 +29,35 @@ kartograph는 컴파일러 산출물에서 관찰한 dependency graph를 질의�
   횟수라서, 같은 어노테이션이 같은 선언에 선언 어노테이션과 타입 어노테이션으로 함께 기록되거나(`@Target`에 둘 다 있는 경우) record
   component와 그 field에 함께 기록되면 기존 ANNOTATION 간선의 weight가 그 횟수만큼 는다(`cycles`의 가장 약한 간선 선택에 쓰인다).
   Kotlin의 타입 사용 위치 어노테이션(`@Target(AnnotationTarget.TYPE)`)은 위치에 따라 다르다(kotlinc 2.4.21·javap로 확인). 함수
-  매개변수·반환·receiver·property·상위 타입 인자의 것은 `-Xemit-jvm-type-annotations` 없이는 class 파일 타입 어노테이션이 아니라
-  Kotlin metadata에만 남아 잇지 못하고, 그 옵션으로 compile하면 도달한다. 지역 변수 타입·cast(`as @A T`) 같은 함수 본문 위치의
-  것은 그 옵션을 써도 class 파일과 metadata 어디에도 남지 않아 SOURCE 보존처럼 복원할 수 없다. 두 경우 모두 그런 어노테이션 class는
-  쓰여도 계속 보고될 수 있고 `dead` 출력에 따로 세는 한계 줄은 없다. 타입 매개변수 어노테이션(`AnnotationTarget.TYPE_PARAMETER`)은
-  kotlinc가 JVM 타입 어노테이션으로 남겨 도달한다. bytecode에 남지 않는 SOURCE 보존
+  매개변수·반환·receiver·context 매개변수·생성자 매개변수·property·상위 타입 인자의 것은 `-Xemit-jvm-type-annotations` 없이는 class
+  파일이 아니라 Kotlin metadata의 타입에만 남는다(kotlin-reflect의 `KType.annotations`가 읽는 곳이다). 그 metadata 타입을 걸어 class의
+  타입 매개변수 상한·상위 타입은 그 class에서(value class의 내부 타입은 그 property·생성자 쪽에서), 함수의 타입 매개변수
+  상한·receiver·context 매개변수·매개변수(vararg 원소)·반환은 그 method에서, 생성자 매개변수는 그 생성자에서, property의
+  타입·receiver·context 매개변수·타입 매개변수 상한·직접 작성한 setter 매개변수는 그 property의 getter·setter·backing field에서
+  어노테이션 class로 ANNOTATION 간선을, 어노테이션 값의 class(`KClass`·enum·중첩 어노테이션)로 REFERENCE 간선을 `kotlinMetadata` 출처로
+  잇는다(타입 인자와 `Outer<@A T>.Inner`의 바깥 타입 안의 것 포함). typealias를 쓰는 자리는 kotlinc가 그 선언의 어노테이션을 펼친 타입에
+  함께 적어 도달하고, 쓰지 않는 typealias 선언의 것은 보고된다. 같은 정점에서 같은 class로 가는 class 파일 간선이 이미 있으면(그
+  옵션으로 compile한 경우, 같은 어노테이션을 선언에도 쓴 경우) 더하지 않고, 한 선언에 여러 번 나와도 이 간선은 정점·대상마다
+  하나(weight 1)다(같은 property 정점의 property 대상 어노테이션 간선과 대상이 같으면 같은 `kotlinMetadata` 간선으로 합쳐져 weight가 는다). 정점의
+  `annotations` 목록에는 더하지 않는다. compiler가 함수 타입 문법을 적는
+  `kotlin/ExtensionFunctionType`·`kotlin/ParameterName`·`kotlin/ContextFunctionTypeParams`와 class가 없는 compiler 내부 표시
+  `kotlin/jvm/internal/EnhancedNullability`·`kotlin/jvm/internal/EnhancedMutability`는 잇지 않는다. `kotlin` package의 class 값은
+  metadata가 Kotlin 이름(`kotlin/Int`, `kotlin/collections/List`)으로 적어 그 이름의 JVM class가 없을 수 있으므로 REFERENCE를 내지
+  않는다. Java 선언의 타입 사용 어노테이션(JSpecify `@Nullable` 등)은 kotlinc가 그 선언에서 추론한 Kotlin 타입(명시하지 않은
+  반환·property 타입)에 옮겨 적으므로 그 Kotlin 선언에서도 간선이 나간다(외부 class면 `graph --include-external-stubs`에서만 보인다).
+  남는 경계: inline 함수는 호출이 본문으로 펼쳐져 정점이 도달하지 않아 그 타입 어노테이션은 선언 어노테이션처럼 보고될 수 있다. property
+  정점은 그 선언의 class에 있는 것만 쓴다. 그래서 companion object의 private·`@JvmField`·`const` property처럼 field가 바깥 class에 있고
+  companion에 accessor가 없거나, multi-file part의 `const val`처럼 field가 facade에 있으면 잇지 못한다(다른 class 정점은 class 하나를
+  읽는 단계에서 존재를 확인할 수 없다). `-jvm-default=disable`로 compile한 interface의 default 함수를 구현 class 타입으로 부르면 구현
+  class의 bridge와 `DefaultImpls` 본문만 도달하고 metadata가 가리키는 interface 선언 정점은 도달하지 않아, 그 함수의 타입 어노테이션은
+  보고될 수 있다(kotlinc는 선언 어노테이션을 `DefaultImpls` 본문에도 복사해 그쪽은 도달한다. `enable`·`no-compatibility`에서는 interface
+  선언 정점이 도달한다). property 정점 하나라도 도달하면(생성자의 field 쓰기 포함) 읽지 않는 property의 타입 어노테이션도 도달한다(같은
+  자리 Java field 타입 어노테이션과 같다). 함수 본문의 지역 delegated property, contract, class로 compile된 lambda의 metadata, 폐기된
+  context receiver 기능으로 compile된 metadata (`contextReceiverTypes`)는 걷지 않는다. 지역 변수 타입·cast(`as @A T`)·lambda 매개변수
+  같은 함수 본문 위치의 것은 그 옵션을 써도 class 파일과 metadata 어디에도 남지 않아 SOURCE 보존처럼 복원할 수 없다. 걷지 않거나 복원할
+  수 없는 경우 그런 어노테이션 class는 쓰여도 계속 보고될 수 있고 `dead` 출력에 따로 세는 한계 줄은 없다. 타입 매개변수
+  어노테이션(`AnnotationTarget.TYPE_PARAMETER`)은 kotlinc가 JVM 타입 어노테이션으로 남겨(property는 getter에) class 파일 간선으로
+  도달한다. bytecode에 남지 않는 SOURCE 보존
   어노테이션은 복원하지 못한다. 그래서 `@Retention(SOURCE)`(Java `RetentionPolicy.SOURCE`, Kotlin `AnnotationRetention.SOURCE`)
   어노테이션 class 자체(`@IntDef`류)는 쓰여도 도달 불가로 보이므로 `dead`가 사용 여부와 무관하게 보고하지 않는다. `dead`의 모든
   형식(CLI·Gradle plugin)은 `SOURCE_RETENTION_ANNOTATIONS` 한계로, query·snapshot은 `source-retention-annotations:`로 그 수를
