@@ -95,21 +95,27 @@ public object SourcePathIndex {
         var unresolved = 0
         var ambiguous = 0
         var unavailable = 0
+        var synthesized = 0
+        var otherPackage = 0
         graph.nodeIds.forEach { nodeId ->
             val node = graph.nodes.getValue(nodeId)
             if (dev.kartograph.core.NodeAttribute.EXTERNAL_STUB in node.attributes) return@forEach
             val sourceFileName = node.location?.path ?: return@forEach
             located++
             // 이름이 여러 파일과 맞거나(모호) project 밖에서 컴파일된 class(무일치)는 확정하지 않는다.
-            val candidates = pathsByFileName[sourceFileName].orEmpty().filter { candidate ->
-                candidate.startsWith(root) && (packageOf(candidate)?.let { declared ->
+            val sameName = pathsByFileName[sourceFileName].orEmpty().filter { it.startsWith(root) }
+            val candidates = sameName.filter { candidate ->
+                (packageOf(candidate)?.let { declared ->
                     declared == node.id.value.substringAfter(':').substringBefore('#').substringBeforeLast('/', "").replace('/', '.')
                 } ?: matchesPackage(node.id, root.relativize(candidate)))
             }
             val match = candidates.singleOrNull()
             if (match == null) {
                 unresolved++
-                if (candidates.size > 1) ambiguous++ else unavailable++
+                if (candidates.size > 1) ambiguous++ else {
+                    unavailable++
+                    if (node.synthesized) synthesized++ else if (sameName.isNotEmpty()) otherPackage++
+                }
                 return@forEach
             }
             // 교환 문서가 플랫폼과 무관하게 같아지도록 항상 '/'로 잇는다.
@@ -125,7 +131,11 @@ public object SourcePathIndex {
                 if (ambiguous > 0) add("ambiguous-source-paths: $ambiguous located node(s) have multiple package-compatible source files")
                 if (unavailable > 0) add(
                     "unavailable-source-paths: $unavailable located node(s) have no package-compatible source file" +
-                        if (traversalFailed) " because $TRAVERSAL_FAILURE" else "; generated, external or omitted sources may be absent",
+                        // 순회가 실패하면 관측한 파일이 없어 원인을 나눌 수 없다. 외부와 생성은 여기서 구분할 수 없으므로 단정하지 않는다.
+                        if (traversalFailed) " because $TRAVERSAL_FAILURE" else " ($synthesized marked compiler-generated, " +
+                            "$otherPackage with a same-named source file only in another package, " +
+                            "${unavailable - synthesized - otherPackage} with no source file of that name)" +
+                            "; generated, external or omitted sources may be absent",
                 )
                 addAll(missingSourcePaths(graph))
             },

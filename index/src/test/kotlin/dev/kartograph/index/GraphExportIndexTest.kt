@@ -33,6 +33,23 @@ class GraphExportIndexTest {
         assertFalse(result.indexed.graph.edges.any { it.origin == EdgeOrigin.DISPATCH_MODEL })
         assertEquals(normal.graph.edges.filter { it.origin != EdgeOrigin.DISPATCH_MODEL }, result.indexed.graph.edges)
         assertTrue(result.indexed.graph.externalCalls.any { it.name == "send" })
+        assertFalse(result.limitations.any { it.startsWith("dispatch-candidates-") }, result.limitations.toString())
+    }
+
+    @Test fun `exported dispatch candidates are counted with the option that omits them`(@TempDir root: Path) {
+        val (input, library) = fixture(root)
+        val result = ClassFileIndexer(callbackFacts = false).indexForGraphExport(listOf(input), listOf(library))
+        val candidates = result.indexed.graph.edges.count { it.origin == EdgeOrigin.DISPATCH_MODEL }
+        assertTrue(candidates > 0)
+        val limitation = result.limitations.single { it.startsWith("dispatch-candidates-included:") }
+        assertTrue(limitation.startsWith("dispatch-candidates-included: $candidates edge(s) "), limitation)
+        assertContains(limitation, "--exclude-origin dispatchModel")
+
+        // 후보가 없는 그래프에는 알릴 한계도 없다.
+        val single = Files.createDirectories(root.resolve("single"))
+        val source = root.resolve("Alone.java").also { Files.writeString(it, "public class Alone { static void a() { b(); } static void b() {} }") }
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", single.toString(), source.toString()))
+        assertEquals(emptyList(), ClassFileIndexer(callbackFacts = false).indexForGraphExport(listOf(single), emptyList()).limitations)
     }
 
     @Test fun `over limit dispatch omits all candidates and reports the measured gap`(@TempDir root: Path) {
@@ -40,7 +57,8 @@ class GraphExportIndexTest {
         val result = ClassFileIndexer(callbackFacts = false).indexForGraphExport(listOf(input), listOf(library),
             options = GraphExportIndexOptions(maximumDispatchCandidates = 2))
         assertFalse(result.indexed.graph.edges.any { it.origin == EdgeOrigin.DISPATCH_MODEL })
-        assertTrue(result.limitations.any { it.startsWith("dispatch-candidates-over-limit: 1 ") })
+        assertTrue(result.limitations.any { it.startsWith("dispatch-candidates-over-limit: 1 ") && "--dispatch-candidate-limit" in it })
+        assertFalse(result.limitations.any { it.startsWith("dispatch-candidates-included:") })
         assertTrue(result.indexed.graph.externalCalls.single { it.name == "send" }.resolvedTargets.isEmpty())
         assertEquals(CallResolution.UNRESOLVED, result.indexed.graph.externalCalls.single { it.name == "send" }.resolution)
     }

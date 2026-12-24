@@ -92,7 +92,7 @@ class SourcePathIndexTest {
             val failed = SourcePathIndex.resolve(graph, project).limitations
             assertTrue(failed.any { it.startsWith("unresolved-source-paths: 2 of 2 ") && "project source traversal failed" in it }, "$name: $failed")
             assertTrue(failed.any { it.startsWith("unavailable-source-paths: 2 ") && "project source traversal failed" in it }, "$name: $failed")
-            assertFalse(failed.any { "generated, external or omitted" in it }, "$name: $failed")
+            assertFalse(failed.any { "generated, external or omitted" in it || "marked compiler-generated" in it }, "$name: $failed")
             assertFalse(failed.any { root.toString() in it || root.toRealPath().toString() in it || "Linked.kt" in it }, "$name: $failed")
 
             // 링크를 치우면 같은 그래프의 한계가 원래 안내로 돌아온다.
@@ -101,6 +101,31 @@ class SourcePathIndexTest {
             assertTrue(healthy.any { it.startsWith("unavailable-source-paths: 1 ") && it.endsWith("generated, external or omitted sources may be absent") }, "$name: $healthy")
             assertFalse(healthy.any { "traversal failed" in it }, "$name: $healthy")
         }
+    }
+
+    @Test
+    fun `unavailable paths are split into the causes the inputs prove`(@TempDir root: Path) {
+        val project = root.resolve("project").createDirectories()
+        write(project, "src/p/Real.kt")
+        write(project, "src/other/Shared.kt")
+        // 산출물 디렉터리는 훑지 않으므로 그 안의 생성 소스는 찾지 못한 것으로 센다.
+        write(project, "build/generated/p/Generated.kt")
+        val graph = CodeGraph(listOf(
+            node("class:p/Real", "Real", "Real.kt"),
+            node("class:p/Shared", "Shared", "Shared.kt"),
+            node("class:p/Generated", "Generated", "Generated.kt"),
+            node("class:p/Library", "Library", "Library.kt"),
+            // 표시가 있으면 파일 유무와 상관없이 compiler 생성으로만 센다.
+            node("class:p/Shared\$1", "1", "Shared.kt").copy(synthesized = true),
+            node("class:p/Inlined", "Inlined", "Comparisons.kt").copy(synthesized = true),
+        ), emptyList())
+
+        val limitations = SourcePathIndex.resolve(graph, project).limitations
+
+        assertEquals("unavailable-source-paths: 5 located node(s) have no package-compatible source file " +
+            "(2 marked compiler-generated, 1 with a same-named source file only in another package, 2 with no source file of that name); " +
+            "generated, external or omitted sources may be absent", limitations.single { it.startsWith("unavailable-source-paths:") })
+        assertTrue(limitations.any { it.startsWith("unresolved-source-paths: 5 of 6 ") })
     }
 
     @Test

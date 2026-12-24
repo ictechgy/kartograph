@@ -177,6 +177,12 @@
   property에 선언 줄을 채운다. class 파일에는 field 줄이 없어 전에는 모두 비어 있었다. 같은 이름의 선언이 하나일 때만 붙이고
   `Companion`·`INSTANCE`처럼 compiler가 만든 field는 비워 둔다. 기존 `sourceDeclarationLocation` 표시를 그대로 쓰지만, 비어 있던
   `location.line`과 `sourceDeclaration`이 채워지므로 이 옵션으로 만든 그래프와 snapshot의 바이트가 바뀐다.
+- `graph`가 내보낸 dispatch 후보 간선 수를 새 한계 `dispatch-candidates-included:`로 알리고 빼는 옵션(`--exclude-origin dispatchModel`)을
+  함께 적는다. 후보는 가능한 대상일 뿐 관찰한 호출이 아니다. 후보가 없거나 제외했으면 줄이 없다. `dispatch-candidates-over-limit:`은
+  `--dispatch-candidate-limit`를 안내하고, `graph --help`와 `docs/GRAPH-EXPORT.md`가 두 옵션과 질의 예를 설명한다. 기본 출력의
+  간선은 그대로다.
+- `unavailable-source-paths:` 한계가 원인을 셋으로 나눠 센다: compiler 생성 표시가 있음, 같은 이름의 소스가 다른 package에만 있음, 그 이름의
+  소스가 없음. 같은 줄 안에 더했으며 앞뒤 문구는 그대로다(`dead`도 이 줄을 출력한다). 소스 순회가 실패하면 나누지 않는다.
 - isthmus `http-limitation-scope`의 `dynamicScope` 생산자 규칙(`scope.dynamic-validate`·`scope.dynamic-applies`)을
   `RouteLimitationScopes.dynamicScopeProblem`·`dynamicApplies`로 구현하고, 공유 적합성 벡터를 isthmus `c76e105`로 다시
   벤더링했다(`sql-relations` 추가). kartograph는 아직 `dynamicScope`를 내지 않는다. `sql-relations` 케이스는 실제

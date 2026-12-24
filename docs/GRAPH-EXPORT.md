@@ -36,9 +36,24 @@ CSV는 닫힌 staging 디렉터리를 게시한다. 기존 목적지는 거부�
 `dispatchModel`을 제외하면 후보 간선 생성도 건너뛴다. 제외는 간선에 적용되며 외부 호출
 같은 원시 관찰 레코드는 남는다. 제외한 출처는 limitations에 기록한다.
 
+인터페이스·virtual 호출에는 관찰한 `call` 간선 외에, 실행될 수 있는 재정의마다 후보 간선이 붙는다. 후보는
+가능한 대상일 뿐 관찰한 호출이 아니다. 후보가 하나라도 있으면 그 수를 `dispatch-candidates-included` 한계로 알린다.
+후보가 필요 없으면 만들 때 빼거나, 질의에서 간선 종류를 한정한다.
+
+```sh
+kartograph graph --classes build/classes --exclude-origin dispatchModel \
+  --format neo4j-csv --output-directory graph-export
+```
+
+```cypher
+// 관찰한 호출만 따라간다. 종류를 적지 않은 -[*]->는 dispatchCandidate도 따라간다.
+MATCH path = (a:Symbol {name: 'checkout'})-[:call*1..4]->(b:Symbol) RETURN path
+```
+
 `--dispatch-candidate-limit <n>`은 호출 대상 선언 하나에 적용되는 후보 수 상한이다
 (기본 256, 범위 1–1,000,000). 상한을 넘으면 일부 후보만 확정적으로 보이지 않도록
 그 후보 집합을 전부 생략하며, 발생 호출 수를 `dispatch-candidates-over-limit`로 보고한다.
+상한을 올리면 간선이 몇 배로 늘 수 있으므로 필요한 만큼만 올린다.
 일반 index/snapshot API의 기존 분석 정책은 변경하지 않는다.
 
 기존 JSON은 호환성을 위해 `kind: override`, `origin: dispatchModel` 표현을 유지한다.
@@ -62,7 +77,18 @@ plain v1·compact v2 query snapshot도 외부 호출 operand target이 없거나
 
 경로 후보는 package 디렉터리와 읽을 수 있는 소스 package 선언으로 좁힌다.
 `ambiguous-source-paths`와 `unavailable-source-paths`는 각각 여러 후보와 후보 부재를
-구분한다. 경로가 확정된 소스 안에서 타입 소유 사슬과 유일한 선언이 일치하면 타입 줄을
+구분한다. `unavailable-source-paths`는 확인할 수 있는 세 경우로 나눠 센다: compiler 생성 표시(`synthesized`)가
+있는 노드, 같은 이름의 소스가 다른 package에만 있는 노드, 그 이름의 소스를 찾지 못한 노드. 세 수의 합은 전체와
+같다. 외부 라이브러리와 생성 코드는 class 파일만으로 구분할 수 없어 나누지 않는다(`build` 아래는 훑지 않으므로
+kapt·KSP 소스도 마지막 경우다). 어떤 파일이 빠졌는지는 `pathKind`가 `sourceFileName`인 노드를 파일 이름별로 세면
+볼 수 있다.
+
+```sh
+jq -r 'select(.record == "node") | .node.location | select(.pathKind == "sourceFileName") | .path' graph.ndjson \
+  | sort | uniq -c | sort -rn | head
+```
+
+경로가 확정된 소스 안에서 타입 소유 사슬과 유일한 선언이 일치하면 타입 줄을
 보강한다. 직접 선언한 Java field·Kotlin property·유일한 arity의 method·명시 constructor도
 소유자·직접 member 범위를 대조해 빠진 줄을 채운다. 기존 compiler 줄은 보존하며 지역·생성·
 accessor·file facade·같은 arity의 모호한 overload는 추측하지 않는다.

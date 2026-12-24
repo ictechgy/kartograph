@@ -405,5 +405,14 @@ internal object KartographCli {
 
         --generated-classes <path> marks an existing --classes root as generated-only (repeatable).
         Nodes remain in the graph with synthesized=true and the generatedInput attribute.
+
+        --exclude-origin <origin> drops edges of one origin (repeatable): bytecode, kotlinMetadata, dispatchModel,
+        runtimeModel, compilerReference or libraryCallbackModel. An interface or virtual call also gets candidate
+        edges to every override it could reach; these are possible targets, not observed calls. NDJSON and CSV write
+        them as kind dispatchCandidate, JSON as origin dispatchModel. --exclude-origin dispatchModel leaves them out
+        and keeps the observed call edges; dispatch-candidates-included reports how many are present.
+        --dispatch-candidate-limit <n> caps the candidates of one call target (1..1000000, default 256). A call over
+        the limit gets no candidates and is counted by dispatch-candidates-over-limit; raising the limit can multiply
+        the edge count.
     """.trimIndent() + "\n"
 }
