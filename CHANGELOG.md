@@ -41,7 +41,9 @@
   `invoke`의 수신 타입은 타입 관계로 맞춘다: import 별칭을 풀고, `List`의 확장 함수는 `MutableList` 값을 받으며, `Any`가 아닌
   `Number`·`Collection`의 확장 함수는 `String` 값을 받지 않는다. 배열은 `Serializable`·`Cloneable`의 확장 함수가 받는다. 양쪽에
   적은 타입 인자가 맞지 않으면 받지 않는다 — `List<String>`의 확장 함수는 `MutableList<Int>` 값을 받지 않고, `List<*>`와
-  `List<Any>`의 확장 함수는 받는다. 타입 표기를 여러 줄로 쓰거나 끝 쉼표를 붙여도 같다. 이 비교는 Kotlin 표준 타입의 타입 인자가
+  `List<Any>`의 확장 함수는 받는다. 타입 표기를 여러 줄로 쓰거나 끝 쉼표를 붙이거나 속성 이름과 `:` 사이, `:` 뒤에서
+  줄을 바꿔도 같다. 타입 매개변수가 불변인 자리(`MutableList`의 원소, `Map`의 키)는 안쪽 타입 인자까지 같은 타입만 받는다 —
+  `MutableList<List<Number>>`의 확장 함수는 `MutableList<List<Int>>` 값을 받지 않는다. 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
@@ -51,7 +53,7 @@
   않는 `invoke`(`operator fun String.invoke()`와 `call("/path")`), 다른 파일의 `private` 확장 함수, import하지 않은 패키지의 확장
   함수, 메서드 몸체의 `fn.invoke()` 호출은 값을 부를 수 있게 하지 않는다. 인자 수를 셀 때 타입 인자의 쉼표
   (`mapOf<String, Int>(…)`, `options: Map<String, Int>`)는 인자를 가르지 않는다. 함수 호출과 견주는 `a < min(), b > 2`는 타입 인자가
-  아니라 인자 둘이다. 색인에 없는 타입은 Kotlin 표준 타입만 부를 수 없다고
+  아니라 인자 둘이고, 타입 하나를 묶은 괄호(`mapOf<String, (Int)>(…)`)는 타입 인자다. 색인에 없는 타입은 Kotlin 표준 타입만 부를 수 없다고
   본다. 래퍼와 같은 패키지의 함수 안에 쓴 같은 이름의 지역 타입은 래퍼 타입이 아니다. 별표 타입 인자를 가진 수신 타입의 확장
   함수(`fun Comparable<*>.name()`)도 함수로 읽는다.
 - ASCII 밖 이름의 문자열 보간(`"…/items/$식별자"`) 하나로 `routes --role client` 전체가 종료 코드 2로 끝나던 문제를 고친다. 보간
@@ -66,7 +68,7 @@
   (`fun prefix() = "request"`)는 자기 문장에서 끝나므로 그 뒤 바깥 함수의 `return`은 그대로 반환 값이고(식이 후위 `!!`·`++`, 타입
   인자를 닫는 `>`, nullable 표기 `?`로 끝나도 같다. 타입 인자는 여러 줄에 걸치거나 이름과 `<` 사이에 공백이 있거나 함수 타입을
   품어도 읽고, 그 함수 타입의 매개변수에 이름이 있어도(`List<(id: Int) -> String>`), 타입 어노테이션에 인자가 있어도
-  (`List<@Tag(1) String>`) 읽는다), 한글 같은 ASCII 밖 이름의
+  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
   함수(`fun 임시(): Retrofit { … }`)도 함수로 읽는다.
 - `query`·`snapshot`의 `--baseline`을 `dead`와 같은 64 MiB 상한으로 읽고, 초과를 `baseline file exceeds the 64 MiB limit`로 알린다.
   저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. `query`·`mcp`뿐 아니라 `reach`·
