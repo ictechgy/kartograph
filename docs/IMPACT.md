@@ -286,6 +286,8 @@ kartograph routes --role client --project . --graph-file aggregate-snapshot.json
 
 - 구성원은 capture 당시와 같은 바이트여야 한다. stale이거나 외부 입력을 찾을 수 없는(`missing-external-input`) 구성원은
   거부한다. witness 없는 수동 capture처럼 `unverified`인 구성원은 합치되 `aggregate-member-unverified:`로 남긴다.
+- `--include-paths`의 소스는 구성원마다 검증된 입력에서만 읽는다. compiler witness가 있으면 그 소스 목록이고, 없으면 capture가
+  지문을 남긴 `--source-root` 입력이다. 둘 다 없는 구성원의 경로는 복원하지 않고 `aggregate-member-sources-missing:`으로 알린다.
 - provenance는 해시를 바꾸지 않고 경로만 `--project` 기준으로 옮겨 합치며, 구성원 scope 목록(`memberScopes`)을 싣는다.
   신선도 검사는 witness scope가 이 목록 안에 있을 때만 받는다. `--scope`를 생략하면 `aggregate:<variant>`다.
 - 구성원 외부 슬롯은 `external/member-<n>/...`로 구분하며 `--input-bindings-output` 파일에 연결을 쓴다. 외부 입력이
