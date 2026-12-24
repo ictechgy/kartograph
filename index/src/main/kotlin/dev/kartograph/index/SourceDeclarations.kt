@@ -456,26 +456,31 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * `MutableList<Int>` 값을 받지 않는다.
      *
      * - 둘 다 표준 타입이면 수신 쪽이 값 쪽을 받아야 한다([standardReceives]). 값 쪽만 nullable이면(`String?` → `String`) 받지 못한다.
-     *   타입 매개변수가 불변인 자리([INVARIANT_ARGUMENTS])는 같은 타입만 받는다 — `MutableList<Number>`는 `MutableList<Int>`가 아니다.
+     * - 타입 매개변수가 불변인 자리([INVARIANT_ARGUMENTS])는 같은 타입만 받는다 — `MutableList<Number>`는 `MutableList<Int>`가 아니다.
+     *   같은 타입인지는 그 안쪽 타입 인자까지 본다([exact]): `MutableList<List<Number>>`는 `MutableList<List<Int>>`가 아니다.
      * - 표준 타입은 프로젝트 타입이 아니고, 프로젝트 타입은 상속할 수 없는 표준 타입([FINAL_TYPES])이 아니다.
-     * - 표준 타입 인자의 타입 인자도 같은 방법으로 견준다(`List<List<String>>`은 `MutableList<List<Int>>` 값을 받지 않는다).
+     * - 표준 타입 인자의 타입 인자도 같은 방법으로 견준다(`List<List<String>>`은 `MutableList<List<Int>>` 값을 받지 않고,
+     *   `List<List<Number>>`는 받는다).
      * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인
      *   인자도 견주지 않는다.
      *
      * 표의 타입은 상위 타입으로 올라가도 타입 인자의 자리가 같다(`MutableList<E>` → `List<E>` → `Iterable<E>`, `MutableMap<K, V>` →
      * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다.
+     *
+     * @param exact 참이면 [value]와 [receiver]가 같은 타입이어야 하는 자리다(불변인 자리의 안쪽). 모든 타입 인자를 불변으로 견준다
      */
-    private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard): Boolean {
+    private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard, exact: Boolean = false): Boolean {
         if (receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
         val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
         return value.arguments.indices.all { index ->
             val given = value.arguments[index]
+            val same = exact || index in invariant
             when (val expected = receiver.arguments[index]) {
                 is ResolvedType.Standard -> when (given) {
-                    is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected) &&
-                        if (index in invariant) expected.name == given.name && expected.nullable == given.nullable
+                    is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
+                        if (same) expected.name == given.name && expected.nullable == given.nullable
                         else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
-                    is ResolvedType.Project -> expected.name !in FINAL_TYPES
+                    is ResolvedType.Project -> !same && expected.name !in FINAL_TYPES
                     else -> true
                 }
                 is ResolvedType.Project -> given !is ResolvedType.Standard

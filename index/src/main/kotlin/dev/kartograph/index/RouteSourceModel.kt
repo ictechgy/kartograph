@@ -712,9 +712,9 @@ internal class RouteSourceFile(
      * 화살표(`List<() -> String>`), 그 괄호 안의 매개변수 이름 뒤 `:`(`List<(id: Int) -> String>`)다. 이름과 `<` 사이에는 공백이 올 수
      * 있다(`List <*>`).
      *
-     * 괄호는 타입 표기의 것만 받는다([typeParenthesisOpen]) — 함수 타입의 매개변수 목록, 함수 타입을 감싼 괄호, 타입 어노테이션의
-     * 인자(`List<@Tag(1) String>`)다. 어노테이션의 인자는 식이라 읽지 않고 건너뛴다. 그 밖의 괄호는 함수 호출이다: `a < min(), b >`와
-     * `a < maxOf(a, b), b >`는 비교 둘이다.
+     * 괄호는 타입 표기의 것만 받는다([typeParenthesisOpen]) — 함수 타입의 매개변수 목록, 함수 타입을 감싼 괄호, 타입 하나를 묶은
+     * 괄호(`Map<String, (Int)>`), 타입 어노테이션의 인자(`List<@Tag(1) String>`)다. 어노테이션의 인자는 식이라 읽지 않고 건너뛴다. 그
+     * 밖의 괄호는 함수 호출이다: `a < min(), b >`와 `a < maxOf(a, b), b >`는 비교 둘이다.
      *
      * 비교는 아니다: `a < b && c >`는 `&`에서, `x = left >`는 `<`를 만나기 전에, `if (a < b) x else y >`는 짝 없는 `)`에서, `low < 1,
      * high >`는 수 리터럴에서 걸린다. [close] 자신이 화살표(`->`)의 `>`여도 아니다. 이름만 쉼표로 이은 `f(a < b, c > d)`는 컴파일러도
@@ -757,30 +757,64 @@ internal class RouteSourceFile(
     }
 
     /**
-     * [close]의 `)`가 타입 표기의 괄호를 닫으면 짝이 되는 `(`의 위치다. 아니면 -1이다. 타입 표기의 괄호는 셋이다 — 화살표가 뒤따르는
-     * 함수 타입의 매개변수 목록(`(Int) -> String`), 함수 타입을 감싼 괄호(`((Int) -> String)?`), 타입 어노테이션의 인자(`@Tag(1)`)다.
-     * 이름 뒤에 붙은 그 밖의 괄호(`min()`, `maxOf(a, b)`)는 함수 호출이고 타입 표기가 아니다.
+     * [close]의 `)`가 타입 표기의 괄호를 닫으면 짝이 되는 `(`의 위치다. 아니면 -1이다. 타입 표기의 괄호는 넷이다 — 화살표가 뒤따르는
+     * 함수 타입의 매개변수 목록(`(Int) -> String`), 함수 타입을 감싼 괄호(`((Int) -> String)?`), 타입 어노테이션의 인자(`@Tag(1)`),
+     * 타입이 시작할 자리에서 타입 하나를 묶은 괄호(`Map<String, (Int)>`, `(Int).(String) -> String`의 수신 타입)다. 이름 뒤에 붙은 그
+     * 밖의 괄호(`min()`, `maxOf(a, b)`)는 함수 호출이고 타입 표기가 아니다.
      */
     private fun typeParenthesisOpen(close: Int): Int {
-        var depth = 0
-        var open = close
-        while (open >= 0) {
-            when (masked[open]) {
-                ')' -> depth++
-                '(' -> if (--depth == 0) break
-            }
-            open--
-        }
+        val open = parenthesisOpen(close)
         if (open < 0) return -1
-        val type = masked.startsWith("->", skipWhitespace(close + 1)) || "->" in masked.substring(open, close) || isAnnotationArguments(open)
+        val type = masked.startsWith("->", skipWhitespace(close + 1)) || "->" in masked.substring(open, close) ||
+            isAnnotationArguments(open) || startsType(open)
         return if (type) open else -1
     }
 
-    /** [open]의 `(`가 어노테이션의 인자 목록을 여는지 본다 — 바로 앞이 `@`로 시작하는 이름이다(`@Tag(`, `@pkg.Tag(`). */
+    /** [close]의 `)`와 짝이 되는 `(`의 위치다. 짝이 없으면 -1이다. */
+    private fun parenthesisOpen(close: Int): Int {
+        var depth = 0
+        for (open in close downTo 0) when (masked[open]) {
+            ')' -> depth++
+            '(' -> if (--depth == 0) return open
+        }
+        return -1
+    }
+
+    /**
+     * [open]의 `(`가 타입이 시작할 수 있는 자리에 있는지 본다 — 타입 인자 목록의 `<`와 `,` 뒤, 함수 타입의 `(`·`:`·`->` 뒤, 변성 표기
+     * `in`·`out` 뒤, 인자를 쓴 타입 어노테이션 뒤다(`@Tag(1) (Int)`). 그 밖의 이름 뒤는 함수 호출이다.
+     */
+    private fun startsType(open: Int): Boolean {
+        val before = skipWhitespaceBack(open - 1)
+        if (before < 0) return false
+        return when (val character = masked[before]) {
+            '<', ',', ':', '(' -> true
+            '>' -> masked.getOrNull(before - 1) == '-'
+            ')' -> parenthesisOpen(before).let { it >= 0 && isAnnotationArguments(it) }
+            else -> Character.isJavaIdentifierPart(character) && wordEndingAt(before) in VARIANCE_KEYWORDS
+        }
+    }
+
+    /** [open]의 `(`가 어노테이션의 인자 목록을 여는지 본다 — 앞이 `@`로 시작하는 이름이다(`@Tag(`, `@pkg.Tag (`, `@Tag /* 주석 */ (`). */
     private fun isAnnotationArguments(open: Int): Boolean {
-        var name = open - 1
+        val end = skipWhitespaceBack(open - 1)
+        var name = end
         while (name >= 0 && (Character.isJavaIdentifierPart(masked[name]) || masked[name] == '.')) name--
-        return name < open - 1 && masked.getOrNull(name) == '@'
+        return name < end && masked.getOrNull(name) == '@'
+    }
+
+    /** [from]에서 거꾸로 공백(주석은 [masked]에서 공백이다)을 건너뛴 첫 위치다. 처음까지 공백이면 -1이다. */
+    private fun skipWhitespaceBack(from: Int): Int {
+        var index = from
+        while (index >= 0 && masked[index].isWhitespace()) index--
+        return index
+    }
+
+    /** [end]에서 끝나는 이름 하나다. */
+    private fun wordEndingAt(end: Int): String {
+        var start = end
+        while (start > 0 && Character.isJavaIdentifierPart(masked[start - 1])) start--
+        return masked.substring(start, end + 1)
     }
 
     /** [from]부터 공백([Char.isWhitespace])을 건너뛴 첫 위치다. 끝까지 공백이면 [masked]의 길이다. */
@@ -1349,6 +1383,9 @@ internal class RouteSourceFile(
         )
         const val CONTINUATION_END = "+-*/.(,=?:&|%<>!"
         const val CONTINUATION_START = ".+-*/?:&|%)]"
+
+        /** 타입 인자 앞에 쓰는 변성 표기다. 그 뒤의 괄호는 타입을 묶은 괄호다(`List<out (Int)>`). */
+        val VARIANCE_KEYWORDS = setOf("in", "out")
 
         /** 지역 선언의 머리(`val`·`var`와 이름)다. 해석기가 묻는 이름은 참조 모양(ASCII 식별자)이다. */
         val LOCAL_HEAD: java.util.regex.Pattern = Regex("\\b(val|var)\\s+([A-Za-z_]\\w*)\\b").toPattern()

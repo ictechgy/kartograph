@@ -1327,6 +1327,53 @@ class RouteCallScannerTest {
                 fun other(call: MutableList<List<Int>>) = call("/real-other-nested-element")
                 fun same(call: MutableList<MutableList<String>>) = call("/shadowed-same-nested-element")
             }
+            class ColonNextLine {
+                val call
+                    : MutableList<Int> = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-element-colon-next-line")
+            }
+            class TypeNextLine {
+                val call:
+                    MutableList<Int> = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-element-type-next-line")
+            }
+            class SameColonNextLine {
+                val call
+                    : MutableList<String> = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/shadowed-same-element-colon-next-line")
+            }
+            class TextColonNextLine {
+                val call
+                    : CharSequence = "tag"
+                operator fun String.invoke(path: String) = this + path
+                fun use() = call("/real-charsequence-colon-next-line")
+            }
+            class TextOneLine {
+                val call: CharSequence = "tag"
+                operator fun String.invoke(path: String) = this + path
+                fun use() = call("/real-charsequence-one-line")
+            }
+            class NestedInvariant {
+                operator fun MutableList<List<Number>>.invoke(path: String) = path.length
+                fun narrower(call: MutableList<List<Int>>) = call("/real-invariant-narrower-nested-element")
+                fun same(call: MutableList<List<Number>>) = call("/shadowed-invariant-same-nested-element")
+                fun other(call: MutableList<List<String>>) = call("/real-invariant-other-nested-element")
+            }
+            class NestedMapKeys {
+                operator fun Map<List<Number>, String>.invoke(path: String) = path.length
+                fun narrower(call: Map<List<Int>, String>) = call("/real-invariant-narrower-nested-map-key")
+            }
+            class NestedCovariant {
+                operator fun List<List<Number>>.invoke(path: String) = path.length
+                fun use(call: MutableList<List<Int>>) = call("/shadowed-covariant-narrower-nested-element")
+            }
+            class InvariantProject {
+                operator fun MutableList<Any>.invoke(path: String) = path.length
+                fun use(call: MutableList<Ticket>) = call("/real-invariant-project-element-on-any")
+            }
             """,
         )
         val document = scan(wrappers)
@@ -1335,13 +1382,17 @@ class RouteCallScannerTest {
         // `MutableList<Int>` 값을 받지 않는다. `*`, `Any`, 상위 타입(`Number`), `out` 표기, 함수 자신의 타입 매개변수는 받는다.
         // `Comparable<in T>`는 `Comparable<Number>` 값을 `Comparable<Int>`로 받는다. 불변인 자리(`MutableList<E>`, `Map`의 키)는 같은
         // 타입만 받고, nullable 원소는 nullable이 아닌 원소 자리에 들지 못하며, 프로젝트 타입은 `String`이 아니다. 타입 표기를 여러 줄로
-        // 쓰거나 끝 쉼표를 붙여도 같은 타입이고, 타입 인자의 타입 인자도 견준다.
+        // 쓰거나 끝 쉼표를 붙여도, 이름과 `:` 사이나 `:` 뒤에서 줄을 바꿔도 같은 타입이다. 타입 인자의 타입 인자도 견주고, 불변인
+        // 자리에서는 안쪽 타입 인자까지 같아야 한다(`MutableList<List<Number>>`는 `MutableList<List<Int>>`가 아니다).
         assertEquals(
             listOf(
-                "/real-invariant-map-key", "/real-invariant-supertype-element", "/real-nullable-element", "/real-other-element",
-                "/real-other-element-body-property", "/real-other-element-constructor-property", "/real-other-element-local",
-                "/real-other-element-multi-line", "/real-other-element-trailing-comma", "/real-other-map-key", "/real-other-map-value",
-                "/real-other-map-value-multi-line", "/real-other-nested-element", "/real-project-element-on-int", "/real-project-element-on-string",
+                "/real-charsequence-colon-next-line", "/real-charsequence-one-line", "/real-invariant-map-key",
+                "/real-invariant-narrower-nested-element", "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element",
+                "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-nullable-element", "/real-other-element",
+                "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
+                "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
+                "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
+                "/real-other-nested-element", "/real-project-element-on-int", "/real-project-element-on-string",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1522,6 +1573,70 @@ class RouteCallScannerTest {
         // 어노테이션의 인자는 타입 인자 안에 올 수 있다.
         assertEquals(
             listOf("/real-call-comparison", "/real-call-with-arguments-comparison", "/real-parenthesized-comparison", "/real-simple"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a parenthesized type or a spaced annotation inside type arguments is still one call argument`() {
+        write("src/main/kotlin/dev/example/net/Probe.kt", "package dev.example.net\nfun probe(path: String, options: Any? = null): String = path")
+        val probe = HttpWrapperDeclaration(
+            language = "kotlin", kind = "function", owner = "dev.example.net.ProbeKt", name = "probe",
+            methodArg = null, pathArg = HttpWrapperArgument(0, "path"), defaultMethod = "GET",
+            methodEnum = emptyMap(), pathAnchor = "root", service = null,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.probe
+            @Target(AnnotationTarget.TYPE)
+            annotation class Rank(val rank: Int = 1)
+            @Target(AnnotationTarget.TYPE)
+            annotation class Label(val text: String = "")
+            class TwoParameters {
+                operator fun invoke(path: String, options: Any) = path + options
+            }
+            class Config(val probe: TwoParameters) {
+                fun grouped() = probe("/shadowed-grouped-type", mapOf<String, (Int)>("a" to 1))
+                fun cast(value: Any) = probe("/shadowed-grouped-cast", value as Map<(String), Int>)
+                fun receiver() = probe("/shadowed-grouped-receiver", emptyMap<String, (Int).(String) -> String>())
+                fun projected() = probe("/shadowed-grouped-projection", emptyMap<String, List<out (Int)>>())
+                fun annotatedGroup() = probe("/shadowed-annotated-grouped-type", emptyMap<String, @Rank(1) (Int)>())
+                fun plain() = probe("/shadowed-plain-type", mapOf<String, Int>("a" to 1))
+                fun callback() = probe("/shadowed-nullable-function-type", emptyMap<String, ((Int) -> String)?>())
+                fun spaced() = probe("/shadowed-spaced-annotation", emptyMap<String, @Rank (1) Int>())
+                fun commented() = probe("/shadowed-commented-annotation", emptyMap<String, @Rank /* keep */ (1) Int>())
+                fun text() = probe("/shadowed-spaced-text-annotation", emptyMap<String, @Label ("x") Int>())
+            }
+            class ThreeParameters {
+                operator fun invoke(path: String, left: Any, right: Any) = path + left + right
+            }
+            class Wide(val probe: ThreeParameters) {
+                fun grouped() = probe("/real-grouped-type", mapOf<String, (Int)>("a" to 1))
+                fun cast(value: Any) = probe("/real-grouped-cast", value as Map<(String), Int>)
+                fun receiver() = probe("/real-grouped-receiver", emptyMap<String, (Int).(String) -> String>())
+                fun projected() = probe("/real-grouped-projection", emptyMap<String, List<out (Int)>>())
+                fun annotatedGroup() = probe("/real-annotated-grouped-type", emptyMap<String, @Rank(1) (Int)>())
+                fun plain() = probe("/real-plain-type", mapOf<String, Int>("a" to 1))
+                fun callback() = probe("/real-nullable-function-type", emptyMap<String, ((Int) -> String)?>())
+                fun spaced() = probe("/real-spaced-annotation", emptyMap<String, @Rank (1) Int>())
+                fun commented() = probe("/real-commented-annotation", emptyMap<String, @Rank /* keep */ (1) Int>())
+                fun text() = probe("/real-spaced-text-annotation", emptyMap<String, @Label ("x") Int>())
+            }
+            """,
+        )
+        val document = scan(listOf(probe))
+
+        // 타입 하나를 묶은 괄호(`(Int)`, `(Int).(String) -> String`)와 이름 뒤에 공백이나 주석을 둔 어노테이션의 인자(`@Rank (1)`)는
+        // 타입 인자 안에 올 수 있다. 어느 표기든 호출 인자는 둘이라 매개변수 둘인 `invoke`가 받고, 매개변수 셋인 `invoke`는 받지 못해
+        // 래퍼 호출이다 — 괄호를 뗀 표기(`plain`)와 답이 같아야 한다.
+        assertEquals(
+            listOf(
+                "/real-annotated-grouped-type", "/real-commented-annotation", "/real-grouped-cast", "/real-grouped-projection",
+                "/real-grouped-receiver", "/real-grouped-type", "/real-nullable-function-type", "/real-plain-type", "/real-spaced-annotation",
+                "/real-spaced-text-annotation",
+            ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
     }

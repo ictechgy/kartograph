@@ -307,7 +307,8 @@ class RetrofitBaseUrlTest {
 
     @Test
     fun `type arguments over several lines, after a space or holding a function type end a local function`() {
-        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi")
+        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi") +
+            listOf("GroupApi", "ReceiverApi", "SpacedApi", "CommentedApi", "TextApi")
         names.forEach { name ->
             write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
         }
@@ -389,6 +390,41 @@ class RetrofitBaseUrlTest {
                 return Retrofit.Builder().baseUrl("https://call.example/").build()
             }
             fun callApi(left: Int, right: Int, limit: Int?) = callProvider(left, right, limit).create(CallApi::class.java)
+
+            fun groupProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.group.example/").build()
+                fun helper() = value as List<(String)>
+                return Retrofit.Builder().baseUrl("https://second.group.example/").build()
+            }
+            fun groupApi(flag: Boolean, value: Any) = groupProvider(flag, value).create(GroupApi::class.java)
+
+            fun receiverProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.receiver.example/").build()
+                fun helper() = value as Map<String, (Int).(String) -> String>
+                return Retrofit.Builder().baseUrl("https://second.receiver.example/").build()
+            }
+            fun receiverApi(flag: Boolean, value: Any) = receiverProvider(flag, value).create(ReceiverApi::class.java)
+
+            fun spacedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.spaced.example/").build()
+                fun helper() = value as List<@Rank (1) String>
+                return Retrofit.Builder().baseUrl("https://second.spaced.example/").build()
+            }
+            fun spacedApi(flag: Boolean, value: Any) = spacedProvider(flag, value).create(SpacedApi::class.java)
+
+            fun commentedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.commented.example/").build()
+                fun helper() = value as List<@Rank /* keep */ (1) String>
+                return Retrofit.Builder().baseUrl("https://second.commented.example/").build()
+            }
+            fun commentedApi(flag: Boolean, value: Any) = commentedProvider(flag, value).create(CommentedApi::class.java)
+
+            fun textProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.text.example/").build()
+                fun helper() = value as List<@Label ("x") String>
+                return Retrofit.Builder().baseUrl("https://second.text.example/").build()
+            }
+            fun textApi(flag: Boolean, value: Any) = textProvider(flag, value).create(TextApi::class.java)
             """,
         )
         val document = scan()
@@ -406,6 +442,10 @@ class RetrofitBaseUrlTest {
         assertEquals(listOf("root first.rank.example /status", "root second.rank.example /status"), hosts("rank"))
         assertEquals(listOf("root first.key.example /status", "root second.key.example /status"), hosts("key"))
         assertEquals(listOf("root call.example /status"), hosts("call"))
+        // 타입 하나를 묶은 괄호와, 이름 뒤에 공백이나 주석을 둔 어노테이션의 인자도 타입 인자 안의 표기다.
+        listOf("group", "receiver", "spaced", "commented", "text").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
         assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
     }
 
