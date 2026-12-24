@@ -15,6 +15,7 @@ import dev.kartograph.core.GenerationSource
 import dev.kartograph.core.InputFingerprint
 import dev.kartograph.core.NodeAttribute
 import dev.kartograph.core.NodeId
+import dev.kartograph.core.RetentionReason
 import dev.kartograph.export.McpJsonCodec
 import dev.kartograph.export.QuerySnapshot
 import dev.kartograph.export.ExternalInputBindingsCodec
@@ -219,6 +220,66 @@ class SnapshotMergeCliTest {
 
         assertEquals(2, rejected.first, rejected.second)
         assertContains(rejected.second, "merged snapshot exceeds 1 MiB; use --compact or increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}")
+    }
+
+    @Test
+    fun `merge keeps the owner of an inlined private constant exactly as one capture of the same classes does`(@TempDir root: Path) {
+        // javac는 Keys.LIMIT 읽기를 iconst_3으로 바꿔 field 읽기 간선을 남기지 않는다. lib만 캡처하면 진입점이 없어 Outer가
+        // 도달하지 않고, 합친 그래프에서 app의 main이 Outer에 닿은 뒤에야 중첩 범위가 열린다.
+        fun capture(project: Path, entry: Boolean): Pair<QuerySnapshot, QuerySnapshot> {
+            val libClasses = Files.createDirectories(project.resolve("lib/build/classes"))
+            val appClasses = Files.createDirectories(project.resolve("app/build/classes"))
+            fun write(relative: String, text: String) = project.resolve(relative).also { Files.createDirectories(it.parent); Files.writeString(it, text) }
+            fun compile(output: Path, classpath: Path?, source: Path) {
+                val options = listOf("-d", output.toString()) + (classpath?.let { listOf("-cp", it.toString()) } ?: emptyList())
+                assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, *(options + source.toString()).toTypedArray()))
+            }
+            compile(libClasses, null, write("lib/src/lib/Outer.java", "package lib; public class Outer { " +
+                "static class Keys { private static final int LIMIT = 3; } public static int limit() { return Keys.LIMIT; } }"))
+            // 대조군의 Main은 진입점(public static main)이 아니라 어디서도 Outer에 닿지 않는다.
+            val method = if (entry) "public static void main(String[] args)" else "static void start()"
+            compile(appClasses, libClasses, write("app/src/app/Main.java",
+                "package app; public class Main { $method { System.out.println(lib.Outer.limit()); } }"))
+            fun snapshot(vararg arguments: String): String =
+                run("snapshot", *arguments).also { assertEquals(0, it.first, it.second) }.stdout
+            val single = snapshot("--project", project.toString(), "--classes", appClasses.toString(), "--classes", libClasses.toString())
+            val lib = project.resolve("lib/build/snapshot.json")
+            val app = project.resolve("app/build/snapshot.json")
+            val bindings = project.resolve("app/build/bindings.json")
+            Files.writeString(lib, snapshot("--project", project.resolve("lib").toString(), "--classes", libClasses.toString(), "--scope", ":lib:jvm"))
+            Files.writeString(app, snapshot("--project", project.resolve("app").toString(), "--classes", appClasses.toString(),
+                "--classpath", libClasses.toString(), "--scope", ":app:jvm"))
+            val slot = QuerySnapshotCodec.parse(Files.readString(app)).provenance!!.inputs.single { it.role == "classpath" }.path
+            Files.writeString(bindings, ExternalInputBindingsCodec.render(mapOf(slot to libClasses.toString())))
+            val merged = run("snapshot", "merge", "--project", project.toString(),
+                "--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString(),
+                "--module", "lib", "--graph-file", lib.toString(), "--input-bindings-output", project.resolve("out/bindings.json").toString())
+            assertEquals(0, merged.first, merged.second)
+            return QuerySnapshotCodec.parse(single) to QuerySnapshotCodec.parse(merged.stdout)
+        }
+        val keys = NodeId("class:lib/Outer\$Keys")
+        val limit = NodeId("field:lib/Outer\$Keys#LIMIT:I")
+        fun reasons(snapshot: QuerySnapshot) = snapshot.retention.map { it.nodeId to it.reason }.toSet()
+        fun state(snapshot: QuerySnapshot, directory: Path): String {
+            val file = directory.resolve("query-${snapshot.scope?.replace(':', '_')}.json").also { Files.writeString(it, QuerySnapshotCodec.render(snapshot)) }
+            val result = run("query", keys.value, "--graph-file", file.toString())
+            assertEquals(0, result.first, result.second)
+            return Regex("\"state\"\\s*:\\s*\"([a-z]+)\"").find(result.stdout)!!.groupValues[1]
+        }
+
+        val (single, merged) = capture(root.resolve("entry"), entry = true)
+        assertTrue(limit in single.graph.nodes, single.graph.nodeIds.toString())
+        assertContains(reasons(single), keys to RetentionReason.INLINE_CONSTANT)
+        assertEquals(reasons(single), reasons(merged), "merging the two module captures keeps what one capture keeps")
+        assertEquals("retained", state(single, root))
+        assertEquals("retained", state(merged, root))
+
+        // 진입점이 없으면 어느 쪽도 Outer에 닿지 않는다. 다시 넓히는 일이 무조건 보존이 되지 않는다.
+        val (idleSingle, idleMerged) = capture(root.resolve("idle"), entry = false)
+        assertFalse(reasons(idleSingle).any { (id, _) -> id == keys || id == limit })
+        assertEquals(reasons(idleSingle), reasons(idleMerged))
+        assertEquals("unreachable", state(idleSingle, root))
+        assertEquals("unreachable", state(idleMerged, root))
     }
 
     /** `core` 라이브러리와 이를 호출하는 `app` 모듈을 각자 캡처한 두 snapshot이다. */

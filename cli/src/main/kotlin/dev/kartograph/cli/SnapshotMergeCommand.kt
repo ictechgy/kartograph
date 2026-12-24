@@ -1,5 +1,6 @@
 package dev.kartograph.cli
 
+import dev.kartograph.analysis.DefaultRetention
 import dev.kartograph.core.CodeGraph
 import dev.kartograph.core.KartographVersion
 import dev.kartograph.export.ExternalInputBindingsCodec
@@ -103,7 +104,10 @@ internal object SnapshotMergeCommand {
         if (after != before) throw MergeException("member inputs changed while merging; rebuild and recapture the member snapshots")
         val first = members.first().snapshot
         val suppressed = members.flatMap { it.snapshot.suppressed }.filterTo(mutableSetOf()) { it in graph.nodes }
-        val snapshot = QuerySnapshot(graph, SnapshotAggregation.retention(members), limitations, suppressed,
+        // 구성원 근거는 모듈 안에서 도달한 class만 보고 계산됐다. 합친 그래프에서 새로 도달한 class의 범위 상수와 private 보고의
+        // 외부 진입 member를 다시 넓혀, 같은 class root를 한 번에 캡처한 결과와 도달·보존이 같게 한다.
+        val retention = DefaultRetention.expandReached(graph, SnapshotAggregation.retention(members), first.includePrivateMembers)
+        val snapshot = QuerySnapshot(graph, retention, limitations, suppressed,
             first.includePrivateMembers, revision = first.revision, scope = label, provenance = provenance,
             // 구성원 문서의 marker가 아니라 이 명령이 방금 만든 graph의 관측 결과를 기준으로 한다.
             callSiteLinesCaptured = true, externalRetentionContexts = SnapshotAggregation.externalRetentionContexts(members))
@@ -243,5 +247,6 @@ internal object SnapshotMergeCommand {
         Members with captured generation evidence, including captures with zero admitted declarations, are refused.
         Query those original member snapshots separately; generation provenance is not rebased by this command.
         Retention evidence is combined per member; keep rules and manifests are not re-evaluated across modules.
+        Evidence that depends on reachability (scoped inline constants, private member entries) is expanded again on the merged graph.
     """.trimIndent() + "\n"
 }
