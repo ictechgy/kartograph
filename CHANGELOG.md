@@ -21,6 +21,8 @@
   알린다. 문구는 고정이며 경로나 입력 원문을 싣지 않는다. 스캔 자체의 실패 문구와 종료 코드(2)는 그대로다.
 - snapshot 크기 오류가 이미 쓴 `--compact`나 이미 최대인 `--snapshot-max-mib`를 다시 권하지 않고, 상한을 올리면 읽는 명령에도 같은
   값이 필요하다고 알린다(`snapshot`·`snapshot merge`).
+- 소스 스캐너가 Kotlin 주 생성자의 함수 타입 `->`나 비교 연산을 타입 매개변수의 닫는 꺾쇠로 세지 않는다. `class A(val f: () -> Unit = {}) {`
+  처럼 기본값까지 있으면 클래스 몸체를 놓쳐, 그 안의 선언 줄과 `routes`가 쓰는 상수의 소유 타입이 빠졌다.
 - 라이브러리 body가 부르는 재정의(`Thread`가 부르는 `Runnable.run`, `sortedWith`가 부르는 `Comparator.compare`, 외부 abstract
   callback, `java.lang.Object`의 `equals`·`hashCode`·`toString`·`finalize`·`clone`)를 소유 project 타입이 도달할 때만
   새 `libraryCallbackModel` origin 간선으로 잇는다(`EdgeOrigin.LIBRARY_CALLBACK_MODEL`, enum 끝에 추가해 기존 ordinal 유지).
@@ -171,6 +173,10 @@
 
 ### Added
 
+- `--include-paths --project`가 Kotlin enum 상수, companion property의 field(이름 붙은 companion 포함), 주 생성자의 `val`·`var`
+  property에 선언 줄을 채운다. class 파일에는 field 줄이 없어 전에는 모두 비어 있었다. 같은 이름의 선언이 하나일 때만 붙이고
+  `Companion`·`INSTANCE`처럼 compiler가 만든 field는 비워 둔다. 기존 `sourceDeclarationLocation` 표시를 그대로 쓰지만, 비어 있던
+  `location.line`과 `sourceDeclaration`이 채워지므로 이 옵션으로 만든 그래프와 snapshot의 바이트가 바뀐다.
 - isthmus `http-limitation-scope`의 `dynamicScope` 생산자 규칙(`scope.dynamic-validate`·`scope.dynamic-applies`)을
   `RouteLimitationScopes.dynamicScopeProblem`·`dynamicApplies`로 구현하고, 공유 적합성 벡터를 isthmus `c76e105`로 다시
   벤더링했다(`sql-relations` 추가). kartograph는 아직 `dynamicScope`를 내지 않는다. `sql-relations` 케이스는 실제

@@ -261,17 +261,24 @@ internal class RouteSourceFile(
         return result
     }
 
-    /** 타입 머리 뒤 몸체 `{` 위치를 찾는다 — 괄호 밖 줄바꿈에서 이어지지 않으면 몸체 없는 선언이다. */
+    /**
+     * 타입 머리 뒤 몸체 `{` 위치를 찾는다 — 괄호 밖 줄바꿈에서 이어지지 않으면 몸체 없는 선언이다.
+     * 꺾쇠는 괄호 밖에서만 센다. 생성자 안의 `->`나 비교 연산을 닫는 꺾쇠로 세면 `(val f: () -> Unit = {})`에서 머리가 일찍 끝난다.
+     */
     private fun typeHeader(from: Int): Pair<Int, Int> {
-        var depth = 0
+        var parentheses = 0
+        var angles = 0
         var index = from
         while (index < masked.length) {
+            val outside = parentheses <= 0 && angles <= 0
             when (masked[index]) {
-                '(', '<' -> depth++
-                ')', '>' -> depth--
-                '{' -> if (depth <= 0) return index to index
-                ';', '}', '=' -> if (depth <= 0) return -1 to index
-                '\n' -> if (depth <= 0 && !typeHeaderContinues(index)) return -1 to index
+                '(' -> parentheses++
+                ')' -> parentheses--
+                '<' -> if (parentheses <= 0) angles++
+                '>' -> if (parentheses <= 0 && masked[index - 1] != '-') angles--
+                '{' -> if (outside) return index to index
+                ';', '}', '=' -> if (outside) return -1 to index
+                '\n' -> if (outside && !typeHeaderContinues(index)) return -1 to index
             }
             index++
         }

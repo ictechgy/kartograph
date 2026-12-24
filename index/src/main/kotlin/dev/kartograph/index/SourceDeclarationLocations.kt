@@ -68,7 +68,7 @@ public object SourceDeclarationLocations {
             if (source.packageName != expectedPackage) return@map node
             val key = declarationKey(node, identity) ?: return@map node
             val candidates = jvmCandidates[identity.owner to key].orEmpty()
-            val locations = source.declarations[key].orEmpty()
+            val locations = source.declarations[if (relative.endsWith(".kt")) kotlinSourceKey(node, key) else key].orEmpty()
             val declaration = if (candidates.size == 1 && locations.size == 1) locations.single()
             else overloads.getOrPut(Triple(relative, identity.owner, key)) {
                 matchedOverloads(candidates, locations, paths)
@@ -89,7 +89,7 @@ public object SourceDeclarationLocations {
         return located.withCompilerSourceFactsFrom(graph)
     }
 
-    private enum class DeclarationKind { TYPE, JAVA_FIELD, KOTLIN_PROPERTY, METHOD, CONSTRUCTOR }
+    private enum class DeclarationKind { TYPE, JAVA_FIELD, KOTLIN_PROPERTY, KOTLIN_ENUM_ENTRY, KOTLIN_COMPANION_PROPERTY, METHOD, CONSTRUCTOR }
 
     private data class DeclarationKey(
         val owners: List<String>,
@@ -107,6 +107,8 @@ public object SourceDeclarationLocations {
         val identifierOffset: Int? = offset,
         val parameterDescriptor: String? = null,
         val endOffset: Int = offset,
+        /** 주 생성자 프로퍼티의 owner다. 머리는 그 타입의 몸체 밖이라 위치만으로 owner를 알 수 없다. */
+        val headerOf: RouteTypeDecl? = null,
     )
 
     private data class JvmIdentity(
@@ -180,6 +182,18 @@ public object SourceDeclarationLocations {
             )
             else -> null
         }
+    }
+
+    /**
+     * Kotlin class의 JVM field 중 metadata가 property로 바꾸지 않고 남긴 것의 source 선언 key다. enum 상수이거나, companion
+     * property라서 field만 바깥 class에 static으로 있는 경우다. compiler가 만든 `Companion`·`INSTANCE`는 같은 이름의
+     * companion property가 없어 찾지 못한다.
+     */
+    private fun kotlinSourceKey(node: GraphNode, key: DeclarationKey): DeclarationKey = when {
+        node.kind != NodeKind.FIELD -> key
+        NodeAttribute.ENUM_CONSTANT in node.attributes -> key.copy(kind = DeclarationKind.KOTLIN_ENUM_ENTRY)
+        JvmModifier.STATIC in node.jvmModifiers -> key.copy(kind = DeclarationKind.KOTLIN_COMPANION_PROPERTY)
+        else -> key
     }
 
     private fun identity(node: GraphNode): JvmIdentity? {
@@ -263,7 +277,7 @@ public object SourceDeclarationLocations {
         val raw = buildList {
             file.types.forEach { type ->
                 val header = file.masked.substring(type.start, (type.start + MAX_HEADER_CHARS).coerceAtMost(file.masked.length))
-                val name = TYPE_IDENTIFIER.find(header)?.groups?.get(1)
+                val name = TYPE_IDENTIFIER.matchAt(header, 0)?.groups?.get(1)
                 add(RawDeclaration(type.start, DeclarationKind.TYPE, type.name,
                     identifierOffset = name?.takeIf { it.value == type.name }?.range?.first?.plus(type.start)))
             }
@@ -297,6 +311,10 @@ public object SourceDeclarationLocations {
                         inTypeHeader(headerRanges, declaration.offset)
                     }
                 }
+                file.types.forEach { type ->
+                    addAll(enumEntries(file, type))
+                    addAll(primaryConstructorProperties(file, type))
+                }
             }
         }
         val offsets = buildSet {
@@ -313,7 +331,11 @@ public object SourceDeclarationLocations {
         val result = mutableMapOf<DeclarationKey, MutableList<DeclarationLocation>>()
         raw.forEach { declaration ->
             val scopes = owners[declaration.offset] ?: return@forEach
-            val key = if (declaration.kind == DeclarationKind.TYPE) {
+            var companionKey: DeclarationKey? = null
+            val key = if (declaration.headerOf != null) {
+                if (functionDepths[declaration.offset] != 0) return@forEach
+                DeclarationKey(scopes.map { it.name } + declaration.headerOf.name, declaration.kind, declaration.name)
+            } else if (declaration.kind == DeclarationKind.TYPE) {
                 DeclarationKey(scopes.map { it.name } + declaration.name, declaration.kind, declaration.name)
             } else {
                 val owner = scopes.lastOrNull() ?: return@forEach
@@ -321,18 +343,118 @@ public object SourceDeclarationLocations {
                     delimiterDepths[declaration.offset] != delimiterDepths[owner.bodyStart + 1] ||
                     declaration.sourceOwner?.let { it != owner.name } == true
                 ) return@forEach
+                if (declaration.kind == DeclarationKind.KOTLIN_PROPERTY && owner.companion) {
+                    companionKey = DeclarationKey(scopes.dropLast(1).map { it.name }, DeclarationKind.KOTLIN_COMPANION_PROPERTY, declaration.name)
+                }
                 DeclarationKey(scopes.map { it.name }, declaration.kind, declaration.name, declaration.arity)
             }
             val evidence = declaration.identifierOffset?.let { offset ->
                 val line = lineAt(lineStarts, offset)
                 SourceDeclarationEvidence(file.relative, sourceSha256, offset, line, offset - lineStarts[line - 1] + 1)
             }
-            result.getOrPut(key) { mutableListOf() } += DeclarationLocation(
+            val location = DeclarationLocation(
                 lineAt(lineStarts, declaration.offset), evidence, declaration.parameterDescriptor,
                 lineAt(lineStarts, declaration.endOffset),
             )
+            listOfNotNull(key, companionKey).forEach { result.getOrPut(it) { mutableListOf() } += location }
         }
         return SourceDeclarations(file.packageName, result.mapValues { it.value.toList() })
+    }
+
+    /**
+     * Kotlin enum [type]의 상수 이름이다. 몸체의 첫 `;` 앞에서 어노테이션·인자·상수 몸체 밖에 있는 이름만 읽는다.
+     */
+    private fun enumEntries(file: RouteSourceFile, type: RouteTypeDecl): List<RawDeclaration> {
+        if (type.bodyStart < 0 || !ENUM_MODIFIER.containsMatchIn(file.modifiersBefore(type.start))) return emptyList()
+        val text = file.masked
+        val entries = mutableListOf<RawDeclaration>()
+        var expectsName = true
+        var index = type.bodyStart + 1
+        while (index < type.bodyEnd) {
+            when (val character = text[index]) {
+                ';' -> return entries
+                ',' -> expectsName = true
+                '(', '[', '{', '<' -> index = skipBalanced(text, index, type.bodyEnd) - 1
+                '@' -> index = annotationNameEnd(text, index, type.bodyEnd) - 1
+                else -> if (expectsName && (character == '`' || Character.isJavaIdentifierStart(character))) {
+                    val quoted = character == '`'
+                    val start = if (quoted) index + 1 else index
+                    var end = start
+                    while (end < type.bodyEnd && if (quoted) text[end] != '`' else Character.isJavaIdentifierPart(text[end])) end++
+                    entries += RawDeclaration(start, DeclarationKind.KOTLIN_ENUM_ENTRY, text.substring(start, end))
+                    expectsName = false
+                    index = if (quoted) end else end - 1
+                }
+            }
+            index++
+        }
+        return entries
+    }
+
+    /** Kotlin [type]의 주 생성자 괄호 바로 안에 있는 `val`·`var`다. 기본값 람다의 지역 변수는 더 깊어 읽지 않는다. */
+    private fun primaryConstructorProperties(file: RouteSourceFile, type: RouteTypeDecl): List<RawDeclaration> {
+        val text = file.masked
+        val open = primaryConstructorOpen(text, type) ?: return emptyList()
+        val properties = mutableListOf<RawDeclaration>()
+        var index = open + 1
+        while (index < type.headerEnd && text[index] != ')') {
+            when (text[index]) {
+                '(', '[', '{' -> index = skipBalanced(text, index, type.headerEnd)
+                'v' -> {
+                    val match = KOTLIN_PROPERTY.matchAt(text, index)
+                    if (match != null) {
+                        properties += RawDeclaration(match.groups[1]!!.range.first, DeclarationKind.KOTLIN_PROPERTY, match.groupValues[1], headerOf = type)
+                    }
+                    index = match?.range?.last?.plus(1) ?: (index + 1)
+                }
+                else -> index++
+            }
+        }
+        return if (index < type.headerEnd) properties else emptyList()
+    }
+
+    /** 타입 이름 뒤 타입 매개변수·어노테이션·수식어를 지나 만나는 주 생성자의 `(` 위치다. 주 생성자가 없으면 null이다. */
+    private fun primaryConstructorOpen(text: String, type: RouteTypeDecl): Int? {
+        var index = (TYPE_IDENTIFIER.matchAt(text, type.start) ?: return null).range.last + 1
+        while (index < type.headerEnd) {
+            val character = text[index]
+            index = when {
+                character == '(' -> return index
+                character.isWhitespace() -> index + 1
+                character == '<' -> skipBalanced(text, index, type.headerEnd)
+                character == '@' -> {
+                    val end = annotationNameEnd(text, index, type.headerEnd)
+                    if (end < type.headerEnd && text[end] in "(<[") skipBalanced(text, end, type.headerEnd) else end
+                }
+                else -> CONSTRUCTOR_MODIFIER.matchAt(text, index)?.range?.last?.plus(1) ?: return null
+            }
+        }
+        return null
+    }
+
+    /** [at]의 `@` 뒤 어노테이션 이름(사용 지점 대상과 한정자 포함)이 끝나는 위치다. */
+    private fun annotationNameEnd(text: String, at: Int, limit: Int): Int {
+        var end = at + 1
+        while (end < limit && (Character.isJavaIdentifierPart(text[end]) || text[end] == '.' || text[end] == ':')) end++
+        return end
+    }
+
+    /** [open]의 여는 괄호와 짝인 괄호 다음 위치다. `<`는 함수 타입의 `->`를 닫는 괄호로 세지 않는다. 짝이 없으면 [limit]이다. */
+    private fun skipBalanced(text: String, open: Int, limit: Int): Int {
+        val angle = text[open] == '<'
+        var depth = 0
+        var index = open
+        while (index < limit) {
+            when (text[index]) {
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> depth--
+                '<' -> if (angle) depth++
+                '>' -> if (angle && text[index - 1] != '-') depth--
+            }
+            index++
+            if (depth == 0) return index
+        }
+        return limit
     }
 
     private fun functionDeclaration(
@@ -613,7 +735,9 @@ public object SourceDeclarationLocations {
     private val KOTLIN_PLAIN_PARAMETER = Regex("[A-Za-z_]\\w*\\s*:\\s*([A-Za-z_][\\w.]*)")
     private val UNSUPPORTED_OVERLOAD_CONTEXT = Regex("\\b(?:typealias|suspend|context)\\b")
     private val JAVA_INHERITANCE = Regex("\\b(?:extends|implements)\\b")
-    private val TYPE_IDENTIFIER = Regex("^(?:class|interface|object)\\s+([A-Za-z_]\\w*)")
+    private val TYPE_IDENTIFIER = Regex("(?:class|interface|object)\\s+([A-Za-z_]\\w*)")
+    private val ENUM_MODIFIER = Regex("\\benum\\b")
+    private val CONSTRUCTOR_MODIFIER = Regex("(?:public|internal|protected|private|constructor)\\b")
     private val JAVA_HEADER_MODIFIERS = Regex("\\b(?:public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\\b")
     private val JAVA_HEADER_ANNOTATIONS = Regex("@[A-Za-z_][\\w.]*(?:\\s*\\([^)]*\\))?")
     private val KOTLIN_PROPERTY = Regex("\\b(?:val|var)[ \\t]+([A-Za-z_]\\w*)\\b")

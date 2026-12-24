@@ -67,8 +67,14 @@ plain v1·compact v2 query snapshot도 외부 호출 operand target이 없거나
 소유자·직접 member 범위를 대조해 빠진 줄을 채운다. 기존 compiler 줄은 보존하며 지역·생성·
 accessor·file facade·같은 arity의 모호한 overload는 추측하지 않는다.
 추가 줄은 `sourceDeclarationLocation` attribute로 구분한다. 현재 소스의 어휘적 관찰이며
-classfile과 소스의 빌드 신선도를 증명하지 않는다. Kotlin primary-constructor property·생성자,
-top-level member, Java 다중 field 선언 및 모든 언어 구문을 복원한다고 보장하지 않는다.
+classfile과 소스의 빌드 신선도를 증명하지 않는다. Kotlin 주 생성자 자체, top-level member,
+Java enum 상수 및 모든 언어 구문을 복원한다고 보장하지 않는다.
+
+JVM class 파일에는 field 줄이 없으므로 Kotlin field의 줄은 모두 이 보강에서 온다. enum 상수,
+companion property(field만 바깥 class에 static으로 있는 것, 이름 붙은 companion 포함), 주 생성자의
+`val`·`var`는 같은 이름의 선언이 하나일 때만 채운다. compiler가 만든 `Companion`(또는 companion 이름)과
+object의 `INSTANCE`에는 선언 줄이 없어 비워 둔다. 전에는 비어 있던 `location.line`이 채워지므로
+`--include-paths`로 만든 그래프와 snapshot의 바이트가 이전 버전과 다르다.
 
 확정할 수 있는 직접 선언에는 기존 compiler `location`과 별도로 `sourceDeclaration`을 싣는다.
 이 필드는 project 상대 `path`, raw bytes의 `sourceSha256`, 0부터 시작하는 `offsetUtf16`,
