@@ -307,7 +307,7 @@ class RetrofitBaseUrlTest {
 
     @Test
     fun `type arguments over several lines, after a space or holding a function type end a local function`() {
-        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NestedApi", "LessApi")
+        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi")
         names.forEach { name ->
             write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
         }
@@ -343,8 +343,15 @@ class RetrofitBaseUrlTest {
             }
             fun arrowApi(flag: Boolean, value: Any) = arrowProvider(flag, value).create(ArrowApi::class.java)
 
+            fun namedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.named.example/").build()
+                fun helper() = value as List<(id: Int) -> String>
+                return Retrofit.Builder().baseUrl("https://second.named.example/").build()
+            }
+            fun namedApi(flag: Boolean, value: Any) = namedProvider(flag, value).create(NamedApi::class.java)
+
             fun nestedProvider(value: Any): Retrofit {
-                fun helper() = value as Map<String, List<(Int, Map<@Tag String, *>) -> Pair<Int, String>>>
+                fun helper() = value as Map<String, List<(index: Int, tags: Map<@Tag String, *>) -> Pair<Int, String>>>
                 return Retrofit.Builder().baseUrl("https://nested.example/").build()
             }
             fun nestedApi(value: Any) = nestedProvider(value).create(NestedApi::class.java)
@@ -354,8 +361,10 @@ class RetrofitBaseUrlTest {
                     (limit ?: return false)
                 fun picked(): Boolean = (if (left < right) left else right) >
                     (limit ?: return false)
-                fun arrow(): (Int) -> Boolean = { it ->
-                    it > (limit ?: return@arrow { false }) }
+                fun fallback(): Boolean = left < right && maxOf(limit ?: left, right) >
+                    (limit ?: return false)
+                fun arrow(): (Int) -> Boolean = check@{ it ->
+                    it > (limit ?: return@check false) }
                 return Retrofit.Builder().baseUrl("https://less.example/").build()
             }
             fun lessApi(left: Int, right: Int, limit: Int?) = lessProvider(left, right, limit).create(LessApi::class.java)
@@ -367,6 +376,8 @@ class RetrofitBaseUrlTest {
         assertEquals(listOf("root first.map.example /status", "root second.map.example /status"), hosts("map"))
         assertEquals(listOf("root first.space.example /status", "root second.space.example /status"), hosts("space"))
         assertEquals(listOf("root first.arrow.example /status", "root second.arrow.example /status"), hosts("arrow"))
+        // 함수 타입의 매개변수에 이름을 붙여도(`(id: Int) -> String`) 타입 인자다.
+        assertEquals(listOf("root first.named.example /status", "root second.named.example /status"), hosts("named"))
         assertEquals(listOf("root nested.example /status"), hosts("nested"))
         // `<`가 앞에 있어도 비교 연산자 `>`는 피연산자를 기다린다. 이어진 줄의 return은 지역 함수의 반환이다.
         assertEquals(listOf("root less.example /status"), hosts("less"))

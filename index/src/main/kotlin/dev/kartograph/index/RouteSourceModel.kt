@@ -708,8 +708,9 @@ internal class RouteSourceFile(
 
     /**
      * [close]의 `>`가 타입 인자 목록을 닫는지 본다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자만 있고 그 `<` 앞에 이름이 올 때다 — 이름, `.`,
-     * `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와 화살표(`List<() -> String>`)다. 이름과 `<` 사이에는 공백이 올 수
-     * 있다(`List <*>`). 괄호는 그 안에서 짝이 맞아야 한다.
+     * `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와 화살표(`List<() -> String>`), 그 괄호 안의
+     * 매개변수 이름 뒤 `:`(`List<(id: Int) -> String>`)다. 이름과 `<` 사이에는 공백이 올 수 있다(`List <*>`). 괄호는 그 안에서 짝이 맞아야
+     * 한다.
      *
      * 비교는 아니다: `a < b && c >`는 `&`에서, `x = left >`는 `<`를 만나기 전에, `if (a < b) x else y >`는 짝 없는 `)`에서 걸린다. [close]
      * 자신이 화살표(`->`)의 `>`여도 아니다.
@@ -731,6 +732,8 @@ internal class RouteSourceFile(
                 }
                 character == ')' -> parentheses++
                 character == '(' -> if (--parentheses < 0) return false
+                // 함수 타입의 매개변수 이름(`(id: Int) -> String`)이다. `?:`와 `::`는 타입 표기가 아니라 식이다.
+                character == ':' -> if (parentheses == 0 || masked.getOrNull(index - 1).let { it == '?' || it == ':' } || masked.getOrNull(index + 1) == ':') return false
                 Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?*@" -> Unit
                 else -> return false
             }
