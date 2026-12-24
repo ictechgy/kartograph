@@ -96,7 +96,8 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
      */
     fun local(file: RouteSourceFile, name: String, offset: Int): LocalName? {
         if (file.isJava) return javaInitializer(file, name, offset)
-        val binding = file.localBinding(name, offset) ?: return null
+        // 뒤에 선언한 멤버도 바깥 타입의 같은 이름 속성보다 가깝다.
+        val binding = file.localBinding(name, offset) ?: return if (file.declaredByLocalType(name, offset)) LocalName.Hidden else null
         binding.declaration?.let { return LocalName.Declared(it.isVal, it.initializerOffset until it.initializerOffset + it.initializer.length) }
         val own = binding.parameterOf != null && binding.parameterOf === file.enclosingFunction(offset) && parameter(file, name, offset) != null
         return if (own) null else LocalName.Hidden
@@ -166,7 +167,10 @@ internal sealed interface LocalName {
     /** 초기식 있는 지역 선언이다. [isVal]이 거짓이면 값을 증명하지 않는다. */
     class Declared(val isVal: Boolean, val initializer: IntRange) : LocalName
 
-    /** 더 가까운 람다·반복 변수나 캡처한 매개변수가 이름을 묶었고 값은 모른다. 같은 이름의 다른 선언으로 넘어가면 안 된다. */
+    /**
+     * 더 가까운 람다 매개변수(암시적 `it` 포함)·반복 변수·멤버나 캡처한 매개변수가 이름을 묶었고 값은 모른다. 같은 이름의 다른 선언으로
+     * 넘어가면 안 된다.
+     */
     data object Hidden : LocalName
 }
 

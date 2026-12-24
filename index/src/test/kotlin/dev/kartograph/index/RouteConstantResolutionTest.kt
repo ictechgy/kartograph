@@ -37,6 +37,8 @@ class RouteConstantResolutionTest {
         assertTrue(getValue(name).dynamic, "$name resolved to ${getValue(name).channel}")
     }
 
+    private fun Map<String, BridgeFact>.hostAndPath(name: String): Pair<String?, String?> = getValue(name).let { it.route?.authority to it.channel }
+
     private fun writeUrls() {
         write(
             "src/main/kotlin/app/net/Urls.kt",
@@ -862,6 +864,220 @@ class RouteConstantResolutionTest {
         assertNull(facts["lambda"])
         assertEquals("wrong.example", facts.getValue("after").route?.authority)
         assertEquals("right.example" to "/nested", facts.getValue("nested").let { it.route?.authority to it.channel })
+    }
+
+    @Test
+    fun `an anonymous object member with a custom getter does not give its initializer`() {
+        // 수정 전에는 상위 타입 없는 `object {…}`를 익명 객체로 보지 않고, getter도 무시해 초기식의 wrong.example을 확정했다.
+        fun handler(notation: String, name: String, getter: (String) -> String = { "get() = $it ?: field" }) = """$notation {
+                    val client = Retrofit.Builder().baseUrl("https://wrong.example/anon/").build()
+                        ${getter("provided")}
+                    val http = RestTemplateBuilder().rootUri("https://wrong.example").build()
+                        ${getter("rest")}
+                    fun build$name() = client.create(${name}Api::class.java)
+                    fun send$name() = http.getForObject("/$name", String::class.java)
+                }"""
+        val notations = mapOf("Plain" to "object", "Any" to "object : Any()")
+        val names = notations.keys.flatMap { listOf("${it}Function", "${it}Property", "${it}Block") } + "Control"
+        write(
+            "src/main/kotlin/app/Client.kt",
+            """
+            package app
+
+            import org.springframework.boot.web.client.RestTemplateBuilder
+            import org.springframework.web.client.RestTemplate
+            import retrofit2.Retrofit
+            import retrofit2.http.GET
+
+            ${names.joinToString("\n            ") { "interface ${it}Api { @GET(\"$it\") fun api$it(): Any }" }}
+            ${notations.entries.joinToString("\n            ") { (key, notation) ->
+                """fun use$key(provided: Retrofit?, rest: RestTemplate?) {
+                val handler = ${handler(notation, "${key}Function")}
+                val block = ${handler(notation, "${key}Block") { "get() { return $it ?: field }" }}
+            }
+            class Holder$key(provided: Retrofit?, rest: RestTemplate?) {
+                private val handler = ${handler(notation, "${key}Property")}
+            }"""
+            }}
+            fun control() {
+                val handler = ${handler("object", "Control") { "" }}
+            }
+            """,
+        )
+        val facts = scan()
+        val hidden = names - "Control"
+        assertEquals(hidden.associateWith { listOf(null to "/$it", null to "/$it") }, hidden.associateWith { listOf(facts.hostAndPath("api$it"), facts.hostAndPath("send$it")) })
+        // 대조: getter가 없는 속성은 초기식이 곧 값이다.
+        assertEquals("wrong.example" to "/anon/Control", facts.hostAndPath("apiControl"))
+        assertEquals("wrong.example" to "/Control", facts.hostAndPath("sendControl"))
+    }
+
+    @Test
+    fun `an anonymous object keeps captured values and hides names its members declare`() {
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun captures(all: List<String>) {
+                val url = "https://h.example/captured"
+                all.forEach { other -> println(other) }
+                val plain = object { fun plainCapture() { URL(url).openConnection() } }
+                val nested = object { fun outerCall() { val inner = object { fun nestedCapture() { URL(url).openConnection() } } } }
+            }
+            fun members(all: List<String>) {
+                all.forEach { url -> println(url) }
+                val holder = object {
+                    val url = "https://h.example/member"
+                    fun memberCall() { URL(url).openConnection() }
+                    fun laterCall() { URL(later).openConnection() }
+                    val later = "https://h.example/later"
+                }
+                val changing = object {
+                    val getter = "https://h.example/wrong"
+                        get() = field + "/real"
+                    var stored = "https://h.example/wrong"
+                        set(value) { fun setterCall() { URL(value).openConnection() } }
+                    val value = "https://h.example/value"
+                    fun getterCall() { URL(getter).openConnection() }
+                    fun storedCall() { URL(stored).openConnection() }
+                    fun valueCall() { URL(value).openConnection() }
+                }
+            }
+            class Owner {
+                private val later = "https://h.example/wrong"
+                fun shadow() { val holder = object { fun shadowed() { URL(later).openConnection() }; val later = compute() } }
+            }
+            fun setters() {
+                val value = "https://h.example/wrong"
+                val field = "https://h.example/wrong"
+                val holder = object {
+                    var stored = ""
+                        set(value) { fun hiddenValue() { URL(value).openConnection() } }
+                    val own: String = ""
+                        get() { fun hiddenField() { URL(field).openConnection() }; return field }
+                    fun openField() { URL(field).openConnection() }
+                }
+            }
+            """,
+        )
+        val facts = scan()
+        assertEquals(
+            listOf("/captured", "/captured", "/member", "/value", "/wrong"),
+            facts.channels("plainCapture", "nestedCapture", "memberCall", "valueCall", "openField"),
+        )
+        // 뒤에 선언한 멤버도 바깥 타입의 같은 이름보다 가깝다. setter 매개변수와 `field`는 접근자 안에서만 바깥 지역 이름을 가린다.
+        facts.assertDynamic("laterCall", "setterCall", "getterCall", "storedCall", "shadowed", "hiddenValue", "hiddenField")
+    }
+
+    @Test
+    fun `the implicit lambda parameter hides an outer value named it`() {
+        // 수정 전에는 화살표 없는 람다의 `it`을 바깥 `val it`으로 읽어 wrong.example을 확정했다.
+        val names = listOf("Init", "Nested", "Property", "Explicit", "ExplicitNested", "Captured", "CapturedNested", "Block")
+        write(
+            "src/main/kotlin/app/Client.kt",
+            """
+            package app
+
+            import org.springframework.boot.web.client.RestTemplateBuilder
+            import org.springframework.web.client.RestTemplate
+            import retrofit2.Retrofit
+            import retrofit2.http.GET
+
+            ${names.joinToString("\n            ") { "interface ${it}Api { @GET(\"$it\") fun api$it(): Any }" }}
+            class Start(clients: List<Retrofit>) {
+                init {
+                    val it = Retrofit.Builder().baseUrl("https://wrong.example/init/").build()
+                    clients.filterNot { client -> client === it }.forEach { it.create(InitApi::class.java) }
+                    clients.filterNot { client -> client === it }.forEach { it -> it.create(ExplicitApi::class.java) }
+                    if (clients.isEmpty()) { it.create(BlockApi::class.java) }
+                }
+            }
+            class Lazy(clients: List<Retrofit>) {
+                private val it = Retrofit.Builder().baseUrl("https://wrong.example/property/").build()
+                private val apis = clients.map { it.create(PropertyApi::class.java) }
+            }
+            fun retrofit(clients: List<Retrofit>) {
+                val it = Retrofit.Builder().baseUrl("https://wrong.example/function/").build()
+                val outer = Retrofit.Builder().baseUrl("https://right.example/outer/").build()
+                clients.forEach { fun make() = it.create(NestedApi::class.java); make() }
+                clients.forEach { it -> fun make() = it.create(ExplicitNestedApi::class.java); make() }
+                clients.forEach { outer.create(CapturedApi::class.java) }
+                clients.forEach { fun make() = outer.create(CapturedNestedApi::class.java); make() }
+            }
+            fun spring(clients: List<RestTemplate>) {
+                val it = RestTemplateBuilder().rootUri("https://wrong.example").build()
+                val outer = RestTemplateBuilder().rootUri("https://right.example").build()
+                clients.forEach { fun springNested() = it.getForObject("/items", String::class.java); springNested() }
+                clients.forEach { it -> fun springExplicit() = it.getForObject("/items", String::class.java); springExplicit() }
+                clients.forEach { fun springCaptured() = outer.getForObject("/items", String::class.java); springCaptured() }
+                fun springOutside() = it.getForObject("/items", String::class.java)
+            }
+            class SpringStart(clients: List<RestTemplate>) {
+                init {
+                    val it = RestTemplateBuilder().rootUri("https://wrong.example").build()
+                    clients.forEach { it.getForObject("/init", String::class.java) }
+                }
+            }
+            """,
+        )
+        val facts = scan()
+        val hidden = listOf("Init", "Nested", "Property", "Explicit", "ExplicitNested")
+        assertEquals(hidden.map { null to "/$it" }, hidden.map { facts.hostAndPath("api$it") })
+        // Spring 호출은 수신 객체의 타입을 모르면 사실이 아니다. 암시적 `it`과 명시적 `it ->`이 같은 답을 낸다.
+        assertEquals(listOf(null, null), listOf(facts["springNested"], facts["springExplicit"]))
+        assertTrue(facts.values.none { it.channel == "/init" })
+        // 대조: 실제로 캡처한 바깥 변수와 람다가 아닌 블록·함수에서 읽는 바깥 `it`은 호스트를 유지한다.
+        assertEquals(
+            listOf("right.example" to "/outer/Captured", "right.example" to "/outer/CapturedNested", "wrong.example" to "/init/Block"),
+            listOf("apiCaptured", "apiCapturedNested", "apiBlock").map { facts.hostAndPath(it) },
+        )
+        assertEquals(listOf("right.example" to "/items", "wrong.example" to "/items"), listOf("springCaptured", "springOutside").map { facts.hostAndPath(it) })
+    }
+
+    @Test
+    fun `only a lambda without an arrow binds the implicit parameter`() {
+        fun call(name: String) = "fun $name() { URL(it).openConnection() }"
+        write("src/main/kotlin/app/Shared.kt", "package app\nconst val it = \"https://h.example/shared\"")
+        write(
+            "src/main/kotlin/app/Property.kt",
+            "package app\nimport java.net.URL\nclass Property(all: List<String>) { fun sharedLambda(all: List<String>) = all.map { URL(it).openConnection() } }",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun outer(all: List<String>, flag: Boolean) {
+                val it = "https://h.example/outer"
+                if (flag) { ${call("inIf")} } else { ${call("inElse")} }
+                for (one in all) { ${call("inFor")} }
+                while (flag) { ${call("inWhile")} }
+                do { ${call("inDo")} } while (flag)
+                try { ${call("inTry")} } catch (error: Exception) { ${call("inCatch")} } finally { ${call("inFinally")} }
+                when (all.size) { 0 -> { ${call("inBranch")} } }
+                all.forEach { one -> ${call("inNamed")} }
+                all.forEach { (first, second) -> ${call("inDestructured")} }
+                all.forEach { ${call("inLambda")} }
+                all.forEach { all.forEach { one -> ${call("inNamedInside")} } }
+                all.forEach { if (it.isEmpty()) { ${call("inIfInside")} } }
+                all.forEach { val holder = object { ${call("inObjectInside")} } }
+                all.forEach label@{ ${call("inLabelled")} }
+                all.forEach({ ${call("inArgument")} })
+                val made = { action: (Int) -> Int, it: String -> ${call("inFunctionType")} }
+                for (@Suppress("unused") it in all) { ${call("inAnnotatedLoop")} }
+                ${call("afterLambdas")}
+            }
+            """,
+        )
+        val facts = scan()
+        val outer = listOf("inIf", "inElse", "inFor", "inWhile", "inDo", "inTry", "inCatch", "inFinally", "inBranch", "inNamed", "inDestructured", "afterLambdas")
+        assertEquals(outer.map { "/outer" }, facts.channels(*outer.toTypedArray()))
+        facts.assertDynamic("inLambda", "inNamedInside", "inIfInside", "inObjectInside", "inLabelled", "inArgument", "inFunctionType", "inAnnotatedLoop", "sharedLambda")
     }
 
     @Test

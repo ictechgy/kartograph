@@ -56,6 +56,9 @@ internal class RouteSourceFile(
     /** 범위 시작 위치 → 그 범위가 묶는 이름과 그 자리들이다. [bindings]가 처음 볼 때 만든다. */
     private val localBindings = HashMap<Int, Map<String, List<LocalSite>>>()
 
+    /** 타입 몸체의 시작 → 그 몸체 바로 아래에 선언한 Kotlin 속성 이름이다([declaresProperty]). */
+    private val propertyNames = HashMap<Int, Set<String>>()
+
     /** 타입 선언(class·interface·object·companion, Java `enum`·`record`)이다. */
     val types: List<RouteTypeDecl> = collectTypes()
 
@@ -97,8 +100,11 @@ internal class RouteSourceFile(
      */
     private val memberScopes: List<RouteFunctionDecl> by lazy { collectMemberScopes() }
 
-    /** 상위 타입을 가진 익명 타입(Kotlin `object : T {…}`, Java `new T() {…}`)이다. 이름은 비어 있다. */
+    /** 익명 타입(Kotlin `object : T {…}`·`object {…}`, Java `new T() {…}`)이다. 이름은 비어 있다. */
     private val anonymousTypes: List<RouteTypeDecl> by lazy { collectAnonymousTypes() }
+
+    /** 이름을 묶는 Kotlin 머리들이다. [bindings]가 범위마다 나눠 쓴다. */
+    private val headBindings: List<HeadBinding> by lazy { if (isJava) emptyList() else collectHeadBindings() }
 
     /** 타입 시작 위치 → 그 타입의 동반 객체다. */
     val companions: Map<Int, RouteTypeDecl> by lazy {
@@ -179,35 +185,89 @@ internal class RouteSourceFile(
     fun binds(scope: RouteFunctionDecl, name: String): Boolean = scope.parameters.any { it.name == name } || name in bindings(scope)
 
     /**
-     * [scope]가 초기식 있는 `val`·`var`가 아닌 모양으로 묶는 이름들과 그 자리다 — 람다·반복문·catch 매개변수, 구조 분해, 초기식 없는 선언,
+     * [scope]가 초기식 있는 `val`·`var`가 아닌 모양으로 묶는 이름들과 그 자리다 — [headBindings], 구조 분해, 초기식 없는 선언,
      * 백틱으로 감싼 이름, 읽지 못한 함수 매개변수, Java 지역 변수다. [binds]는 묶인 범위를 따지지 않는다. 값을 모르는 이름을 같은 이름의
      * 상수로 바꾸지 않으려는 판정이라 넓게 잡으면 dynamic이 늘 뿐이다. 범위마다 한 번 모은다.
      */
     private fun bindings(scope: RouteFunctionDecl): Map<String, List<LocalSite>> = localBindings.getOrPut(scope.start) {
         val body = masked.substring(scope.start, (scope.end + 1).coerceIn(scope.start, masked.length))
         val header = body.take((scope.bodyStart - scope.start).coerceAtLeast(0))
-        fun sites(pattern: Regex, text: String, end: (MatchResult) -> Int? = { null }) = pattern.findAll(text).flatMap { match ->
-            val scopeEnd = end(match) ?: Int.MAX_VALUE
+        fun sites(pattern: Regex, text: String) = pattern.findAll(text).flatMap { match ->
             match.groups.drop(1).filterNotNull().flatMap { group ->
-                IDENTIFIER.findAll(group.value).map { LocalSite.unread(it.value, scope.start + group.range.first + it.range.first, scopeEnd) }
+                IDENTIFIER.findAll(group.value).map { LocalSite.unread(it.value, scope.start + group.range.first + it.range.first, Int.MAX_VALUE) }
             }
         }
         val found = if (isJava) JAVA_BINDINGS.flatMap { sites(it, body) }
-        else KOTLIN_HEAD_BINDINGS.flatMap { pattern -> sites(pattern, body) { headBodyEnd(scope.start + it.range.first + it.value.indexOf('(')) } } +
-            KOTLIN_BINDINGS.flatMap { sites(it, body) } + sites(KOTLIN_PARAMETER_NAME, header)
+        else KOTLIN_BINDINGS.flatMap { sites(it, body) } + sites(KOTLIN_PARAMETER_NAME, header) +
+            headBindings.filter { it.start in scope.start..scope.end }.map { LocalSite.unread(it.name, it.start, it.scopeEnd, it.end) }
         found.groupBy { it.name }
+    }
+
+    /**
+     * 이름을 묶고 그 뒤의 몸체에서만 보이게 하는 머리들이다: 람다의 매개변수(화살표가 없으면 암시적 `it`), `for`·`catch`, 이름이 없거나
+     * 백틱으로 감싼 함수, 속성 접근자(setter 매개변수와 `field`), 함수의 컨텍스트 매개변수. 이름은 모두 값을 모른다.
+     */
+    private fun collectHeadBindings(): List<HeadBinding> {
+        val named = functions.mapTo(HashSet()) { it.start }
+        // 이름 있는 함수의 매개변수는 [functions]가 읽는다. 여기서는 매개변수 목록(`:` 앞의 마지막 괄호)의 위치만 찾는다.
+        val unnamed = KOTLIN_FUN.findAll(masked).filter { it.range.first !in named }.mapNotNull { parameterListOpen(it.range.last + 1) }.toList()
+        val bodies = (types + anonymousTypes).mapTo(HashSet()) { it.bodyStart }
+        functions.mapTo(bodies) { it.bodyStart }
+        unnamed.mapNotNullTo(bodies, ::headBody)
+        val result = mutableListOf<HeadBinding>()
+        fun bind(open: Int, scopeEnd: Int?, start: Int = open) =
+            declaredParameters(open).mapTo(result) { HeadBinding(it.name, start, start + 1, scopeEnd ?: Int.MAX_VALUE) }
+        kotlinLambdas(masked, bodies).forEach { lambda ->
+            val names = lambda.parameters
+            if (names == null) result += HeadBinding("it", lambda.open, lambda.open + 1, lambda.close)
+            else names.mapTo(result) { HeadBinding(masked.substring(it).removeSurrounding("`"), it.first, it.last + 1, lambda.close) }
+        }
+        unnamed.forEach { bind(it, headBodyEnd(it)) }
+        KOTLIN_HEADS.flatMap { it.findAll(masked) }.forEach { match ->
+            val end = headBodyEnd(match.range.first + match.value.indexOf('(')) ?: Int.MAX_VALUE
+            val group = match.groups[1]!!
+            IDENTIFIER.findAll(group.value).mapTo(result) { (group.range.first + it.range.first).let { start -> HeadBinding(it.value, start, start + it.value.length, end) } }
+        }
+        ACCESSOR.findAll(masked).forEach { match ->
+            val body = match.range.last + 1
+            val end = if (masked[body] == '{') braceEnd(body).takeIf { it > body } else statementEnd(body + 1)
+            if (match.groupValues[1] == "set") bind(match.range.first + match.value.indexOf('('), end)
+            result += HeadBinding("field", match.range.first, match.range.first + 1, end ?: Int.MAX_VALUE)
+        }
+        CONTEXT_PARAMETERS.findAll(masked).forEach { match ->
+            val open = match.range.last
+            val close = balancedEnd(code, open).takeIf { it > open } ?: return@forEach
+            // 뒤에 수식어만 두고 함수가 이어질 때만 매개변수다. `context(value)`는 함수 호출일 수도 있다.
+            val function = functions.filter { it.start > close }.minByOrNull { it.start } ?: return@forEach
+            if (masked.substring(close + 1, function.start).none { it in "{}=;" }) bind(open, function.end, function.start)
+        }
+        return result
+    }
+
+    /** `fun` 뒤 [from]에서 시작하는 머리의 매개변수 목록을 여는 `(`다. 수신 타입이 함수 타입이면 괄호가 더 앞에도 온다. */
+    private fun parameterListOpen(from: Int): Int? {
+        var open: Int? = null
+        var index = from
+        while (index < masked.length && masked[index] !in "{=:;})") {
+            if (masked[index] == '(') { open = index; index = balancedEnd(code, index).takeIf { it > index } ?: return null }
+            index++
+        }
+        return open
     }
 
     /**
      * [open]에서 여는 머리(`for (…)`, `catch (…)`, `when (…)`, 이름 없는 `fun (…)`)에 이어지는 몸체를 닫는 `}`의 위치다. 머리에서 묶은
      * 이름은 여기까지만 보인다. 중괄호 몸체가 아니면 null이고, 그때는 감싼 블록의 끝까지 보인다고 본다.
      */
-    private fun headBodyEnd(open: Int): Int? {
+    private fun headBodyEnd(open: Int): Int? = headBody(open)?.let { body -> braceEnd(body).takeIf { it > body } }
+
+    /** [open]에서 여는 머리에 이어지는 중괄호 몸체의 `{`다. */
+    private fun headBody(open: Int): Int? {
         val close = balancedEnd(code, open).takeIf { it > open } ?: return null
         val next = skipWhitespace(close + 1)
         // 이름 없는 함수는 몸체 앞에 반환 타입이 올 수 있다.
         val body = if (masked.getOrNull(next) == ':') masked.indexOfAny(charArrayOf('{', '=', '\n'), next) else next
-        return if (masked.getOrNull(body) == '{') braceEnd(body).takeIf { it > body } else null
+        return body.takeIf { masked.getOrNull(it) == '{' }
     }
 
     /** [offset]이 확장 함수나 [receiverLambdas] 안인지 본다. 거기서는 수신 객체의 속성이 파일 밖 이름보다 가깝다. */
@@ -283,7 +343,8 @@ internal class RouteSourceFile(
      * 범위([localScopes])부터 찾는다. 이름 해석은 모두 여기를 거친다 — 따로 찾으면 가까운 람다 매개변수를 지나쳐 바깥 `val`을 고른다.
      * 함수 머리(매개변수 어노테이션·기본값) 안의 위치에서는 몸체의 지역 선언이 보이지 않는다.
      * 지역 클래스나 익명 객체에서는 같은 이름을 멤버와 바깥 함수가 모두 줄 수 있으므로, 바깥 함수의 선언을 찾았거나 찾은 것이 멤버인데 같은
-     * 이름의 지역 선언도 보이면 [RouteLocal.isVal]이 거짓이다.
+     * 이름의 지역 선언도 보이면 [RouteLocal.isVal]이 거짓이다. 상위 타입 없는 `object {…}`는 물려받는 이름이 없고 지역 이름은 멤버보다
+     * 먼저이므로, 그 안에서 캡처한 바깥 `val`은 그대로 둔다.
      *
      * 함수마다 한 번 만든 색인([indexLocals])에서 찾는다. 예전에는 부를 때마다 이름별 정규식을 만들고 파일을 사용 위치까지
      * 복사해 함수 몸체를 다시 훑었다. 그래서 펼침 예산(1만 번)을 다 쓰는 호출 지점 하나가 예산 × 파일 크기만큼 일했다.
@@ -298,8 +359,9 @@ internal class RouteSourceFile(
             if (site == null && !isParameter) return@forEachIndexed
             if (site == null || !site.initialized) return LocalBinding(null, scope.takeIf { isParameter && (site == null || site.start < it.bodyStart) })
             val local = site.local ?: readLocal(site).also { site.local = it }
-            val ambiguous = local.isVal && (index > 0 && memberScopeTypes(offset).any { it.start > scope.start } ||
-                site.isMember && localScopes(offset).any { outer -> binds(outer, name) || lastSite(outer, name, use) { !isMember(it) } != null })
+            val ambiguous = local.isVal && (index > 0 && memberScopeTypes(offset).any { it.start > scope.start && !isPlainObject(it) } ||
+                site.isMember && (index > 0 && hasImplicitReceiver(offset) || declaredByLocalType(name, offset, site.start) ||
+                    localScopes(offset).any { outer -> outer.parameters.any { it.name == name } || lastSite(outer, name, use) { !isMember(it) } != null }))
             return LocalBinding(if (ambiguous) local.copy(isVal = false) else local, null)
         }
         return null
@@ -312,11 +374,53 @@ internal class RouteSourceFile(
     /** 함수 안에 쓴 지역 클래스나 익명 객체의 멤버인지 본다. 색인은 함수 몸체 전체를 훑으므로 멤버도 담는다. */
     private fun isMember(site: LocalSite): Boolean = (types + anonymousTypes).any { it.bodyEnd == site.scopeEnd }
 
-    /** 초기식 있는 [site]를 읽는다. */
+    /** 상위 타입을 쓰지 않은 Kotlin `object {…}`인지 본다. 물려받는 이름이 없다. */
+    private fun isPlainObject(type: RouteTypeDecl): Boolean =
+        !isJava && type.name.isEmpty() && ':' !in masked.substring(type.start, type.bodyStart)
+
+    /**
+     * [offset]을 감싸는 익명 타입이나 함수 안에 쓴 타입 중 [after] 뒤에서 시작한 것이 [name] 속성을 선언하는지 본다. 멤버는 쓰는 위치보다 뒤에
+     * 선언해도 보이므로, 앞에서부터 찾는 [localBinding]이 놓친다.
+     */
+    fun declaredByLocalType(name: String, offset: Int, after: Int = -1): Boolean = memberScopeTypes(offset).any { type ->
+        type.start > after && (type.name.isEmpty() || functions.any { type.start in it.start..it.end }) && declaresProperty(type, name)
+    }
+
+    /** Kotlin [type]의 몸체 바로 아래에 [name] 속성이 있는지 본다. 그 타입의 메서드 안에 쓴 지역 변수는 멤버가 아니다. 타입마다 몸체를 한 번 훑는다. */
+    fun declaresProperty(type: RouteTypeDecl, name: String): Boolean = !isJava && type.bodyStart >= 0 && name in propertyNames.getOrPut(type.bodyStart) {
+        val names = HashSet<String>()
+        val heads = PROPERTY_HEAD.matcher(masked).region(type.bodyStart + 1, type.bodyEnd.coerceAtLeast(type.bodyStart + 1))
+        var depth = 0
+        var cursor = type.bodyStart + 1
+        while (heads.find()) {
+            while (cursor < heads.start()) when (masked[cursor++]) { '{' -> depth++; '}' -> depth-- }
+            if (depth == 0) names += heads.group(1).removeSurrounding("`")
+        }
+        names
+    }
+
+    /** 초기식 있는 [site]를 읽는다. 직접 쓴 getter가 있으면 읽는 값이 초기식이 아니므로 `val`로 보지 않는다. */
     private fun readLocal(site: LocalSite): RouteLocal {
         site.isMember = isMember(site)
         val start = skipWhitespace(site.end)
-        return RouteLocal(site.isVal, code.substring(start, statementEnd(site.end).coerceAtLeast(start)).trim(), site.start, start)
+        val end = statementEnd(site.end).coerceAtLeast(start)
+        return RouteLocal(site.isVal && !hasGetter(start, end), code.substring(start, end).trim(), site.start, start)
+    }
+
+    /**
+     * [start]에서 [end]까지가 초기식인 속성에 직접 쓴 getter가 있는지 본다. 지역 변수 다음 줄의 함수 호출 `get(path)`은 접근자가 아니므로
+     * 괄호가 비고 몸체가 이어지는 모양만 센다. 초기식 안의 `object : T { val x get() = … }`는 그 속성의 getter가 아니다.
+     */
+    private fun hasGetter(start: Int, end: Int): Boolean {
+        if (customGetter(end)?.let { SAME_LINE_GETTER.matchAt(masked, it) } != null) return true
+        val getters = SAME_LINE_GETTER.toPattern().matcher(masked).region(start, end)
+        var depth = 0
+        var cursor = start
+        while (getters.find()) {
+            while (cursor < getters.start()) when (masked[cursor++]) { '(', '[', '{' -> depth++; ')', ']', '}' -> depth-- }
+            if (depth == 0) return true
+        }
+        return false
     }
 
     /**
@@ -564,7 +668,7 @@ internal class RouteSourceFile(
         fun declaration(start: Int, body: Int): RouteTypeDecl? =
             if (masked.getOrNull(body) == '{') RouteTypeDecl("", start, body, braceEnd(body).let { if (it < 0) masked.length else it }) else null
         if (!isJava) {
-            // `companion object : T`는 이미 [types]에 있다.
+            // 이름 없는 동반 객체는 이미 [types]에 있다.
             return ANONYMOUS_OBJECT.findAll(masked).filterNot { COMPANION_BEFORE.containsMatchIn(modifiersBefore(it.range.first)) }
                 .mapNotNull { declaration(it.range.first, typeHeader(it.range.last + 1).first) }.toList()
         }
@@ -794,10 +898,19 @@ internal class RouteSourceFile(
 
         companion object {
             /** 값을 읽지 않는 자리다. [start]는 이름의 위치다. */
-            fun unread(name: String, start: Int, scopeEnd: Int): LocalSite =
-                LocalSite(name, start, start + name.length, isVal = false, initialized = false).apply { this.scopeEnd = scopeEnd }
+            fun unread(name: String, start: Int, scopeEnd: Int, end: Int = start + name.length): LocalSite =
+                LocalSite(name, start, end, isVal = false, initialized = false).apply { this.scopeEnd = scopeEnd }
         }
     }
+
+    /**
+     * 머리에서 묶은 이름 하나다([collectHeadBindings]).
+     *
+     * @property start 이름의 위치다. 이름을 쓰지 않거나(`it`, `field`) 매개변수 목록으로 읽으면 머리의 위치다
+     * @property end 이 위치부터 이름이 보인다
+     * @property scopeEnd 이름이 보이는 끝이다. 몸체의 끝을 모르면 [Int.MAX_VALUE]이고 감싼 블록의 끝까지 보인다고 본다
+     */
+    private class HeadBinding(val name: String, val start: Int, val end: Int, val scopeEnd: Int)
 
     /** 함수 안에 쓴 타입의 주 생성자다([localConstructor]). [end]는 그 타입의 끝이다. */
     private class LocalConstructor(val range: IntRange, val end: Int, val parameters: List<LocalSite>)
@@ -853,7 +966,8 @@ internal class RouteSourceFile(
         val CHAIN_LINK = setOf('.', '(', '{', '[')
         val LIBRARY_CHAIN = Regex("^\\s*(?:\\w+\\s*\\.\\s*)*(?:Retrofit|OkHttpClient|Request|HttpUrl|WebClient|RestClient|RestTemplate|RestTemplateBuilder)\\b")
         val TYPE_ALIAS = Regex("\\btypealias\\s+([A-Za-z_]\\w*)")
-        val ANONYMOUS_OBJECT = Regex("\\bobject\\s*:")
+        val PROPERTY_HEAD: java.util.regex.Pattern = Regex("\\b(?:val|var)\\s+($DECLARED_NAME)").toPattern()
+        val ANONYMOUS_OBJECT = Regex("\\bobject\\s*(?=[:{])")
         val JAVA_CONSTRUCTION = Regex("\\bnew\\s+[A-Za-z_][\\w.]*\\s*(?:<[^;(){}]*>\\s*)?\\(")
         const val JAVA_MEMBER_CONTINUES = ",;)."
         val DECLARATION_START = Regex(
@@ -872,16 +986,15 @@ internal class RouteSourceFile(
         val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
         val IDENTIFIER = Regex("[A-Za-z_]\\w*")
 
-        /** Kotlin 익명 함수 매개변수와 `for`·`catch` 매개변수다. 머리 괄호에서 묶고 이어지는 몸체에서 보인다([headBodyEnd]). */
-        val KOTLIN_HEAD_BINDINGS = listOf(
-            Regex("\\bfun\\s*(?:[\\w.<>?]+\\.\\s*)?\\(([^()]*)\\)"),
-            Regex("\\bfor\\s*\\(([\\w\\s,:().<>?*]*?)\\s+in\\b"),
-            Regex("\\bcatch\\s*\\(\\s*(\\w+)"),
-        )
+        /** Kotlin `for`·`catch` 매개변수다. 앞에 어노테이션이 올 수 있다. 머리 괄호에서 묶고 이어지는 몸체에서 보인다([headBodyEnd]). */
+        val KOTLIN_HEADS = listOf(Regex("\\bfor\\s*\\(([^{};]*?)\\s+in\\b"), Regex("\\bcatch\\s*\\(([^{};:]*):"))
 
-        /** Kotlin 람다 매개변수, 구조 분해, 초기식 없는(또는 위임) 지역 선언이다. */
+        /** 속성 접근자의 머리다. 몸체(`{`나 `=`) 바로 앞에서 끝난다. */
+        val ACCESSOR = Regex("(?<![\\w.])(get(?=\\s*\\(\\s*\\))|set)\\s*\\([^(){}]*\\)\\s*(?::[^={}\\n]*)?(?=\\{|=(?!=))")
+        val CONTEXT_PARAMETERS = Regex("(?<![\\w.])context\\s*\\((?=[^()]*:)")
+
+        /** Kotlin 구조 분해, 초기식 없는(또는 위임) 지역 선언, 백틱으로 감싼 이름이다. */
         val KOTLIN_BINDINGS = listOf(
-            Regex("\\{\\s*([\\w\\s,:().<>?*]*?)\\s*->"),
             Regex("\\b(?:val|var)\\s*\\(([^()]*)\\)"),
             Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)\\b(?!\\s*(?::[^=\\n]+)?=(?!=))"),
             Regex("`([A-Za-z_]\\w*)`"),

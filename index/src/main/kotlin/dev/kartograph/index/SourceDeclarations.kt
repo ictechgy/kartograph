@@ -244,8 +244,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             primaryConstructorMayDeclare(file, type, name) -> ConstantLookup.Blocked
             // 속성으로 읽지 못한 Java 필드(`String A = "a", B = "b"`)와 함수 안에 쓴 타입의 속성, 익명 타입의 속성이다.
             type in fieldOwners(file)[name].orEmpty() -> ConstantLookup.Blocked
-            type.name.isEmpty() && !file.isJava && Regex("\\b(?:val|var)\\s+${Regex.escape(name)}\\b").containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd)) ->
-                ConstantLookup.Blocked
+            type.name.isEmpty() && file.declaresProperty(type, name) -> ConstantLookup.Blocked
             else -> ConstantLookup.Absent
         }
     }
