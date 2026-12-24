@@ -306,6 +306,115 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `a typed receiver is the nearest declaration at the call and not any same named variable in the file`() {
+        write("src/main/kotlin/dev/example/net/Api.kt", "package dev.example.net\nclass Api { fun get(path: String): String = path }")
+        write("src/main/kotlin/dev/example/other/Api.kt", "package dev.example.other\nclass Api { fun get(path: String): String = path }")
+        write(
+            "src/main/kotlin/dev/example/feature/Screen.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            class Socket { fun get(path: String) = path }
+            val shared = Api()
+            class Screen(private val client: Api) {
+                private val built = Api()
+                private val foreign: dev.example.other.Api = dev.example.other.Api()
+                fun property() = client.get("/constructor")
+                fun field() = built.get("/property")
+                fun topLevel() = shared.get("/top-level")
+                fun parameter(api: Api) = api.get("/parameter")
+                fun local() { val made = Api(); made.get("/local") }
+                fun annotated() { val made: Api = create(); made.get("/annotated") }
+                fun otherParameter(client: Socket) = client.get("/socket-parameter")
+                fun otherLocal() { val client = Socket(); client.get("/socket-local") }
+                fun lambda(all: List<Socket>) = all.map { client -> client.get("/socket-lambda") }
+                fun untyped() { val client = create(); client.get("/untyped") }
+                fun qualifiedType() = foreign.get("/other-package")
+                fun later(api: Api) { run { val api = Socket(); api.get("/inner-block") }; api.get("/after-block") }
+            }
+            class Elsewhere(private val built: Socket) { fun other() = built.get("/other-class") }
+            """,
+        )
+        write(
+            "src/main/java/dev/example/feature/Legacy.java",
+            """
+            package dev.example.feature;
+            import dev.example.net.Api;
+            class Legacy {
+                private final Api field = new Api();
+                void typed(Api api) { api.get("/java-parameter"); }
+                void local() { Api made = new Api(); made.get("/java-local"); }
+                void inferred() { var made = new Api(); made.get("/java-var"); }
+                void member() { field.get("/java-field"); }
+                void other(Socket api) { api.get("/java-socket"); }
+                void shadow() { Socket field = new Socket(); field.get("/java-shadow"); }
+            }
+            """,
+        )
+        val get = sendWrapper(owner = "dev.example.net.Api", name = "get").copy(methodArg = null, defaultMethod = "GET")
+        val document = scan(listOf(get))
+
+        assertEquals(
+            listOf(
+                "/java-field", "/java-local", "/java-parameter", "/java-var",
+                "/after-block", "/annotated", "/constructor", "/local", "/parameter", "/property", "/top-level",
+            ),
+            document.facts.mapNotNull { it.channel }.sortedWith(compareBy({ !it.startsWith("/java") }, { it })),
+        )
+    }
+
+    @Test
+    fun `a nearer declaration of the call name or its qualifier is not a wrapper call`() {
+        write(
+            "src/main/kotlin/dev/example/net/Http.kt",
+            """
+            package dev.example.net
+            fun call(path: String, method: String = "GET"): String = path
+            class Api { companion object { fun create(path: String): String = path } }
+            class Endpoint(val verb: String, val path: String)
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            import dev.example.net.Endpoint
+            import dev.example.net.call
+            class Other { fun create(path: String) = path }
+            fun plain() = call("/plain")
+            fun parameter(call: (String) -> String) = call("/parameter")
+            fun localValue() { val call = { path: String -> path }; call("/local-value") }
+            fun localFunction() { fun call(path: String) = path; call("/local-function") }
+            fun beforeLocalFunction() { call("/before-local"); fun call(path: String) = path }
+            class Member { fun call(path: String) = path; fun use() = call("/member") }
+            class Holder { companion object { fun call(path: String) = path }; fun use() = call("/companion-member") }
+            class Bystander { fun use() = call("/bystander") }
+            fun companion() = Api.create("/companion")
+            fun qualifierParameter(Api: Other) = Api.create("/qualifier-parameter")
+            fun qualifierLocal() { val Api = Other(); Api.create("/qualifier-local") }
+            fun constructed() = Endpoint("GET", "/constructed")
+            fun constructorParameter(Endpoint: (String, String) -> Any) = Endpoint("GET", "/constructor-parameter")
+            class Nesting { class Endpoint(val verb: String, val path: String); fun use() = Endpoint("GET", "/nested-type") }
+            fun localType() { class Endpoint(val verb: String, val path: String); Endpoint("GET", "/local-type") }
+            """,
+        )
+        val call = HttpWrapperDeclaration(
+            language = "kotlin", kind = "function", owner = "dev.example.net.HttpKt", name = "call",
+            methodArg = HttpWrapperArgument(1, "method"), pathArg = HttpWrapperArgument(0, "path"), defaultMethod = "GET",
+            methodEnum = emptyMap(), pathAnchor = "root", service = null,
+        )
+        val create = sendWrapper(owner = "dev.example.net.Api.Companion", name = "create").copy(methodArg = null)
+        val endpoint = endpointWrapper().copy(methodEnum = emptyMap())
+        val document = scan(listOf(call, create, endpoint))
+
+        assertEquals(
+            listOf("/before-local", "/bystander", "/companion", "/constructed", "/plain"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
     fun `stale or unused wrapper declarations are reported instead of reading as no calls`() {
         write("src/main/kotlin/dev/example/net/Endpoint.kt", endpointSource)
         val missing = sendWrapper(owner = "dev.example.net.Missing")

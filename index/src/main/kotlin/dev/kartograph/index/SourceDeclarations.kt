@@ -38,6 +38,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         files.forEach { file -> file.types.forEach { type -> putIfAbsent(typeFqn(file, type), file to type) } }
     }
 
+    /** 수신 객체 식의 타입을 가장 가까운 선언에서 읽는다. */
+    val scopes: SourceScopes by lazy { SourceScopes(this) }
+
     /** 선언한 파일과 타입이다. */
     private data class TypeRef(val file: RouteSourceFile, val type: RouteTypeDecl) {
         val fqn: String get() = typeFqn(file, type)
@@ -161,8 +164,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     private fun unqualifiedConstant(file: RouteSourceFile, name: String, offset: Int): ConstantLookup {
         if (file.isShadowed(name, offset)) return ConstantLookup.Blocked
-        val member = enclosingMember(file, name, offset)
+        val receiver = receiverMember(file, name, offset)
+        if (receiver == ConstantLookup.Blocked) return receiver
+        val member = enclosingMember(file, name, offset, receiver == ConstantLookup.Unproven)
         if (member != ConstantLookup.Absent && member != ConstantLookup.Unproven) return member
+        // 수신 객체가 이 이름의 속성을 줄 수 있으면 그보다 먼 선언은 답이 아니다. import한 선언과 같은 파일의 최상위 선언도 그렇다.
+        if (receiver == ConstantLookup.Unproven) return receiver
         val imported = explicitImports(file, name)
         if (imported.isNotEmpty()) {
             if (member == ConstantLookup.Unproven) return member
@@ -182,7 +189,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         val segments = qualifierSegments(qualifier)
         val head = segments.firstOrNull() ?: return ConstantLookup.Absent
         if (head == "this" || head == "super") return ConstantLookup.Absent
-        val member = if (file.isShadowed(head, offset)) ConstantLookup.Blocked else enclosingMember(file, head, offset)
+        val receiver = receiverMember(file, head, offset)
+        val member = if (file.isShadowed(head, offset) || receiver == ConstantLookup.Blocked) ConstantLookup.Blocked
+        else enclosingMember(file, head, offset, receiver == ConstantLookup.Unproven && !head.first().isUpperCase())
         if (member != ConstantLookup.Absent && member != ConstantLookup.Unproven) return ConstantLookup.Blocked
         // import한 타입 별칭보다 먼 최상위 속성은 여기서 가리지 않는다.
         if (explicitImports(file, head).isEmpty() && !file.isJava && topLevel(file, file.packageName, head) != ConstantLookup.Absent) return ConstantLookup.Blocked
@@ -196,10 +205,10 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     /**
      * 감싸는 타입(안쪽부터)이 선언했거나 물려받은 [name]이다. 같은 파일의 선언은 안쪽 타입의 상위 타입이 색인에 없어도 고른다.
      */
-    private fun enclosingMember(file: RouteSourceFile, name: String, offset: Int): ConstantLookup {
+    private fun enclosingMember(file: RouteSourceFile, name: String, offset: Int, receiverUnproven: Boolean = false): ConstantLookup {
         val constantContext = isConstantContext(file, offset)
         val maybeInstance = !file.isJava && !constantContext && !name.first().isUpperCase()
-        var unproven = maybeInstance && file.hasImplicitReceiver(offset)
+        var unproven = receiverUnproven
         for (type in file.memberScopeTypes(offset)) {
             val declared = declaredMember(file, type, name)
             if (declared != ConstantLookup.Absent) return declared
@@ -217,6 +226,55 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             }
         }
         return if (unproven) ConstantLookup.Unproven else ConstantLookup.Absent
+    }
+
+    /**
+     * [offset]에서 이름만으로 보이는 수신 객체(확장 함수의 수신 타입, `with(x)`·`x.run`·`x.apply`의 수신 객체)가 [name] 속성을 주는지다.
+     * 수신 객체의 멤버는 import한 선언과 최상위 선언보다 가깝다. 이름의 대소문자로는 가르지 않는다 — `class Site(val API: String)`의
+     * `API`도 수신 객체의 속성이다.
+     *
+     * @return 모든 수신 객체에 그 속성이 없다고 증명했으면 [ConstantLookup.Absent], 어느 수신 객체가 선언했으면
+     *   [ConstantLookup.Blocked], 수신 객체의 타입이나 그 상위 타입을 몰라 증명하지 못했으면 [ConstantLookup.Unproven]이다
+     */
+    private fun receiverMember(file: RouteSourceFile, name: String, offset: Int): ConstantLookup {
+        if (file.isJava || isConstantContext(file, offset)) return ConstantLookup.Absent
+        var answer: ConstantLookup = ConstantLookup.Absent
+        for (receiver in file.implicitReceivers(offset)) {
+            val typeName = receiver.typeName ?: receiver.expression?.let { receiverExpressionType(file, it, receiver.start) }
+            when (typeName?.let { instanceMember(file, it, name, receiver.start) } ?: ConstantLookup.Unproven) {
+                ConstantLookup.Absent -> Unit
+                ConstantLookup.Unproven -> answer = ConstantLookup.Unproven
+                else -> return ConstantLookup.Blocked
+            }
+        }
+        return answer
+    }
+
+    /** 수신 객체 식의 타입 이름이다. 생성자 호출 하나이거나, 가장 가까운 선언에 타입이 적힌 이름 하나일 때만 안다. */
+    private fun receiverExpressionType(file: RouteSourceFile, expression: String, offset: Int): String? =
+        constructedTypeName(expression) ?: expression.takeIf(SIMPLE_NAME::matches)?.let { (scopes.nearestType(file, it, offset) as? NearestType.Known)?.name }
+
+    /**
+     * 타입 [typeName]의 인스턴스가 [name] 속성을 주는지다. 색인에 있는 타입은 직접 선언과 물려받은 선언을 본다. 색인에 없는 타입은
+     * 증명하지 못한다. 다만 앱이 쓰는 이름의 속성이 없는 HTTP 라이브러리 타입([LIBRARY_RECEIVERS])과, 대문자로 시작하는 속성이 없는
+     * Kotlin 기본 타입([BUILTIN_RECEIVERS])은 없다고 본다.
+     */
+    private fun instanceMember(file: RouteSourceFile, typeName: String, name: String, offset: Int): ConstantLookup {
+        val owners = typesNamed(file, typeName.split('.'), offset) ?: return ConstantLookup.Unproven
+        if (owners.isEmpty()) {
+            val simple = typeName.substringAfterLast('.')
+            val absent = typeName.split('.').any { it in LIBRARY_RECEIVERS } || simple in BUILTIN_RECEIVERS && name.first().isUpperCase()
+            return if (absent) ConstantLookup.Absent else ConstantLookup.Unproven
+        }
+        val answers = owners.map { owner ->
+            if (directMember(owner.file, owner.type, name) != ConstantLookup.Absent) return ConstantLookup.Blocked
+            Inheritance(file, name, constantContext = false).of(owner)
+        }
+        return when {
+            answers.all { it == ConstantLookup.Absent } -> ConstantLookup.Absent
+            answers.all { it == ConstantLookup.Absent || it == ConstantLookup.Unproven } -> ConstantLookup.Unproven
+            else -> ConstantLookup.Blocked
+        }
     }
 
     /**
@@ -549,6 +607,18 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     companion object {
         private val WHITESPACE = Regex("\\s+")
+        private val SIMPLE_NAME = Regex("[A-Za-z_]\\w*")
+
+        /** 앱이 쓰는 이름의 속성을 내놓지 않는 HTTP 라이브러리 수신 타입이다([RouteSourceFile]의 라이브러리 체인과 같은 목록). */
+        private val LIBRARY_RECEIVERS = setOf(
+            "Retrofit", "OkHttpClient", "Request", "HttpUrl", "WebClient", "RestClient", "RestTemplate", "RestTemplateBuilder",
+        )
+
+        /** 대문자로 시작하는 멤버 속성이 없는 Kotlin 기본 타입이다. */
+        private val BUILTIN_RECEIVERS = setOf(
+            "String", "StringBuilder", "CharSequence", "Int", "Long", "Short", "Byte", "Boolean", "Char", "Double", "Float", "Unit", "Any",
+            "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap", "Collection", "Iterable", "Sequence", "Array", "Pair",
+        )
         private val QUALIFIER_DECLARATION = Regex("\\bannotation\\s+class\\s+([A-Za-z_]\\w*)|@interface\\s+([A-Za-z_]\\w*)")
         private val QUALIFIER_MARKER = Regex("@(?:javax\\.inject\\.|jakarta\\.inject\\.)?Qualifier\\b")
         private val PROVIDES = Regex("@(?:dagger\\.)?Provides\\b")

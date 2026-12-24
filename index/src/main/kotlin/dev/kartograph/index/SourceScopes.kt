@@ -103,6 +103,86 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         return if (own) null else LocalName.Hidden
     }
 
+    /**
+     * [offset]에서 쓴 이름 [name]을 묶은 가장 가까운 선언이 적어 둔 타입이다. 지역 선언, 감싸는 함수의 매개변수, 감싸는 타입(안쪽부터)의
+     * 속성·주 생성자 매개변수, 같은 파일 최상위 속성 순이다.
+     *
+     * 파일 어딘가에 같은 이름을 다른 타입으로 선언한 자리가 있어도 여기서 보이는 가장 가까운 선언만 답이다. 그 선언의 타입을 읽지 못하면
+     * (람다 매개변수, 구조 분해, 타입 표기 없는 호출 결과 등) 더 먼 선언으로 넘어가지 않고 [NearestType.Unknown]이다.
+     */
+    fun nearestType(file: RouteSourceFile, name: String, offset: Int): NearestType {
+        if (file.isJava) javaLocalType(file, name, offset)?.let { return it }
+        else {
+            val binding = file.localBinding(name, offset)
+            if (binding != null) {
+                binding.declaration?.let { local ->
+                    // `val x: T = …`의 표기가 먼저고, 없으면 초기식이 생성자 호출 하나일 때만 그 타입이다.
+                    val head = file.masked.substring(local.offset, local.initializerOffset.coerceIn(local.offset, file.masked.length))
+                    val annotated = LOCAL_TYPE.find(head)?.groupValues?.get(1)
+                    val initializer = file.masked.substring(local.initializerOffset,
+                        (local.initializerOffset + local.initializer.length).coerceAtMost(file.masked.length))
+                    return typed(annotated?.let(::plainTypeName) ?: constructedTypeName(initializer).takeIf { annotated == null })
+                }
+                val scope = binding.parameterOf ?: return NearestType.Unknown
+                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName))
+            }
+            if (file.declaredByLocalType(name, offset)) return NearestType.Unknown
+        }
+        if (file.isShadowed(name, offset)) return NearestType.Unknown
+        val chain = file.enclosingTypes(offset)
+        for (depth in chain.size downTo 0) {
+            val owners = chain.take(depth)
+            // 타입의 속성은 그 동반 객체의 속성보다 먼저다.
+            val found = propertiesOf(file, owners, name).ifEmpty {
+                owners.lastOrNull()?.let { file.companions[it.start] }?.let { propertiesOf(file, owners + it, name) }.orEmpty()
+            }
+            if (found.isNotEmpty()) {
+                val property = found.singleOrNull() ?: return NearestType.Unknown
+                return typed(if (property.typeName != null) declaredTypeName(file, property)
+                    else property.initializer?.let { constructedTypeName(file.masked.substring(it.first, (it.last + 1).coerceAtMost(file.masked.length))) }
+                        ?.takeIf { property.getterBody == null && property.lazyBody == null })
+            }
+            val owner = owners.lastOrNull() ?: continue
+            primaryConstructorParameter(file, owner, name)?.let { return typed(plainTypeName(it.second.rawType)) }
+            if (primaryConstructorMayDeclare(file, owner, name)) return NearestType.Unknown
+        }
+        return NearestType.Undeclared
+    }
+
+    /** [owners] 사슬 바로 아래에 선언한 [name] 속성들이다. 빈 사슬이면 파일 최상위다. */
+    private fun propertiesOf(file: RouteSourceFile, owners: List<RouteTypeDecl>, name: String): List<SourceProperty> =
+        declarations.properties(file).filter { it.name == name && it.containers == owners }
+
+    /** 속성 선언에 적힌 타입 이름이다. [SourceProperty.typeName]은 한정을 떼므로(`other.Api` → `Api`) 선언 원문에서 다시 읽는다. */
+    private fun declaredTypeName(file: RouteSourceFile, property: SourceProperty): String? {
+        val end = (property.initializer?.first ?: (property.start + DECLARATION_WINDOW)).coerceIn(property.start, file.masked.length)
+        val name = Regex.escape(property.name)
+        val pattern = if (file.isJava) Regex("([A-Za-z_][\\w.]*)(?:<[^;=(){}]*>)?(?:\\[\\])*\\s+$name\\b")
+        else Regex("\\b$name\\s*:\\s*([A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*)")
+        return plainTypeName(pattern.find(file.masked.substring(property.start, end))?.groupValues?.get(1) ?: property.typeName ?: return null)
+    }
+
+    private fun typed(name: String?): NearestType = name?.let(NearestType::Known) ?: NearestType.Unknown
+
+    /**
+     * Java 함수 안에서 [offset] 앞에 보이는 [name]의 지역 선언(`Type name`, `var name = new Type(…)`)이나 매개변수의 타입이다. 지역
+     * 이름이 아니면 null이고, 그때 호출자가 필드로 넘어간다.
+     */
+    private fun javaLocalType(file: RouteSourceFile, name: String, offset: Int): NearestType? {
+        val function = file.enclosingFunction(offset) ?: return null
+        val bodyStart = function.bodyStart.coerceAtLeast(function.start)
+        val use = offset.coerceAtMost(file.masked.length)
+        val declaration = Regex("\\b(?!(?:return|throw|else|new|case|instanceof)\\b)([A-Za-z_][\\w.]*)(?:<[^;=()]*>)?(?:\\s*\\[\\s*])*\\s+${Regex.escape(name)}\\s*([;=,):])")
+        declaration.findAll(file.masked.substring(0, use), bodyStart).lastOrNull { file.inScope(it.range.first, offset) }?.let { match ->
+            if (match.groupValues[1] != "var") return typed(plainTypeName(match.groupValues[1]))
+            if (match.groupValues[2] != "=") return NearestType.Unknown
+            val start = match.range.last + 1
+            return typed(constructedTypeName(file.masked.substring(start, file.statementEnd(start).coerceIn(start, file.masked.length))))
+        }
+        functionParameters(file, function).firstOrNull { it.name == name }?.let { return typed(plainTypeName(it.rawType)) }
+        return null
+    }
+
     /** [local]이 초기식 있는 선언일 때 그 (val 여부, 초기식 범위)다. 가려진 이름도 null이므로 다른 후보로 넘어가는 호출자는 [local]을 쓴다. */
     fun localInitializer(file: RouteSourceFile, name: String, offset: Int): Pair<Boolean, IntRange>? =
         (local(file, name, offset) as? LocalName.Declared)?.let { it.isVal to it.initializer }
@@ -159,7 +239,25 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
     private companion object {
         val RETURN = Regex("\\breturn\\b(?!@)")
+
+        /** 지역 선언 머리(`val x: T =`)의 타입 표기다. */
+        val LOCAL_TYPE = Regex(":\\s*([^=]+?)\\s*=?\\s*$")
+
+        /** 초기식 없는 속성 선언에서 타입 표기를 찾는 문자 수다. */
+        const val DECLARATION_WINDOW = 400
     }
+}
+
+/** 이름 하나의 가장 가까운 선언이 적은 타입이다([SourceScopes.nearestType]). */
+internal sealed interface NearestType {
+    /** 선언에 적힌 타입 이름이다(제네릭 인자·`?` 제외, 한정은 보존). */
+    data class Known(val name: String) : NearestType
+
+    /** 가장 가까운 선언은 있지만 타입을 읽지 못했다. 같은 이름의 다른 선언으로 넘어가면 안 된다. */
+    data object Unknown : NearestType
+
+    /** 이 파일에서 선언을 찾지 못했다(물려받은 이름, 다른 파일의 선언 등). */
+    data object Undeclared : NearestType
 }
 
 /** 지역 이름 하나를 찾은 결과다([SourceScopes.local]). */

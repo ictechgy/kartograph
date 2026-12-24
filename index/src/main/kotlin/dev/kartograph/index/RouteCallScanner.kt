@@ -350,6 +350,7 @@ private class RouteFileScan(
     private val springCalls: SpringClientCalls?,
 ) {
     private val resolver = RoutePathResolver(file, sources)
+    private val scopes = sources.scopes
 
     fun run() {
         wrappers.forEach(::scanWrapper)
@@ -421,30 +422,72 @@ private class RouteFileScan(
         return calls.distinct()
     }
 
-    /** 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. */
+    /**
+     * 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. 호출 위치에서 더 가까운 선언(지역 이름, 매개변수, 지역 함수,
+     * 감싸는 타입의 멤버)이 호출 이름이나 한정자의 첫 이름을 가리면 래퍼 호출이 아니다.
+     */
     private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
         val decl = wrapper.declaration
         val owner = decl.owner
         return when {
             decl.kind == "constructor" -> constructorVisible(wrapper, alias, qualifier, offset)
             // 별칭 import로 찾은 이름은 그 import가 곧 가시성 근거다.
-            !wrapper.isMember -> (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper))) ||
-                (qualifier == "${wrapper.ownerPackage}." && alias == decl.name)
-            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset)
+            !wrapper.isMember -> (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper)) && !calleeShadowed(alias, offset)) ||
+                (qualifier == "${wrapper.ownerPackage}." && alias == decl.name && !headShadowed(qualifier, offset))
+            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset) && (qualifier.isNotEmpty() || !file.isShadowed(alias, offset))
             else -> {
                 val receiver = qualifier.removeSuffix(".")
-                receiver == wrapper.callQualifier && (file.visibleNameOf(owner.removeSuffix(".Companion")) != null || insideOwner(owner, offset)) ||
-                    receiver == owner.removeSuffix(".Companion") ||
-                    receiverTyped(receiver, wrapper)
+                val named = receiver == wrapper.callQualifier && (file.visibleNameOf(owner.removeSuffix(".Companion")) != null || insideOwner(owner, offset)) ||
+                    receiver == owner.removeSuffix(".Companion")
+                named && !headShadowed(qualifier, offset) || receiverTyped(receiver, wrapper, offset)
             }
         }
     }
 
     private fun constructorVisible(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
         val owner = wrapper.declaration.owner
-        if (qualifier.isNotEmpty()) return "$qualifier${wrapper.ownerSimple}" == owner && alias == wrapper.ownerSimple
+        if (qualifier.isNotEmpty()) return "$qualifier${wrapper.ownerSimple}" == owner && alias == wrapper.ownerSimple && !headShadowed(qualifier, offset)
+        if (calleeShadowed(alias, offset) || typeShadowed(alias, owner, offset)) return false
         return file.visibleNameOf(owner) == alias || insideOwner(owner.substringBeforeLast('.'), offset) ||
             insideOwner(owner, offset)
+    }
+
+    /**
+     * 한정자 없는 호출 이름 [name]을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
+     * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수다. 멤버는 import한 함수와 최상위 함수보다 먼저다.
+     */
+    private fun calleeShadowed(name: String, offset: Int): Boolean {
+        if (file.isShadowed(name, offset)) return true
+        val scopeTypes = file.memberScopeTypes(offset).flatMap { listOfNotNull(it, file.companions[it.start]) }
+        return file.functions.any { function ->
+            if (function.name != name) return@any false
+            // 식 몸체 함수의 끝은 다음 선언의 시작과 맞닿으므로, 감싸는 함수는 범위를 통째로 품는 것만 센다.
+            val outer = file.functions.filter { it !== function && it.start < function.start && function.end <= it.end }.maxByOrNull { it.start }
+            val type = file.memberScopeTypes(function.start).firstOrNull()
+            when {
+                outer != null && (type == null || type.start < outer.start) -> function.start < offset && file.inScope(function.start, offset)
+                type != null -> type in scopeTypes
+                else -> false
+            }
+        }
+    }
+
+    /** 한정자의 첫 이름(`Api.`의 `Api`, `dev.example.`의 `dev`)이 [offset]에서 지역 이름이나 매개변수인지 본다. */
+    private fun headShadowed(qualifier: String, offset: Int): Boolean =
+        IDENTIFIER.find(qualifier)?.value?.let { file.isShadowed(it, offset) } == true
+
+    /**
+     * [offset]에서 이름 [name]이 [owner]가 아닌 더 가까운 타입(감싸는 타입의 중첩 타입, 감싸는 함수 안에 쓴 타입)을 가리키는지 본다.
+     */
+    private fun typeShadowed(name: String, owner: String, offset: Int): Boolean {
+        val chain = file.enclosingTypes(offset)
+        return file.types.any { type ->
+            if (type.name != name || typeFqn(file, type) == owner) return@any false
+            val parent = file.enclosingTypes(type.start).lastOrNull()
+            val function = file.functions.filter { it.start < type.start && maxOf(type.bodyEnd, type.headerEnd) <= it.end }.maxByOrNull { it.start }
+            if (function != null && (parent == null || parent.start < function.start)) offset in function.start..function.end
+            else parent != null && parent in chain
+        }
     }
 
     private fun topLevelVisible(wrapper: ResolvedWrapper): Boolean {
@@ -461,14 +504,15 @@ private class RouteFileScan(
         return file.enclosingTypes(offset).any { typeFqn(file, it) == base || typeFqn(file, it) == owner }
     }
 
-    /** 수신자 변수가 같은 파일에서 소유 타입으로 선언됐는지 본다(`client: ApiClient`, `val c = ApiClient(`). */
-    private fun receiverTyped(receiver: String, wrapper: ResolvedWrapper): Boolean {
+    /**
+     * 수신자 이름 [receiver]를 [offset]에서 묶은 가장 가까운 선언(지역 선언, 매개변수, 감싸는 타입의 속성·주 생성자 매개변수, 최상위
+     * 속성)의 타입이 래퍼의 소유 타입인지 본다. 같은 파일의 다른 함수가 같은 이름을 소유 타입으로 선언한 것은 근거가 아니다.
+     */
+    private fun receiverTyped(receiver: String, wrapper: ResolvedWrapper, offset: Int): Boolean {
         if (!IDENTIFIER.matches(receiver)) return false
-        val typeName = file.visibleNameOf(wrapper.declaration.owner) ?: return false
-        val escapedReceiver = Regex.escape(receiver)
-        val escapedType = Regex.escape(typeName)
-        return Regex("\\b$escapedReceiver\\s*:\\s*$escapedType\\b|\\b(?:val|var)\\s+$escapedReceiver\\s*=\\s*$escapedType\\s*\\(|\\b$escapedType\\s+$escapedReceiver\\b")
-            .containsMatchIn(file.masked)
+        val owner = wrapper.declaration.owner
+        val declared = (scopes.nearestType(file, receiver, offset) as? NearestType.Known)?.name ?: return false
+        return declared == owner || declared == file.visibleNameOf(owner)
     }
 
     /** `fun name(`·`class Name(`·`@Name(`·상위 타입 목록(`: Name(`)은 호출이 아니다. */

@@ -568,6 +568,77 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a property of an implicit receiver is nearer than an imported or same file constant in either letter case`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val API = \"https://wrong.example/static\"\nconst val root = \"https://wrong.example/root\"")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.API
+            import other.root
+
+            const val LOCAL = "https://wrong.example/local"
+            const val local = "https://wrong.example/lower"
+
+            class Site(val API: String, val root: String) { val LOCAL = API + "/x"; val local = root + "/x" }
+            open class Base { val API = "https://base.example/inherited" }
+            class Child : Base()
+            class Plain
+            class Holder { val site = Site("a", "b"); fun upperHeld() { with(site) { URL(API).openConnection() } } }
+
+            fun Site.upperExtension() { URL(API).openConnection() }
+            fun Site.lowerExtension() { URL(root).openConnection() }
+            fun Site.upperSameFileExtension() { URL(LOCAL).openConnection() }
+            fun Site.lowerSameFileExtension() { URL(local).openConnection() }
+            fun upperWith(site: Site) { with(site) { URL(API).openConnection() } }
+            fun lowerWith(site: Site) { with(site) { URL(root).openConnection() } }
+            fun upperSameFileWith(site: Site) { with(site) { URL(LOCAL).openConnection() } }
+            fun lowerSameFileWith(site: Site) { with(site) { URL(local).openConnection() } }
+            fun upperRun(site: Site) { site.run { URL(API).openConnection() } }
+            fun lowerRun(site: Site) { site.run { URL(root).openConnection() } }
+            fun upperSameFileRun(site: Site) { site.run { URL(LOCAL).openConnection() } }
+            fun lowerSameFileRun(site: Site) { site.run { URL(local).openConnection() } }
+            fun upperApply() { val site = Site("a", "b"); site.apply { URL(API).openConnection() } }
+            fun upperConstructed() { with(Site("a", "b")) { URL(API).openConnection() } }
+            fun Child.upperInherited() { URL(API).openConnection() }
+            fun upperUnknown(thing: lib.Thing) { with(thing) { URL(API).openConnection() } }
+            fun lowerUnknown(thing: lib.Thing) { thing.run { URL(local).openConnection() } }
+            fun upperUntyped(things: List<Site>) { things.forEach { thing -> with(thing) { URL(API).openConnection() } } }
+            fun upperShadowedType(site: Plain) { val site = make(); with(site) { URL(API).openConnection() } }
+
+            fun upperPlain() { URL(API).openConnection() }
+            fun lowerPlain() { URL(root).openConnection() }
+            fun upperSameFilePlain() { URL(LOCAL).openConnection() }
+            fun lowerSameFilePlain() { URL(local).openConnection() }
+            fun Plain.upperAbsentExtension() { URL(API).openConnection() }
+            fun lowerAbsentWith(plain: Plain) { with(plain) { URL(root).openConnection() } }
+            fun upperAbsentRun(plain: Plain) { plain.run { URL(LOCAL).openConnection() } }
+            fun String.upperBuiltin() { URL(API).openConnection() }
+            fun upperLibrary(builder: okhttp3.Request.Builder) { with(builder) { URL(API).openConnection() } }
+            """,
+        )
+        val facts = scan()
+        // 수신 객체가 그 이름의 속성을 주거나, 주는지 증명하지 못하면 먼 상수로 확정하지 않는다.
+        facts.assertDynamic(
+            "upperExtension", "lowerExtension", "upperSameFileExtension", "lowerSameFileExtension",
+            "upperWith", "lowerWith", "upperSameFileWith", "lowerSameFileWith",
+            "upperRun", "lowerRun", "upperSameFileRun", "lowerSameFileRun",
+            "upperApply", "upperConstructed", "upperHeld", "upperInherited", "upperUnknown", "lowerUnknown", "upperUntyped", "upperShadowedType",
+        )
+        // 수신 객체가 없거나, 수신 타입에 그 속성이 없다고 증명한 자리는 그대로 상수를 고른다.
+        assertEquals(
+            listOf("/static", "/root", "/local", "/lower", "/static", "/root", "/local", "/static", "/static"),
+            facts.channels(
+                "upperPlain", "lowerPlain", "upperSameFilePlain", "lowerSameFilePlain",
+                "upperAbsentExtension", "lowerAbsentWith", "upperAbsentRun", "upperBuiltin", "upperLibrary",
+            ),
+        )
+        assertEquals("wrong.example", facts.getValue("upperPlain").route?.authority)
+    }
+
+    @Test
     fun `captured and constructor names shadow a package constant`() {
         write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
         write(

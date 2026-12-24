@@ -118,10 +118,17 @@ internal class RouteSourceFile(
      * 수신 객체 람다(`with(x) {…}`, `x.run {…}`, `x.apply {…}`)의 몸체 범위다. HTTP 라이브러리 빌더의 사슬(`Retrofit.Builder().apply {…}`)은
      * 앱이 쓰는 이름의 속성이 없으므로 뺀다.
      */
-    private val receiverLambdas: List<IntRange> by lazy {
+    private val receiverLambdas: List<ReceiverLambda> by lazy {
         if (isJava) emptyList() else RECEIVER_LAMBDA.findAll(masked).filterNot { LIBRARY_CHAIN.containsMatchIn(chainBefore(it.range.first)) }
-            .map { it.range.last..braceEnd(it.range.last) }.toList()
+            .map { match ->
+                // `with(x) {`는 괄호 안이, `x.run {`·`x.apply {`는 앞의 사슬이 수신 객체 식이다.
+                val expression = match.groups[1]?.value ?: chainBefore(match.range.first)
+                ReceiverLambda(match.range.last..braceEnd(match.range.last), expression.trim(), match.range.first)
+            }.toList()
     }
+
+    /** 수신 객체 람다 하나다. [expression]은 수신 객체 식의 가려진 원문이고 [start]는 그 식을 읽는 위치다. */
+    private class ReceiverLambda(val body: IntRange, val expression: String, val start: Int)
 
     /** [offset]을 감싸는 가장 안쪽 함수다. */
     fun enclosingFunction(offset: Int): RouteFunctionDecl? = enclosingFunctions(offset).firstOrNull()
@@ -289,7 +296,15 @@ internal class RouteSourceFile(
 
     /** [offset]이 확장 함수나 [receiverLambdas] 안인지 본다. 거기서는 수신 객체의 속성이 파일 밖 이름보다 가깝다. */
     fun hasImplicitReceiver(offset: Int): Boolean =
-        enclosingFunctions(offset).any { it.isExtension } || receiverLambdas.any { offset in it }
+        enclosingFunctions(offset).any { it.isExtension } || receiverLambdas.any { offset in it.body }
+
+    /**
+     * [offset]에서 이름만으로 속성을 줄 수 있는 수신 객체들이다 — 감싸는 확장 함수의 수신 타입과 [receiverLambdas]의 수신 객체 식이다.
+     * 감싸는 타입 자신(`this`)은 [memberScopeTypes]가 따로 준다.
+     */
+    fun implicitReceivers(offset: Int): List<ImplicitReceiver> =
+        enclosingFunctions(offset).filter { it.isExtension }.map { ImplicitReceiver(it.receiverType, null, it.start) } +
+            receiverLambdas.filter { offset in it.body }.map { ImplicitReceiver(null, it.expression, it.start) }
 
     /** [start]에 있는 선언 앞에 쓴 수식어들이다. 다음 줄에 쓴 선언의 수식어도 읽고, 사이의 어노테이션은 건너뛴다. */
     fun modifiersBefore(start: Int): String {
@@ -764,9 +779,37 @@ internal class RouteSourceFile(
         val close = parameterEnd(open).takeIf { it > open } ?: return@mapNotNull null
         val parameters = callArguments(code, open, close).mapNotNull(::kotlinParameter)
         val (bodyStart, end) = kotlinBody(close + 1)
-        val isExtension = header.trimEnd().removeSuffix(name).trimEnd().endsWith('.')
-        RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension)
+        val receiver = header.trimEnd().removeSuffix(name).trimEnd()
+        val isExtension = receiver.endsWith('.')
+        RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension,
+            if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null)
     }.toList()
+
+    /**
+     * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름이다(`<T> pkg.Site<T>?` → `pkg.Site`). 함수 타입, 자기 타입 매개변수, 읽지 못한
+     * 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다.
+     */
+    private fun extensionReceiverType(text: String): String? {
+        var rest = text.trim()
+        val parameters = HashSet<String>()
+        if (rest.startsWith("<")) {
+            val close = angleEnd(rest, 0).takeIf { it > 0 } ?: return null
+            IDENTIFIER.findAll(rest.substring(1, close).replace(Regex(":[^,]*"), "")).mapTo(parameters) { it.value }
+            rest = rest.substring(close + 1).trim()
+        }
+        val name = plainTypeName(rest) ?: return null
+        return name.takeUnless { it in parameters }
+    }
+
+    /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
+    private fun angleEnd(text: String, open: Int): Int {
+        var depth = 0
+        for (index in open until text.length) when (text[index]) {
+            '<' -> depth++
+            '>' -> if (text.getOrNull(index - 1) != '-' && --depth == 0) return index
+        }
+        return -1
+    }
 
     /** 함수 머리 뒤 블록 몸체나 식 몸체의 범위다. 몸체가 없으면 머리 끝까지다. */
     private fun kotlinBody(from: Int): Pair<Int, Int> {
@@ -978,7 +1021,7 @@ internal class RouteSourceFile(
         val PRIMARY_CONSTRUCTOR = Regex("(?:(?:public|internal|protected|private)\\s+)?constructor\\b")
         // 백틱으로 감싼 이름의 함수는 [functions]에 없으므로 매개변수를 여기서 읽는다.
         val PARAMETERIZED_MEMBER = Regex("\\b(?:constructor|set|fun\\b[^()={}]*`[^`\\n]+`)\\s*\\(")
-        val RECEIVER_LAMBDA = Regex("(?:\\bwith\\s*\\([^{}]*\\)|\\.\\s*(?:run|apply))\\s*\\{")
+        val RECEIVER_LAMBDA = Regex("(?:\\bwith\\s*\\(([^{}]*)\\)|\\.\\s*(?:run|apply))\\s*\\{")
         /** 사슬에서 이름 다음에 올 수 있는 문자다. 다른 문자 앞의 이름은 앞 식의 끝이다. */
         val CHAIN_LINK = setOf('.', '(', '{', '[')
         val LIBRARY_CHAIN = Regex("^\\s*(?:\\w+\\s*\\.\\s*)*(?:Retrofit|OkHttpClient|Request|HttpUrl|WebClient|RestClient|RestTemplate|RestTemplateBuilder)\\b")
@@ -1051,7 +1094,11 @@ internal data class RouteTypeDecl(
     val companion: Boolean = false,
 )
 
-/** 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다. */
+/**
+ * 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다.
+ *
+ * @property receiverType 확장 함수의 수신 타입 이름이다(제네릭 인자·`?` 제외). 이름으로 읽지 못한 수신 타입이면 null이다
+ */
 internal data class RouteFunctionDecl(
     val name: String,
     val start: Int,
@@ -1059,7 +1106,45 @@ internal data class RouteFunctionDecl(
     val end: Int,
     val parameters: List<RouteParameter>,
     val isExtension: Boolean = false,
+    val receiverType: String? = null,
 )
+
+/**
+ * 이름만으로 속성을 줄 수 있는 수신 객체 하나다([RouteSourceFile.implicitReceivers]).
+ *
+ * @property typeName 확장 함수 머리에 쓴 수신 타입 이름이다. 람다 수신 객체이거나 읽지 못했으면 null이다
+ * @property expression 수신 객체 람다의 수신 객체 식(가려진 원문)이다. 확장 함수면 null이다
+ * @property start 타입 이름이나 식의 이름을 푸는 위치다
+ */
+internal class ImplicitReceiver(val typeName: String?, val expression: String?, val start: Int)
+
+/**
+ * 타입 표기에서 제네릭 인자와 `?`를 뗀 이름이다(`pkg.Site<T>?` → `pkg.Site`). 점으로 이은 식별자가 아니면(함수 타입 등) null이다.
+ */
+internal fun plainTypeName(text: String): String? =
+    text.trim().substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "")
+
+private val PLAIN_TYPE_NAME = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")
+
+/**
+ * 생성자 호출 하나로 된 식(`Site("x")`, `pkg.Site<T>(…)`, Java `new Site(…)`)이 만드는 타입 이름이다. 대문자로 시작하는 이름의 호출이
+ * 식 전체일 때만 읽는다 — 뒤에 사슬이 이어지면(`Site("x").copy()`) 다른 타입일 수 있다.
+ *
+ * @param masked 문자열 내용을 가린 식이다. 괄호 짝을 문자열 밖에서 센다
+ */
+internal fun constructedTypeName(masked: String): String? {
+    val text = masked.trim()
+    val match = CONSTRUCTION.matchAt(text, 0) ?: return null
+    val open = match.range.last
+    var depth = 0
+    for (index in open until text.length) when (text[index]) {
+        '(' -> depth++
+        ')' -> if (--depth == 0) return match.groupValues[1].replace(Regex("\\s+"), "").takeIf { index == text.length - 1 }
+    }
+    return null
+}
+
+private val CONSTRUCTION = Regex("(?:new\\s+)?((?:[a-z_]\\w*\\s*\\.\\s*)*[A-Z]\\w*(?:\\s*\\.\\s*[A-Z]\\w*)*)\\s*(?:<[^()]*>)?\\s*\\(")
 
 /** 함수 매개변수 이름과 단순 타입 이름이다. */
 internal data class RouteParameter(val name: String, val type: String)
