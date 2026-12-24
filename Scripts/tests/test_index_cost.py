@@ -22,14 +22,14 @@ SPEC.loader.exec_module(probe)
 
 
 class IndexCostTest(unittest.TestCase):
-    def test_baseline_is_the_current_analyzer_after_the_library_callback_change(self):
-        # #223(c7c1049)의 의도된 구조 변경(libraryCallbackModel 간선, SOURCE_RETENTION_ANNOTATIONS 한계, @JvmOverloads
-        # synthesized 표시)을 포함한 분석기로 옮겨 profile 계수·CLI 출력·semantic graph·raw payload를 다시 두 arm의
-        # 완전 동일 비교만으로 판정한다. 78153c3에 묶인 고정 delta는 더 이상 필요하지 않다.
-        self.assertEqual("c7c10492e956b43806e1835f3cca462fd88ef254", probe.SOURCE_BASELINE)
+    def test_baseline_is_the_current_analyzer_after_the_limitation_text_change(self):
+        # #239(93716ea)의 의도된 한계 문구 변경을 포함한 분석기로 옮겨 profile 계수·CLI 출력·semantic graph·raw payload를
+        # 다시 두 arm의 완전 동일 비교만으로 판정한다. c7c1049에 묶인 임시 문구 규칙과 그 앞의 고정 delta는 남아 있지 않다.
+        self.assertEqual("93716eaf208002612e734dc8e2f0c6d40b6b948f", probe.SOURCE_BASELINE)
         self.assertEqual(probe.SOURCE_BASELINE, probe.BASELINE)
         for name in ("expected_contract_delta", "STRUCTURAL_DELTA_BASELINE", "STRUCTURAL_DELTA_PINS",
-                     "accept_pinned_delta", "raise_pending_structural_delta"):
+                     "accept_pinned_delta", "raise_pending_structural_delta", "accepted_limitation_delta",
+                     "LIMITATION_DELTA_BASELINE", "LIMITATION_DELTA_BYTES", "LIMITATION_DELTAS"):
             self.assertFalse(hasattr(probe, name), name)
 
     def test_baseline_metadata_update_cannot_change_executable_sources(self):
@@ -314,46 +314,6 @@ class IndexCostTest(unittest.TestCase):
                     probe.paired_cli(commands, root, {}, 10, report, probe.RawStreams(root / "raw"))
             self.assertTrue(all(not row["contractAccepted"] and not row["expectedContractDelta"]
                                 for row in report["cli"] if row["command"] in ("dead", "dead_private")))
-
-    def test_only_the_intended_limitation_text_may_differ_from_the_baseline(self):
-        included = (b"limitation: dispatch-candidates-included: 7 edge(s) are possible dispatch targets, not observed calls "
-                    b"(kind dispatchCandidate in NDJSON/CSV, origin dispatchModel in JSON); omit them with "
-                    b"--exclude-origin dispatchModel, or excludeOrigins in Gradle\n")
-        over = (b"limitation: dispatch-candidates-over-limit: 3 call site(s) exceeded 256 distinct targets; "
-                b"all candidates for those calls were omitted")
-        advice = b" (raise --dispatch-candidate-limit, or dispatchCandidateLimit in Gradle, to include them)"
-        path = b"limitation\tEXTERNAL_RETENTIONS\tunavailable-source-paths: 9 located node(s) have no package-compatible source file"
-        parts = b" (4 marked compiler-generated, 2 with a same-named source file whose package could not be matched, 3 with no source file of that name)"
-        tail = b"; generated, external or omitted sources may be absent\nlimitation\tOTHER\tx\n"
-
-        def result(stdout=b"", stderr=b"", code=0):
-            return {"exit": code, "stdout": stdout, "stderr": stderr}
-
-        graph = result(b"digraph {}\n", over + b"\n")
-        dead = result(b"No findings\n" + path + tail)
-        self.assertTrue(probe.accepted_limitation_delta("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n")))
-        for command in ("dead", "dead_private"):
-            self.assertTrue(probe.accepted_limitation_delta(command, dead, result(b"No findings\n" + path + parts + tail)))
-        rejected = [
-            ("graph", graph, result(b"digraph { x }\n", included + over + advice + b"\n")),
-            ("graph", graph, result(b"digraph {}\n", included + included + over + advice + b"\n")),
-            ("graph", graph, result(b"digraph {}\n", included + over + advice + b"\nextra\n")),
-            ("graph", graph, result(b"digraph {}\n", included.replace(b"7", b"0") + over + advice + b"\n")),
-            ("graph", graph, result(b"digraph {}\n", over + advice + b"\n")),
-            ("graph", graph, result(b"digraph {}\n", included + over.replace(b"3", b"4") + advice + b"\n")),
-            ("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n", 2)),
-            # 세 원인의 합이 전체와 다르면 집계가 틀린 것이다.
-            ("dead", dead, result(b"No findings\n" + path + parts.replace(b"(4", b"(5") + tail)),
-            ("dead", dead, result(b"finding\n" + path + parts + tail)),
-            ("dead", dead, result(b"No findings\n" + path + parts + tail, b"warning\n")),
-            ("metrics", dead, result(b"No findings\n" + path + parts + tail)),
-        ]
-        for index, (command, left, right) in enumerate(rejected):
-            with self.subTest(index=index):
-                self.assertFalse(probe.accepted_limitation_delta(command, left, right))
-        # baseline이 옮겨지면 예외는 저절로 꺼진다.
-        with mock.patch.object(probe, "BASELINE", "0" * 40):
-            self.assertFalse(probe.accepted_limitation_delta("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n")))
 
     def test_alternation_is_three_samples_per_profile_and_arm(self):
         rows = probe.schedule()

@@ -36,9 +36,11 @@
   profile 계수·CLI 출력·semantic graph·raw payload는 다시 두 arm의 완전 동일 비교다. 엔진(index·core)을 바꾸지 않는 PR은 엔진 jar
   바이트가 같아 same-engine control로 통과한다. 다음에 의도적으로 구조를 바꾸는 PR은 같은 방식으로 임시 delta를 두거나 머지 뒤
   baseline을 다시 옮긴다(장치는 `git show c7c1049:Scripts/verify-index-cost.py`로 복원할 수 있다).
-- **index-cost 임시 문구 delta(머지 뒤 제거)**: `feat/case2-routes-and-graph-quality`가 `graph`·`dead`의 한계 문구를 의도적으로 바꿔,
-  c7c1049 대비 그 문구만 규칙으로 허용한다(`accepted_limitation_delta`). 머지 직후 `SOURCE_BASELINE`·`BASELINE`을 병합 commit으로 옮기고
-  이 함수·`LIMITATION_DELTA*`·`test_only_the_intended_limitation_text_may_differ_from_the_baseline`을 지운다.
+- **index-cost 임시 문구 delta(제거 완료)**: `feat/case2-routes-and-graph-quality`(#239)가 `graph`·`dead`의 한계 문구를 의도적으로 바꿔,
+  c7c1049 대비 그 문구만 규칙으로 허용하는 임시 장치(`accepted_limitation_delta`)가 있었다. 머지 뒤 `fix/r2-review-high-and-p0`에서
+  `SOURCE_BASELINE`·`BASELINE`을 병합 commit 93716ea로 옮기고 이 함수·`LIMITATION_DELTA*`·
+  `test_only_the_intended_limitation_text_may_differ_from_the_baseline`을 지웠다. CLI 출력은 다시 두 arm의 완전 동일 비교다
+  (행의 `expectedContractDelta=false`·`exact-byte-comparison`은 유지). 장치는 `git show 93716ea:Scripts/verify-index-cost.py`로 복원할 수 있다.
 
 ### 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(8301442 기준, round 6)
 
