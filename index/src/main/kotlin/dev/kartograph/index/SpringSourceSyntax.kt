@@ -93,7 +93,7 @@ internal object SpringSourceSyntax {
         var after = match.range.last + 1
         while (after < file.masked.length && file.masked[after].isWhitespace() && (file.isJava || file.masked[after] != '\n')) after++
         if (file.masked.getOrNull(after) != '(') return Located(AnnotationToken(name, match.groupValues[1].ifEmpty { null }, at, null), match.range.last + 1)
-        val close = balancedEnd(file.code, after).takeIf { it > after } ?: return null
+        val close = balancedEnd(file, after).takeIf { it > after } ?: return null
         val token = AnnotationToken(name, match.groupValues[1].ifEmpty { null }, at, file.code.substring(after + 1, close))
         return Located(token, close + 1)
     }

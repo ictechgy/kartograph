@@ -383,8 +383,8 @@ private class RouteFileScan(
 
     private fun scanWrapper(wrapper: ResolvedWrapper) {
         wrapperCalls(wrapper).forEach { (start, open) ->
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@forEach
-            val arguments = callArguments(file.code, open, close).let { values ->
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@forEach
+            val arguments = callArguments(file, open, close).let { values ->
                 if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values
             }.map(::callArgument)
             val decl = wrapper.declaration
@@ -549,8 +549,8 @@ private class RouteFileScan(
     private fun scanUrl(match: MatchResult) {
         if (isDeclarationSite(match.range.first)) return
         val open = match.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return
-        val arguments = callArguments(file.code, open, close)
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return
+        val arguments = callArguments(file, open, close)
         if (arguments.size != 1 || arguments.single().isBlank()) return
         val start = match.range.first
         val parts = resolver.parts(arguments.single(), start)
@@ -637,7 +637,7 @@ private class RouteFileScan(
         }
         val values = assignments.map { assignment ->
             val valueStart = assignment.range.last + 1
-            val valueEnd = if (assignment.value.trimEnd().endsWith("(")) balancedEnd(file.code, assignment.range.last) else file.statementEnd(valueStart)
+            val valueEnd = if (assignment.value.trimEnd().endsWith("(")) balancedEnd(file, assignment.range.last) else file.statementEnd(valueStart)
             resolver.literalValue(file.code.substring(valueStart, valueEnd.coerceAtLeast(valueStart)).trim(), valueStart)
         }
         val verb = values.distinct().singleOrNull()?.takeIf { it in RouteUrlRules.VERBS } ?: return null
@@ -693,9 +693,9 @@ private class RouteFileScan(
         val afterName = match.range.last + 1
         val openIndex = file.masked.substring(afterName).indexOfFirst { !it.isWhitespace() }.let { if (it < 0) -1 else afterName + it }
         val hasArgs = openIndex >= 0 && file.masked[openIndex] == '('
-        val close = if (hasArgs) balancedEnd(file.code, openIndex) else -1
+        val close = if (hasArgs) balancedEnd(file, openIndex) else -1
         // Java 어노테이션도 `name = value` 명명 요소를 쓴다 — 메서드 호출과 달리 Java에서도 이름을 읽는다.
-        val arguments = if (hasArgs && close > openIndex) callArguments(file.code, openIndex, close).map(::annotationArgument) else emptyList()
+        val arguments = if (hasArgs && close > openIndex) callArguments(file, openIndex, close).map(::annotationArgument) else emptyList()
         val method = retrofitMethod(verbName, arguments, match.range.first)
         val pathText = if (verbName == "HTTP") arguments.firstOrNull { it.label == "path" }?.text ?: arguments.getOrNull(1)?.takeIf { it.label == null }?.text
         else arguments.firstOrNull { it.label == "value" }?.text ?: arguments.firstOrNull { it.label == null }?.text
@@ -823,16 +823,16 @@ private class RouteFileScan(
         val header = (if (file.isJava) JAVA_SIGNATURE else KOTLIN_SIGNATURE).find(file.masked, cleaned) ?: return null
         if (header.range.first - cleaned > 1_000) return null
         val open = header.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
-        val usesUrl = callArguments(file.code, open, close).any { URL_PARAMETER.containsMatchIn(it) }
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return null
+        val usesUrl = callArguments(file, open, close).any { URL_PARAMETER.containsMatchIn(it) }
         return RetrofitSignature(header.groupValues[1], usesUrl, encodedPathNames(open, close), parameterCount(file.masked, open, close))
     }
 
     /** 매개변수 목록 `(`…`)`에서 `@Path(… encoded = true)`의 이름을 모은다. 이름을 증명하지 못한 인코딩 매개변수는 `*`다. */
     private fun encodedPathNames(open: Int, close: Int): Set<String> = PATH_PARAMETER.findAll(file.masked.substring(open, close)).mapNotNull { match ->
         val annotationOpen = open + match.range.last
-        val annotationClose = balancedEnd(file.code, annotationOpen).takeIf { it > annotationOpen } ?: return@mapNotNull null
-        val arguments = callArguments(file.code, annotationOpen, annotationClose).map(::annotationArgument)
+        val annotationClose = balancedEnd(file, annotationOpen).takeIf { it > annotationOpen } ?: return@mapNotNull null
+        val arguments = callArguments(file, annotationOpen, annotationClose).map(::annotationArgument)
         val encoded = arguments.firstOrNull { it.label == "encoded" }?.text?.trim() == "true" ||
             arguments.getOrNull(1)?.takeIf { it.label == null }?.text?.trim() == "true"
         if (!encoded) return@mapNotNull null

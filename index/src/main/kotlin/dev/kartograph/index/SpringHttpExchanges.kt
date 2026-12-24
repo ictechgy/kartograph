@@ -133,8 +133,8 @@ internal class SpringExchangeIndex(files: List<RouteSourceFile>, private val res
         val header = (if (file.isJava) JAVA_SIGNATURE else KOTLIN_SIGNATURE).find(file.masked, cleaned) ?: return null
         if (header.range.first - cleaned > 1_000) return null
         val open = header.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
-        val parameters = callArguments(file.code, open, close).filter { it.isNotBlank() }
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return null
+        val parameters = callArguments(file, open, close).filter { it.isNotBlank() }
             .mapNotNull { if (file.isJava) javaSourceParameter(it) else kotlinSourceParameter(it) }
         return Signature(
             name = header.groupValues[1],
@@ -170,7 +170,7 @@ internal class SpringExchangeIndex(files: List<RouteSourceFile>, private val res
         if (depth > MAX_DEPTH) return null
         val segments = chainSegments(file, skipSpaces(file.masked, start), end) ?: return null
         segments.lastOrNull { it.name in ADAPTER_SETTERS && it.arguments != null }?.let { segment ->
-            val argument = callArguments(file.code, segment.arguments!!.first, segment.arguments.last).singleOrNull() ?: return null
+            val argument = callArguments(file, segment.arguments!!.first, segment.arguments.last).singleOrNull() ?: return null
             return adapterBases(file, argument, segment.arguments.first + 1, depth + 1)
         }
         val root = segments.first()

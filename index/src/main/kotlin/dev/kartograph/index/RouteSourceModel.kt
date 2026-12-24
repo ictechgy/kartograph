@@ -244,7 +244,7 @@ internal class RouteSourceFile(
         }
         CONTEXT_PARAMETERS.findAll(masked).forEach { match ->
             val open = match.range.last
-            val close = balancedEnd(code, open).takeIf { it > open } ?: return@forEach
+            val close = balancedEnd(this, open).takeIf { it > open } ?: return@forEach
             // 뒤에 수식어만 두고 함수가 이어질 때만 매개변수다. `context(value)`는 함수 호출일 수도 있다.
             val function = functions.filter { it.start > close }.minByOrNull { it.start } ?: return@forEach
             if (masked.substring(close + 1, function.start).none { it in "{}=;" }) bind(open, function.end, function.start)
@@ -273,7 +273,7 @@ internal class RouteSourceFile(
         var open: Int? = null
         var index = from
         while (index < masked.length && masked[index] !in "{=:;})") {
-            if (masked[index] == '(') { open = index; index = balancedEnd(code, index).takeIf { it > index } ?: return null }
+            if (masked[index] == '(') { open = index; index = balancedEnd(this, index).takeIf { it > index } ?: return null }
             index++
         }
         return open
@@ -287,7 +287,7 @@ internal class RouteSourceFile(
 
     /** [open]에서 여는 머리에 이어지는 중괄호 몸체의 `{`다. */
     private fun headBody(open: Int): Int? {
-        val close = balancedEnd(code, open).takeIf { it > open } ?: return null
+        val close = balancedEnd(this, open).takeIf { it > open } ?: return null
         val next = skipWhitespace(close + 1)
         // 이름 없는 함수는 몸체 앞에 반환 타입이 올 수 있다.
         val body = if (masked.getOrNull(next) == ':') masked.indexOfAny(charArrayOf('{', '=', '\n'), next) else next
@@ -504,14 +504,14 @@ internal class RouteSourceFile(
     /** 함수 안에 쓴 [type]의 주 생성자 괄호와 그 매개변수들이다. 매개변수는 그 타입 안에서만 보인다. 주 생성자가 없으면 null이다. */
     private fun localConstructor(type: RouteTypeDecl): LocalConstructor? {
         val open = primaryConstructorOpen(masked, type) ?: return null
-        val close = balancedEnd(code, open).takeIf { it > open } ?: return null
+        val close = balancedEnd(this, open).takeIf { it > open } ?: return null
         val end = maxOf(type.bodyEnd, type.headerEnd)
         return LocalConstructor(open..close, end, declaredParameters(open).map { LocalSite.unread(it.name, open, end) })
     }
 
     /** [open]에서 여는 Kotlin 매개변수 목록이다. 읽지 못한 매개변수(타입 없는 setter 매개변수 포함)는 그 안의 이름을 모두 묶은 것으로 본다. */
     private fun declaredParameters(open: Int): List<RouteParameter> =
-        callArguments(masked, open, balancedEnd(code, open).coerceAtLeast(open + 1)).flatMap { text ->
+        callArguments(masked, open, balancedEnd(this, open).coerceAtLeast(open + 1)).flatMap { text ->
             kotlinParameter(text)?.let(::listOf) ?: IDENTIFIER.findAll(withoutAnnotations(text)).map { RouteParameter(it.value, "") }.toList()
         }
 
@@ -705,7 +705,7 @@ internal class RouteSourceFile(
                 .mapNotNull { declaration(it.range.first, typeHeader(it.range.last + 1).first) }.toList()
         }
         return JAVA_CONSTRUCTION.findAll(masked).mapNotNull { match ->
-            balancedEnd(code, match.range.last).takeIf { it > 0 }?.let { declaration(match.range.first, skipWhitespace(it + 1)) }
+            balancedEnd(this, match.range.last).takeIf { it > 0 }?.let { declaration(match.range.first, skipWhitespace(it + 1)) }
         }.toList()
     }
 
@@ -777,7 +777,7 @@ internal class RouteSourceFile(
         if (!FUN_HEADER.matches(header)) return@mapNotNull null
         val name = IDENTIFIER_TAIL.find(header.trimEnd())?.value ?: return@mapNotNull null
         val close = parameterEnd(open).takeIf { it > open } ?: return@mapNotNull null
-        val parameters = callArguments(code, open, close).mapNotNull(::kotlinParameter)
+        val parameters = callArguments(this, open, close).mapNotNull(::kotlinParameter)
         val (bodyStart, end) = kotlinBody(close + 1)
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
@@ -854,7 +854,7 @@ internal class RouteSourceFile(
         val open = masked.indexOf('(', match.range.first + match.value.indexOf(name))
         val close = parameterEnd(open).takeIf { it > open } ?: return@mapNotNull null
         val bodyStart = masked.indexOf('{', close).takeIf { it >= 0 } ?: return@mapNotNull null
-        val parameters = callArguments(code, open, close).mapNotNull(::javaParameter)
+        val parameters = callArguments(this, open, close).mapNotNull(::javaParameter)
         RouteFunctionDecl(name, match.range.first, bodyStart, braceEnd(bodyStart).coerceAtLeast(bodyStart), parameters)
     }.toList()
 
@@ -865,7 +865,7 @@ internal class RouteSourceFile(
     }
 
     private fun parameterEnd(open: Int): Int {
-        val end = balancedEnd(code, open, maximumParameterChars?.let { (open + it).coerceAtMost(code.length) } ?: code.length)
+        val end = balancedEnd(this, open, maximumParameterChars?.let { (open + it).coerceAtMost(code.length) } ?: code.length)
         if (maximumParameterChars != null && end <= open) parameterScanIncomplete = true
         return end
     }

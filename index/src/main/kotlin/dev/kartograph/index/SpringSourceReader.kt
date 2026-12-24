@@ -157,7 +157,7 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
     private fun kotlinParameters(file: RouteSourceFile, nameEnd: Int, headerEnd: Int): List<KotlinParameter> {
         val open = (nameEnd until headerEnd).firstOrNull { file.masked[it] == '(' } ?: return emptyList()
         if (file.masked.substring(nameEnd, open).any { it == ':' || it == '{' }) return emptyList()
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return emptyList()
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return emptyList()
         return parameterRanges(file, open, close).mapNotNull { (start, end) -> kotlinParameter(file, start, end) }
     }
 
@@ -191,7 +191,7 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
         val nameEnd = token.offset + 1 + (token.useSite?.let { it.length + 1 } ?: 0) + token.name.length
         if (token.arguments == null) return nameEnd
         val open = file.masked.indexOf('(', nameEnd)
-        return balancedEnd(file.code, open) + 1
+        return balancedEnd(file, open) + 1
     }
 
     private fun topLevelEquals(text: String): Int? {
@@ -253,7 +253,7 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
             val headerText = file.masked.substring(match.range.last + 1, open)
             if (!FUN_HEADER.matches(headerText)) return@mapNotNull null
             val name = IDENTIFIER_TAIL.find(headerText.trimEnd())?.value ?: return@mapNotNull null
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@mapNotNull null
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@mapNotNull null
             val segment = SpringSourceSyntax.segmentStart(file.masked, match.range.first)
             val modifiers = topLevelWords(file.masked, segment, match.range.first)
             val tokens = SpringSourceSyntax.annotations(file, segment, match.range.first)
@@ -292,7 +292,7 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
             val name = match.groupValues[1]
             if (name in JAVA_KEYWORDS || name == simpleName || !precededByType(file.masked, match.range.first)) return@mapNotNull null
             val open = match.range.last
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@mapNotNull null
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@mapNotNull null
             val terminator = javaTerminator(file.masked, close + 1) ?: return@mapNotNull null
             val segment = SpringSourceSyntax.segmentStart(file.masked, match.range.first)
             val tokens = SpringSourceSyntax.annotations(file, segment, match.range.first)

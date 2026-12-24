@@ -453,6 +453,53 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `wrapper arguments keep their positions past templates lambdas and array initializers`() {
+        val d = "$"
+        write(
+            "src/main/kotlin/dev/example/net/Api.kt",
+            """
+            package dev.example.net
+            class Api {
+                fun post(extra: Any?, path: String, method: String = "POST"): String = path
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Screen.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            class Screen(private val api: Api) {
+                fun template(map: Map<String, String>) = api.post("x$d{map["a,b"]}", "/template", "PUT")
+                fun closing(id: String) = api.post(null, "/closing/$d{id.replace(")", "")}", "DELETE")
+                fun lambda() = api.post({ a: Int, b: Int -> a + b }, "/lambda", "PATCH")
+                fun defaulted(block: (Int, Int) -> Unit = { a, b -> }, client: Api) = client.post(arrayOf(1, 2), "/default-lambda")
+            }
+            """,
+        )
+        write(
+            "src/main/java/dev/example/feature/Legacy.java",
+            """
+            package dev.example.feature;
+            import dev.example.net.Api;
+            class Legacy {
+                void array(Api api) { api.post(new String[]{"a", "b"}, "/array", "PUT"); }
+            }
+            """,
+        )
+        val post = sendWrapper(owner = "dev.example.net.Api", name = "post").copy(methodArg = HttpWrapperArgument(2, "method"), pathArg = HttpWrapperArgument(1, "path"))
+        val facts = scan(listOf(post)).facts.associateBy { it.symbol!!.qualifiedName.substringAfterLast('.') }
+
+        assertEquals(
+            mapOf(
+                "template" to ("/template" to "PUT"), "closing" to ("/closing/{}" to "DELETE"), "lambda" to ("/lambda" to "PATCH"),
+                "defaulted" to ("/default-lambda" to "POST"), "array" to ("/array" to "PUT"),
+            ),
+            facts.mapValues { it.value.channel to it.value.method },
+        )
+    }
+
+    @Test
     fun `stale or unused wrapper declarations are reported instead of reading as no calls`() {
         write("src/main/kotlin/dev/example/net/Endpoint.kt", endpointSource)
         val missing = sendWrapper(owner = "dev.example.net.Missing")

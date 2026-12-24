@@ -219,8 +219,8 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     /** 함수 매개변수 목록이다(어노테이션 원문 포함). */
     fun functionParameters(file: RouteSourceFile, function: RouteFunctionDecl): List<SourceParameter> {
         val open = parameterListOpen(file, function) ?: return emptyList()
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return emptyList()
-        return callArguments(file.code, open, close).mapNotNull { if (file.isJava) javaSourceParameter(it) else kotlinSourceParameter(it) }
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return emptyList()
+        return callArguments(file, open, close).mapNotNull { if (file.isJava) javaSourceParameter(it) else kotlinSourceParameter(it) }
     }
 
     /**
@@ -275,7 +275,7 @@ internal sealed interface LocalName {
 /** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
 internal fun primaryConstructorParameter(file: RouteSourceFile, type: RouteTypeDecl, name: String): Pair<String, SourceParameter>? {
     val (open, close) = primaryConstructorRange(file, type) ?: return null
-    val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
+    val parameter = callArguments(file, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
     return file.code.substring(type.start, open) to parameter
 }
 
@@ -293,5 +293,5 @@ internal fun primaryConstructorMayDeclare(file: RouteSourceFile, type: RouteType
 private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl): Pair<Int, Int>? {
     if (file.isJava) return null
     val open = primaryConstructorOpen(file.masked, type) ?: return null
-    return balancedEnd(file.code, open).takeIf { it > open }?.let { open to it }
+    return balancedEnd(file, open).takeIf { it > open }?.let { open to it }
 }

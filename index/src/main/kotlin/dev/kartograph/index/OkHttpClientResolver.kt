@@ -310,7 +310,7 @@ internal class OkHttpClientResolver(files: List<RouteSourceFile>, declarations: 
         var index = skipSpaces(file.masked, nameEnd + 1)
         var arguments: IntRange? = null
         if (file.masked.getOrNull(index) == '(') {
-            val close = balancedEnd(file.code, index).takeIf { it > index } ?: return null
+            val close = balancedEnd(file, index).takeIf { it > index } ?: return null
             arguments = index..close
             index = skipSpaces(file.masked, close + 1)
         }
@@ -420,14 +420,14 @@ internal object RequestRewrites {
                 val close = file.braceEnd(block.range.last).takeIf { it > block.range.last } ?: return calls
                 BLOCK_CALL.findAll(file.masked.substring(0, close), block.range.last + 1).forEach { match ->
                     val open = match.range.last
-                    val end = balancedEnd(file.code, open).takeIf { it > open } ?: return@forEach
+                    val end = balancedEnd(file, open).takeIf { it > open } ?: return@forEach
                     calls += ChainCall(match.groupValues[1], open..end)
                 }
                 index = close + 1
                 continue
             }
             val name = CALL.find(file.masked, dot + 1) ?: return calls
-            val close = balancedEnd(file.code, name.range.last).takeIf { it > name.range.last } ?: return calls
+            val close = balancedEnd(file, name.range.last).takeIf { it > name.range.last } ?: return calls
             calls += ChainCall(name.groupValues[1], name.range.last..close)
             index = close + 1
         }

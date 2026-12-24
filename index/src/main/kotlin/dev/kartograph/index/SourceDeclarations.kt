@@ -518,7 +518,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private fun returns(file: RouteSourceFile, function: RouteFunctionDecl, type: ProvidedType): Boolean {
         val open = parameterListOpen(file, function) ?: return false
         if (file.isJava) return type.javaReturn.containsMatchIn(file.masked.substring(function.start, open))
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return false
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return false
         val header = file.masked.substring(close + 1, function.bodyStart.coerceAtLeast(close + 1))
         if (type.kotlinReturn.matches(header)) return true
         return file.masked.getOrNull(function.bodyStart) == '=' && header.isBlank() &&

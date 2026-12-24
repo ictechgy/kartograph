@@ -128,7 +128,7 @@ internal class InterceptorRewriteIndex(private val files: List<RouteSourceFile>,
     private fun foreignProceeds(file: RouteSourceFile, contexts: List<Context>): List<Int> = PROCEED.findAll(file.masked).mapNotNull { match ->
         val context = contexts.filter { match.range.first in it.range }.maxByOrNull { it.range.first } ?: return@mapNotNull null
         val open = match.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@mapNotNull match.range.first
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return@mapNotNull match.range.first
         val argument = singleArgument(file, open..close) ?: return@mapNotNull match.range.first
         match.range.first.takeUnless { fromOriginalRequest(file, argument.first, argument.last + 1, context.region, match.groupValues[1], 0) }
     }.toList()
@@ -151,7 +151,7 @@ internal class InterceptorRewriteIndex(private val files: List<RouteSourceFile>,
         }
         ADDER_PARENTHESES.findAll(masked).forEach { match ->
             val open = match.range.last
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@forEach
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@forEach
             val parameter = JAVA_LAMBDA_PARAMETER.find(masked, open + 1)?.takeIf { it.range.first == open + 1 }?.groupValues?.get(1)
             add(Context(open..close, Owner.Adder(SourcePosition(file.relative, match.range.first)), open..close, parameter))
         }
@@ -211,7 +211,7 @@ internal class InterceptorRewriteIndex(private val files: List<RouteSourceFile>,
         val calls = proceed.findAll(file.masked.substring(0, (region.last + 1).coerceAtMost(file.masked.length)), region.first).toList()
         return calls.isNotEmpty() && calls.all { match ->
             val open = match.range.last
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@all false
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@all false
             val argument = singleArgument(file, open..close) ?: return@all false
             fromOriginalRequest(file, argument.first, argument.last + 1, region, chainParam, 0)
         }
@@ -351,7 +351,7 @@ internal class InterceptorRewriteIndex(private val files: List<RouteSourceFile>,
         if (masked.getOrNull(after) == '(' && !before.endsWith(":")) {
             // Java 생성자 선언(`T(…) {`)은 흐름이 아니다. `new` 없는 그 밖의 Java 호출 모양은 증명하지 못한다.
             if (file.isJava && !isNew) return if (JAVA_METHOD_TYPE_TAIL.containsMatchIn(masked.substring(after))) MentionOutcome() else null
-            val close = balancedEnd(file.code, after).takeIf { it > after } ?: return null
+            val close = balancedEnd(file, after).takeIf { it > after } ?: return null
             var exprEnd = close + 1
             val brace = skipSpaces(masked, exprEnd)
             if (isNew && masked.getOrNull(brace) == '{') exprEnd = file.braceEnd(brace).takeIf { it > brace }?.plus(1) ?: return null
@@ -531,7 +531,7 @@ internal class InterceptorRewriteIndex(private val files: List<RouteSourceFile>,
                 if (candidate.masked.substring((match.range.first - 3).coerceAtLeast(0), match.range.first).trimEnd().endsWith("::")) return null
                 val open = skipSpaces(candidate.masked, match.range.last + 1)
                 if (candidate.masked.getOrNull(open) != '(') continue
-                val close = balancedEnd(candidate.code, open).takeIf { it > open } ?: return null
+                val close = balancedEnd(candidate, open).takeIf { it > open } ?: return null
                 result += dest(candidate, qualifiedStart(candidate.masked, match.range.first), close + 1, flow, budget) ?: return null
             }
         }
@@ -706,7 +706,7 @@ private fun parenthesisDepth(masked: String, from: Int, to: Int): Int {
 /** 함수 매개변수 괄호의 (`(`, `)`) 범위다. */
 private fun parameterRange(file: RouteSourceFile, function: RouteFunctionDecl): IntRange? {
     val open = parameterListOpen(file, function) ?: return null
-    val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
+    val close = balancedEnd(file, open).takeIf { it > open } ?: return null
     return open..close
 }
 

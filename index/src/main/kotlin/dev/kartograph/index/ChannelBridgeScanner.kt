@@ -706,52 +706,96 @@ internal fun stripComments(source: String, templates: Boolean = true, kotlin: Bo
     return out.toString()
 }
 
-/** `(` 위치부터 짝이 맞는 `)`의 위치를 돌려준다 — 닫히지 않으면 -1. */
-internal fun balancedEnd(source: String, open: Int, endExclusive: Int = source.length): Int {
-    if (open < 0 || source.getOrNull(open) != '(') return -1
-    var depth = 0
+/**
+ * [from]부터 [until] 앞까지 코드 수준의 문자만 [visit]에 넘긴다. 문자열·문자 리터럴·백틱 이름의 내용은 넘기지 않고, 문자열 안의
+ * `${ … }` 템플릿은 안의 따옴표·괄호·쉼표까지 통째로 문자열 내용이다([templateEnd]). 템플릿을 문자열의 끝으로 읽으면
+ * `get("/users/${id.replace(")", "")}")`가 보간 안의 `)`에서 끝나고 `"${map["a,b"]}"`가 쉼표에서 갈린다.
+ *
+ * @param quoted 거짓이면 [source]가 이미 문자열 내용을 가린 뷰다([maskStringContents]). 따옴표를 다시 읽지 않고 백틱 이름만 건너뛴다
+ * @param visit 거짓을 돌려주면 멈춘다
+ */
+private inline fun scanCode(source: String, from: Int, until: Int, quoted: Boolean, visit: (index: Int, character: Char) -> Boolean) {
     var quote: Char? = null
     var rawQuote = false
     var escaped = false
-    var index = open
-    while (index < minOf(source.length, endExclusive)) {
+    var index = from
+    while (index < until) {
+        val c = source[index]
+        if (rawQuote || quote == '"' && !escaped) {
+            // 닫히지 않는 템플릿은 글자로 본다. Java의 `"${"`처럼 그 자체로 끝난 문자열이 뒤를 가리지 않는다.
+            val end = if (source.startsWith("\${", index)) templateEnd(source, index) else -1
+            if (end in (index + 1)..until) { index = end; continue }
+        }
         if (rawQuote) {
             if (source.startsWith("\"\"\"", index)) { rawQuote = false; index += 3 } else index++
             continue
         }
-        if (quote == null && source.startsWith("\"\"\"", index)) { rawQuote = true; index += 3; continue }
-        val c = source[index]
         // 문자 리터럴 `'`도 인용이다 — `')'` 같은 리터럴이 괄호 균형을 깨지 않게 한다.
         if (quote != null) { when { escaped -> escaped = false; c == '\\' -> escaped = true; c == quote -> quote = null }; index++; continue }
-        when (c) { '"', '\'' -> quote = c; '(' -> depth++; ')' -> { depth--; if (depth == 0) return index } }
+        when {
+            quoted && source.startsWith("\"\"\"", index) -> { rawQuote = true; index += 3; continue }
+            quoted && (c == '"' || c == '\'') -> quote = c
+            c == '`' -> { index = backtickNameEnd(source, index); continue }
+            !visit(index, c) -> return
+        }
         index++
     }
-    return -1
 }
 
-/** `(`, `)` 사이의 최상위 인자 목록을 쉼표로 나눈다 — 문자열·중첩 괄호는 건너뛴다. */
-internal fun callArguments(source: String, open: Int, end: Int): List<String> {
+/**
+ * `(` 위치부터 짝이 맞는 `)`의 위치를 돌려준다 — 닫히지 않으면 -1. `()`·`[]`·`{}`를 함께 세고 문자열과 그 안의 템플릿은 건너뛴다
+ * ([scanCode]).
+ */
+internal fun balancedEnd(source: String, open: Int, endExclusive: Int = source.length): Int = balancedEnd(source, open, endExclusive, quoted = true)
+
+/**
+ * [file]의 `(` 위치부터 짝이 맞는 `)`의 위치다. 구조는 문자열을 가린 뷰([RouteSourceFile.masked])에서 센다 — 가린 뷰는 언어별
+ * 문자열·템플릿 규칙을 이미 반영했고 원문과 위치가 같다.
+ */
+internal fun balancedEnd(file: RouteSourceFile, open: Int, endExclusive: Int = file.masked.length): Int =
+    balancedEnd(file.masked, open, endExclusive, quoted = false)
+
+private fun balancedEnd(source: String, open: Int, endExclusive: Int, quoted: Boolean): Int {
+    if (open < 0 || source.getOrNull(open) != '(') return -1
+    var depth = 0
+    var close = -1
+    scanCode(source, open, minOf(source.length, endExclusive), quoted) { index, c ->
+        when (c) {
+            '(', '[', '{' -> depth++
+            // 다른 종류의 괄호가 호출을 닫으면 온전한 식이 아니다.
+            ')', ']', '}' -> if (--depth == 0) { if (c == ')') close = index; return@scanCode false }
+        }
+        true
+    }
+    return close
+}
+
+/**
+ * `(`와 `)` 사이를 최상위 쉼표로 나눈 인자 원문들이다. 괄호·대괄호·중괄호 안의 쉼표(다중 매개변수 람다 `{ a, b -> … }`, Java 배열
+ * 초기화식 `new String[]{"a", "b"}`)와 문자열·템플릿 안의 쉼표는 인자를 가르지 않는다.
+ */
+internal fun callArguments(source: String, open: Int, end: Int): List<String> =
+    argumentRanges(source, open, end, quoted = true).map { source.substring(it.first, it.second).trim() }
+
+/** [file]의 호출 인자 원문들이다. 쉼표 위치는 문자열을 가린 뷰에서 찾고, 원문은 주석만 지운 뷰([RouteSourceFile.code])에서 자른다. */
+internal fun callArguments(file: RouteSourceFile, open: Int, end: Int): List<String> =
+    argumentRanges(file.masked, open, end, quoted = false).map { file.code.substring(it.first, it.second).trim() }
+
+private fun argumentRanges(source: String, open: Int, end: Int, quoted: Boolean): List<Pair<Int, Int>> {
     if (end <= open + 1) return emptyList()
-    val values = mutableListOf<String>()
+    val ranges = mutableListOf<Pair<Int, Int>>()
     var start = open + 1
     var depth = 0
-    var quote: Char? = null
-    var rawQuote = false
-    var escaped = false
-    var index = start
-    while (index < end) {
-        if (rawQuote) {
-            if (source.startsWith("\"\"\"", index)) { rawQuote = false; index += 3 } else index++
-            continue
+    scanCode(source, start, minOf(end, source.length), quoted) { index, c ->
+        when (c) {
+            '(', '[', '{' -> depth++
+            ')', ']', '}' -> depth--
+            ',' -> if (depth == 0) { ranges += start to index; start = index + 1 }
         }
-        if (quote == null && source.startsWith("\"\"\"", index)) { rawQuote = true; index += 3; continue }
-        val c = source[index]
-        if (quote != null) { when { escaped -> escaped = false; c == '\\' -> escaped = true; c == quote -> quote = null }; index++; continue }
-        when (c) { '"', '\'' -> quote = c; '(' -> depth++; ')' -> depth--; ',' -> if (depth == 0) { values += source.substring(start, index).trim(); start = index + 1 } }
-        index++
+        true
     }
-    values += source.substring(start, end).trim()
-    return values
+    ranges += start to end
+    return ranges
 }
 
 /** `name = value` 형태의 명명 인자 값을 찾는다 — `name == value` 같은 비교 식은 인자가 아니므로 없으면 null. */
