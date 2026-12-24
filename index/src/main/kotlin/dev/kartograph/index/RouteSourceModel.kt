@@ -214,6 +214,7 @@ internal class RouteSourceFile(
         val bodies = (types + anonymousTypes).mapTo(HashSet()) { it.bodyStart }
         functions.mapTo(bodies) { it.bodyStart }
         unnamed.mapNotNullTo(bodies, ::headBody)
+        bodies += initializerBlocks()
         val result = mutableListOf<HeadBinding>()
         fun bind(open: Int, scopeEnd: Int?, start: Int = open) =
             declaredParameters(open).mapTo(result) { HeadBinding(it.name, start, start + 1, scopeEnd ?: Int.MAX_VALUE) }
@@ -242,6 +243,22 @@ internal class RouteSourceFile(
             if (masked.substring(close + 1, function.start).none { it in "{}=;" }) bind(open, function.end, function.start)
         }
         return result
+    }
+
+    /**
+     * Kotlin 초기화 블록을 여는 `{`들이다. `init`은 함수 이름도 되므로 타입 몸체(익명 객체 포함) 바로 아래에서 새 선언으로 시작한 것만 고른다.
+     * 함수·람다·제어문·괄호 안이나 속성 초기식(`val x = init {…}`)의 `init {…}`는 호출이다.
+     */
+    private fun initializerBlocks(): List<Int> {
+        val candidates = INITIALIZER.findAll(masked).mapNotNull { match ->
+            memberScopeTypes(match.range.first).firstOrNull()?.takeIf { it.bodyStart in 0 until match.range.first }?.let { match.range to it.bodyStart + 1 }
+        }.toList()
+        val depths = nestingDepths(candidates.flatMap { (range, body) -> listOf(range.first, body) })
+        return candidates.filter { (range, body) ->
+            val before = (range.first - 1 downTo 0).first { !masked[it].isWhitespace() }
+            val newline = masked.lastIndexOf('\n', range.first)
+            depths[range.first] == depths[body] && (masked[before] in "{;" || newline > before && !continuesAfter(newline))
+        }.map { (range) -> range.last }
     }
 
     /** `fun` 뒤 [from]에서 시작하는 머리의 매개변수 목록을 여는 `(`다. 수신 타입이 함수 타입이면 괄호가 더 앞에도 온다. */
@@ -991,6 +1008,7 @@ internal class RouteSourceFile(
 
         /** 속성 접근자의 머리다. 몸체(`{`나 `=`) 바로 앞에서 끝난다. */
         val ACCESSOR = Regex("(?<![\\w.])(get(?=\\s*\\(\\s*\\))|set)\\s*\\([^(){}]*\\)\\s*(?::[^={}\\n]*)?(?=\\{|=(?!=))")
+        val INITIALIZER = Regex("(?<![\\w.])init\\s*\\{")
         val CONTEXT_PARAMETERS = Regex("(?<![\\w.])context\\s*\\((?=[^()]*:)")
 
         /** Kotlin 구조 분해, 초기식 없는(또는 위임) 지역 선언, 백틱으로 감싼 이름이다. */

@@ -1081,6 +1081,95 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a call to a function named init is not an initializer block`() {
+        // 수정 전에는 `{` 앞의 낱말만 보고 초기화 블록으로 여겨, 람다 매개변수를 놓치고 바깥의 같은 이름으로 wrong.example을 확정했다.
+        fun call(name: String, url: String) = "fun $name() { URL($url).openConnection() }"
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun init(block: (String) -> Unit) { block("https://right.example/real") }
+            fun setup(block: (String) -> Unit) { block("https://right.example/real") }
+            fun finally(block: (String) -> Unit) { block("https://right.example/real") }
+            fun send(all: List<String>) {
+                val url = "https://h.example/outer"
+                val it = "https://h.example/outer"
+                init { url -> ${call("explicit", "url")} }
+                init { ${call("implicit", "it")} }
+                init({ url -> ${call("argument", "url")} })
+                setup { url -> ${call("otherName", "url")} }
+                finally { url -> ${call("finallyCall", "url")} }
+                init { other -> ${call("captured", "url")} }
+                all.forEach { other -> init { ${call("inLambda", "it")} } }
+                if (all.isEmpty()) { init { url -> ${call("inBlock", "url")} } }
+                val holder = object {
+                    val sameLine = init { ${call("inProperty", "it")} }
+                    val nextLine =
+                        init { ${call("inNextLine", "it")} }
+                    val passed = println(init { ${call("inParentheses", "it")} })
+                    init {
+                        ${call("realInitializer", "it")}
+                        init { ${call("inInitializer", "it")} }
+                        init { url -> ${call("inInitializerExplicit", "url")} }
+                    }
+                    val last = 1; init { ${call("realAfterSemicolon", "it")} }
+                    init
+                    { ${call("realNextLineBrace", "it")} }
+                }
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/app/client/Client.kt",
+            """
+            package app.client
+
+            import retrofit2.Retrofit
+            import retrofit2.http.GET
+
+            ${listOf("Explicit", "Implicit", "Property", "Class", "Object", "Nested").joinToString("\n            ") { "interface ${it}Api { @GET(\"$it\") fun api$it(): Any }" }}
+            fun init(block: (Retrofit) -> Any) = block(compute())
+            fun send() {
+                val client = Retrofit.Builder().baseUrl("https://wrong.example/outer/").build()
+                val it = Retrofit.Builder().baseUrl("https://wrong.example/outer/").build()
+                init { client -> client.create(ExplicitApi::class.java) }
+                init { it.create(ImplicitApi::class.java) }
+            }
+            class Start {
+                private val it = Retrofit.Builder().baseUrl("https://right.example/class/").build()
+                private val api = init { it.create(PropertyApi::class.java) }
+                init { it.create(ClassApi::class.java) }
+                private class Nested {
+                    private val client = Retrofit.Builder().baseUrl("https://wrong.example/nested/").build()
+                    init { init { client -> client.create(NestedApi::class.java) } }
+                }
+            }
+            object Single {
+                private val it = Retrofit.Builder().baseUrl("https://right.example/object/").build()
+                init { it.create(ObjectApi::class.java) }
+            }
+            """,
+        )
+        val facts = scan()
+        facts.assertDynamic(
+            "explicit", "implicit", "argument", "otherName", "finallyCall", "inLambda", "inBlock", "inProperty", "inNextLine", "inParentheses",
+            "inInitializer", "inInitializerExplicit",
+        )
+        val hidden = listOf("Explicit", "Implicit", "Property", "Nested")
+        assertEquals(hidden.map { null to "/$it" }, hidden.map { facts.hostAndPath("api$it") })
+        // 대조: 실제 초기화 블록은 `it`을 묶지 않고, 람다가 묶지 않은 이름은 바깥 값을 유지한다.
+        val kept = listOf("captured", "realInitializer", "realAfterSemicolon", "realNextLineBrace")
+        assertEquals(kept.map { "/outer" }, facts.channels(*kept.toTypedArray()))
+        assertEquals(
+            listOf("right.example" to "/class/Class", "right.example" to "/object/Object"),
+            listOf("apiClass", "apiObject").map { facts.hostAndPath(it) },
+        )
+    }
+
+    @Test
     fun `names bound in a loop, catch, when or constructor header end with its body`() {
         fun call(name: String) = "URL($name).openConnection()"
         write(

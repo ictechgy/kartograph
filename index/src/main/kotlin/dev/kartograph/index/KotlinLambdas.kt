@@ -14,7 +14,7 @@ internal class KotlinLambda(val open: Int, val close: Int, val parameters: List<
  * 람다다. 어느 쪽인지 모르는 `{`(접근자, 보조 생성자, enum 항목의 몸체)도 람다로 본다. 그러면 그 안의 `it`이 미확정으로 남을 뿐이지만,
  * 람다를 놓치면 암시적 매개변수를 바깥의 같은 이름으로 읽는다.
  *
- * @param bodies 타입과 함수 몸체를 여는 `{`의 위치들이다
+ * @param bodies 타입과 함수 몸체, 초기화 블록을 여는 `{`의 위치들이다. `init`은 함수 이름도 되므로 여기에 없는 `init {…}`는 호출이다
  */
 internal fun kotlinLambdas(text: String, bodies: Set<Int>): List<KotlinLambda> {
     val lambdas = mutableListOf<KotlinLambda>()
@@ -24,7 +24,10 @@ internal fun kotlinLambdas(text: String, bodies: Set<Int>): List<KotlinLambda> {
     var condition = -1 to -1
     fun close(end: Int) {
         val (open, kind) = braces.removeLastOrNull() ?: return
-        if (kind == BraceKind.LAMBDA) lambdas += KotlinLambda(open, end, lambdaParameters(text, open, end))
+        if (kind == BraceKind.WHEN) return
+        // 블록에는 매개변수가 없다. 화살표 앞에 매개변수가 있으면 블록처럼 보여도 같은 이름의 함수(`init`, `finally`)에 넘긴 람다다.
+        val parameters = lambdaParameters(text, open, end)
+        if (kind == BraceKind.LAMBDA || parameters != null) lambdas += KotlinLambda(open, end, parameters)
     }
     for (index in text.indices) when (text[index]) {
         '(' -> parentheses.addLast(index)
@@ -98,5 +101,5 @@ private fun lambdaParameter(text: String, start: Int, end: Int): Pair<List<IntRa
 }
 
 private val CONDITIONAL_BLOCKS = setOf("if", "for", "while", "catch")
-private val PLAIN_BLOCKS = setOf("else", "try", "finally", "do", "init")
+private val PLAIN_BLOCKS = setOf("else", "try", "finally", "do")
 private val PARAMETER_NAME = Regex(DECLARED_NAME)
