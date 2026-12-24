@@ -62,6 +62,12 @@ internal class RouteSourceFile(
     /** 타입 선언(class·interface·object·companion, Java `enum`·`record`)이다. */
     val types: List<RouteTypeDecl> = collectTypes()
 
+    /**
+     * 익명 타입(Kotlin `object : T {…}`·`object {…}`, Java `new T() {…}`)이다. 이름은 비어 있다. [functions]가 지역 함수를 가릴 때 읽으므로
+     * 그보다 먼저 둔다.
+     */
+    private val anonymousTypes: List<RouteTypeDecl> by lazy { collectAnonymousTypes() }
+
     /** 함수 선언이다. */
     val functions: List<RouteFunctionDecl> = if (isJava) collectJavaMethods() else collectKotlinFunctions()
 
@@ -99,9 +105,6 @@ internal class RouteSourceFile(
      * 매개변수도 바깥 이름을 가린다. 타입 몸체(또는 파일) 바로 아래 선언 하나가 범위 하나이고, 이름을 묶지 못하는 선언은 뺀다.
      */
     private val memberScopes: List<RouteFunctionDecl> by lazy { collectMemberScopes() }
-
-    /** 익명 타입(Kotlin `object : T {…}`·`object {…}`, Java `new T() {…}`)이다. 이름은 비어 있다. */
-    private val anonymousTypes: List<RouteTypeDecl> by lazy { collectAnonymousTypes() }
 
     /** 이름을 묶는 Kotlin 머리들이다. [bindings]가 범위마다 나눠 쓴다. */
     private val headBindings: List<HeadBinding> by lazy { if (isJava) emptyList() else collectHeadBindings() }
@@ -799,20 +802,51 @@ internal class RouteSourceFile(
         return PRIMARY_CONSTRUCTOR.matchAt(masked, cursor) != null
     }
 
-    private fun collectKotlinFunctions(): List<RouteFunctionDecl> = KOTLIN_FUN.findAll(masked).mapNotNull { match ->
-        val open = masked.indexOf('(', match.range.last).takeIf { it >= 0 } ?: return@mapNotNull null
+    private fun collectKotlinFunctions(): List<RouteFunctionDecl> {
+        val matches = KOTLIN_FUN.findAll(masked).toList()
+        val local = statementPositions(matches.map { it.range.first })
+        return matches.mapNotNull { match -> kotlinFunction(match, match.range.first in local) }
+    }
+
+    /**
+     * [offsets] 중 문장이 오는 자리(함수 몸체, 람다, 초기화 블록, 접근자 몸체)에 있는 것들이다 — 가장 안쪽 중괄호가 타입 몸체가 아니다. 거기에
+     * 선언한 함수 뒤에는 선언이 아닌 문장이 올 수 있다.
+     */
+    private fun statementPositions(offsets: List<Int>): Set<Int> {
+        if (offsets.isEmpty()) return emptySet()
+        val typeBodies = (types + anonymousTypes).mapTo(HashSet()) { it.bodyStart }
+        val result = HashSet<Int>()
+        val open = ArrayDeque<Int>()
+        var next = 0
+        for (index in masked.indices) {
+            if (next == offsets.size) break
+            if (index == offsets[next]) {
+                if (open.lastOrNull()?.let { it !in typeBodies } == true) result += index
+                next++
+            }
+            when (masked[index]) {
+                '{' -> open.addLast(index)
+                '}' -> open.removeLastOrNull()
+            }
+        }
+        return result
+    }
+
+    /** `fun` 하나를 함수 선언으로 읽는다. [local]은 [statementPositions]의 자리다. */
+    private fun kotlinFunction(match: MatchResult, local: Boolean): RouteFunctionDecl? {
+        val open = masked.indexOf('(', match.range.last).takeIf { it >= 0 } ?: return null
         // `fun interface`처럼 함수 머리가 아닌 `fun`은 이름과 `(` 사이 모양으로 걸러낸다.
         val header = masked.substring(match.range.last + 1, open)
-        if (!FUN_HEADER.matches(header)) return@mapNotNull null
-        val name = IDENTIFIER_TAIL.find(header.trimEnd())?.value ?: return@mapNotNull null
-        val close = parameterEnd(open).takeIf { it > open } ?: return@mapNotNull null
+        if (!FUN_HEADER.matches(header)) return null
+        val name = FUN_NAME_TAIL.find(header.trimEnd())?.value ?: return null
+        val close = parameterEnd(open).takeIf { it > open } ?: return null
         val parameters = callArguments(this, open, close).mapNotNull(::kotlinParameter)
-        val (bodyStart, end) = kotlinBody(close + 1)
+        val (bodyStart, end) = kotlinBody(close + 1, local)
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
-        RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension,
+        return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension,
             if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null)
-    }.toList()
+    }
 
     /**
      * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름이다(`<T> pkg.Site<T>?` → `pkg.Site`). 함수 타입, 자기 타입 매개변수, 읽지 못한
@@ -840,8 +874,8 @@ internal class RouteSourceFile(
         return -1
     }
 
-    /** 함수 머리 뒤 블록 몸체나 식 몸체의 범위다. 몸체가 없으면 머리 끝까지다. */
-    private fun kotlinBody(from: Int): Pair<Int, Int> {
+    /** 함수 머리 뒤 블록 몸체나 식 몸체의 범위다. 몸체가 없으면 머리 끝까지다. [local]은 문장이 오는 자리에 선언한 함수다. */
+    private fun kotlinBody(from: Int, local: Boolean = false): Pair<Int, Int> {
         var index = from
         var depth = 0
         while (index < masked.length) {
@@ -849,7 +883,7 @@ internal class RouteSourceFile(
                 '(', '<' -> depth++
                 ')', '>' -> depth--
                 '{' -> if (depth <= 0) return index to braceEnd(index).let { if (it < 0) masked.length else it }
-                '=' -> if (depth <= 0 && masked.getOrNull(index + 1) != '=') return index to expressionBodyEnd(index + 1)
+                '=' -> if (depth <= 0 && masked.getOrNull(index + 1) != '=') return index to expressionBodyEnd(index + 1, local)
                 '\n' -> if (depth <= 0 && !typeHeaderContinues(index) && masked.getOrNull(skipWhitespace(index + 1)).let { it != '=' && it != '{' }) {
                     return index to index
                 }
@@ -860,19 +894,41 @@ internal class RouteSourceFile(
         return index to index
     }
 
-    /** 식 몸체는 괄호 깊이 0에서 다음 선언이 시작하거나 감싸는 블록이 닫힐 때 끝난다. */
-    private fun expressionBodyEnd(from: Int): Int {
+    /**
+     * 식 몸체는 괄호 깊이 0에서 `;`를 만나거나, 다음 선언이 시작하거나, 감싸는 블록이 닫힐 때 끝난다.
+     *
+     * 문장이 오는 자리에 선언한 함수([local])는 식이 이어지지 않는 줄바꿈에서도 끝난다. 지역 함수 `fun prefix() = "request"` 다음 줄은 선언이
+     * 아닌 `return …`일 수 있고, 그 줄까지 지역 함수의 몸체로 읽으면 바깥 함수의 반환이 사라진다. 타입 몸체와 파일 최상위에서는 다음 선언까지
+     * 읽는다 — 거기서는 선언만 이어지므로 여러 줄 식을 일찍 끊지 않는 쪽이 안전하다.
+     */
+    private fun expressionBodyEnd(from: Int, local: Boolean): Int {
         var depth = 0
         var index = from
         while (index < masked.length) {
             when (masked[index]) {
                 '(', '[', '{' -> depth++
                 ')', ']', '}' -> { if (depth == 0) return index; depth-- }
-                '\n' -> if (depth == 0 && DECLARATION_START.containsMatchIn(masked.substring(index + 1, minOf(masked.length, index + 65)))) return index
+                ';' -> if (depth == 0) return index
+                '\n' -> if (depth == 0) {
+                    if (DECLARATION_START.containsMatchIn(masked.substring(index + 1, minOf(masked.length, index + 65)))) return index
+                    if (local && !expressionContinuesAfter(index)) return index
+                }
             }
             index++
         }
         return masked.length
+    }
+
+    /**
+     * 줄바꿈 뒤에도 식 몸체가 이어지는지 본다. [continuesAfter]가 보는 연산자·멤버 접근에 더해, 줄을 넘겨 쓸 수 있는 낱말(`else`, `as`,
+     * `catch`, `finally`)로 다음 줄이 시작하거나 앞 줄이 `else`로 끝나면 이어진다.
+     */
+    private fun expressionContinuesAfter(newline: Int): Boolean {
+        if (continuesAfter(newline)) return true
+        if (LINE_CONTINUATION_WORD.matchAt(masked, skipWhitespace(newline + 1)) != null) return true
+        var before = newline
+        while (before > 0 && masked[before - 1].isWhitespace()) before--
+        return masked.startsWith("else", before - 4) && masked.getOrNull(before - 5)?.let(Character::isJavaIdentifierPart) != true
     }
 
     private fun collectJavaMethods(): List<RouteFunctionDecl> = JAVA_METHOD.findAll(masked).mapNotNull { match ->
@@ -1022,7 +1078,12 @@ internal class RouteSourceFile(
         // `record`는 이름으로도 쓰이므로 뒤에 타입 머리가 이어질 때만 선언으로 본다.
         val JAVA_TYPE_DECL = Regex("\\b(class|interface|enum|record)\\s+([A-Za-z_]\\w*)(?=\\s*(?:[<({]|(?:extends|implements|permits)\\b))")
         val KOTLIN_FUN = Regex("\\bfun\\b")
-        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:[A-Za-z_][\\w.<>?, ]*\\.\\s*)?[A-Za-z_]\\w*\\s*$")
+        /** 함수 머리의 이름 낱말 문자다. Kotlin 이름은 ASCII 밖 글자(`fun 임시()`)도 쓴다. */
+        private const val NAME_HEAD = "[\\p{L}_]"
+        private const val NAME_PART = "[\\p{L}\\p{N}_]"
+        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:$NAME_HEAD(?:$NAME_PART|[.<>?, ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
+        val FUN_NAME_TAIL = Regex("$NAME_HEAD$NAME_PART*$")
+        val LINE_CONTINUATION_WORD = Regex("(?:else|as|catch|finally)\\b")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")
         /** Java 어노테이션 하나다. 이름은 한정할 수 있고(`@dagger.Provides`), 인자는 괄호 한 겹까지 품는다. */
         private const val JAVA_ANNOTATION = "@[A-Za-z_][\\w.]*(?:\\s*\\((?:[^()]|\\([^()]*\\))*\\))?"

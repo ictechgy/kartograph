@@ -153,6 +153,75 @@ class RetrofitBaseUrlTest {
     }
 
     @Test
+    fun `an expression bodied or non-ascii local function does not hide or add a return of the provider`() {
+        listOf("PickApi", "OnlyApi", "LineApi", "MultiApi", "NamedApi", "LambdaApi").forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun pickProvider(flag: Boolean): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://primary.example/").build()
+                fun prefix() = "request"
+                return Retrofit.Builder().baseUrl("https://secondary.example/").build()
+            }
+            fun pickApi(flag: Boolean) = pickProvider(flag).create(PickApi::class.java)
+
+            fun onlyProvider(): Retrofit {
+                fun prefix() = "request"
+                return Retrofit.Builder().baseUrl("https://only.example/").build()
+            }
+            fun onlyApi() = onlyProvider().create(OnlyApi::class.java)
+
+            fun lineProvider(): Retrofit { fun prefix() = "request"; return Retrofit.Builder().baseUrl("https://line.example/").build() }
+            fun lineApi() = lineProvider().create(LineApi::class.java)
+
+            fun multiProvider(flag: Boolean): Retrofit {
+                fun spare(): Retrofit =
+                    if (flag) make()
+                    else Retrofit.Builder()
+                        .baseUrl("https://wrong.example/")
+                        .build()
+                fun other(): Retrofit = if (flag) make() else
+                    Retrofit.Builder().baseUrl("https://wrong.example/").build()
+                return Retrofit.Builder().baseUrl("https://multi.example/").build()
+            }
+            fun multiApi(flag: Boolean) = multiProvider(flag).create(MultiApi::class.java)
+
+            fun namedProvider(): Retrofit {
+                fun 임시(): Retrofit { return Retrofit.Builder().baseUrl("https://wrong.example/").build() }
+                return Retrofit.Builder().baseUrl("https://named.example/").build()
+            }
+            fun namedApi() = namedProvider().create(NamedApi::class.java)
+
+            fun lambdaProvider(regions: List<String>): Retrofit {
+                fun label() = "eu"
+                regions.forEach { region -> if (region == label()) return Retrofit.Builder().baseUrl("https://eu.example/").build() }
+                return Retrofit.Builder().baseUrl("https://lambda.example/").build()
+            }
+            fun lambdaApi(regions: List<String>) = lambdaProvider(regions).create(LambdaApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 식 본문 지역 함수는 자기 줄에서 끝난다. 그 뒤 바깥 함수의 return은 그대로 반환 값이다.
+        assertEquals(listOf("root primary.example /status", "root secondary.example /status"), hosts("pick"))
+        assertEquals(listOf("root only.example /status"), hosts("only"))
+        assertEquals(listOf("root line.example /status"), hosts("line"))
+        // 여러 줄 식 본문과 한글 이름 지역 함수의 반환은 그 함수의 것이다. 부르지 않는 지역 함수의 호스트를 내지 않는다.
+        assertEquals(listOf("root multi.example /status"), hosts("multi"))
+        assertEquals(listOf("root named.example /status"), hosts("named"))
+        // 인라인 람다의 레이블 없는 return은 식 본문 지역 함수 뒤에서도 바깥 함수의 반환이다.
+        assertEquals(listOf("root eu.example /status", "root lambda.example /status"), hosts("lambda"))
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
     fun `an inline builder resolves relative, rooted, climbing and absolute paths against a literal base`() {
         write(
             "src/main/kotlin/dev/example/api/UsersApi.kt",
