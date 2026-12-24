@@ -1110,6 +1110,28 @@ internal data class RouteFunctionDecl(
 )
 
 /**
+ * Kotlin 문자열 템플릿의 단순 이름 보간(`$name`, `` $`name` ``)이 [start]에서 시작하면 그 끝(다음 문자 위치)이다. 보간이 아니면
+ * [start]다.
+ *
+ * 컴파일러 lexer와 같은 규칙이다 — 이름은 글자나 `_`로 시작하고 글자·숫자·`_`가 잇는다. 글자와 숫자는 ASCII가 아니라 유니코드
+ * 범주로 본다(`$식별자`, `$id한글`). 시작 판정과 소비 범위가 다르면 이름 일부가 리터럴 경로로 남거나 읽기가 실패한다.
+ */
+internal fun kotlinTemplateNameEnd(body: String, start: Int): Int {
+    if (body.getOrNull(start) == '`') {
+        val close = body.indexOf('`', start + 1)
+        return if (close > start + 1 && '\n' !in body.substring(start, close)) close + 1 else start
+    }
+    var index = start
+    while (index < body.length) {
+        val point = body.codePointAt(index)
+        val part = point == '_'.code || Character.isLetter(point) || index > start && Character.isDigit(point)
+        if (!part) break
+        index += Character.charCount(point)
+    }
+    return index
+}
+
+/**
  * 이름만으로 속성을 줄 수 있는 수신 객체 하나다([RouteSourceFile.implicitReceivers]).
  *
  * @property typeName 확장 함수 머리에 쓴 수신 타입 이름이다. 람다 수신 객체이거나 읽지 못했으면 null이다
@@ -1355,11 +1377,12 @@ internal class RoutePathResolver(
                     result += interpolation(body.substring(index + 2, close), offset, depth, budget)
                     index = close + 1
                 }
-                character == '$' && body.getOrNull(index + 1)?.let { it == '_' || it.isLetter() } == true -> {
-                    val name = IDENTIFIER_HEAD.find(body, index + 1)!!.value
+                character == '$' && kotlinTemplateNameEnd(body, index + 1) > index + 1 -> {
+                    // 이름의 시작과 끝을 같은 규칙으로 읽는다. 상수로 풀지 못하는 이름(`$식별자`)도 통째로 값 조각 하나다.
+                    val end = kotlinTemplateNameEnd(body, index + 1)
                     flush()
-                    result += interpolation(name, offset, depth, budget)
-                    index += 1 + name.length
+                    result += interpolation(body.substring(index + 1, end).removeSurrounding("`"), offset, depth, budget)
+                    index = end
                 }
                 else -> { text.append(character); index++ }
             }
@@ -1378,7 +1401,6 @@ internal class RoutePathResolver(
     private companion object {
         const val MAX_DEPTH = 8
         val REFERENCE = Regex("[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*")
-        val IDENTIFIER_HEAD = Regex("\\G[A-Za-z_]\\w*")
         val JOIN_TO_STRING = Regex("\\bjoinToString\\s*\\(")
         val LAMBDA_OPEN = Regex("\\.\\s*(?:let|run)\\s*\\{")
         val LAMBDA_PARAMETER = Regex("^[A-Za-z_]\\w*\\s*->")

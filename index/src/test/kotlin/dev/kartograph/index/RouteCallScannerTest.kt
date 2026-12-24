@@ -415,6 +415,44 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `an interpolated name outside ASCII is one dynamic value and does not stop the scan`() {
+        val d = "$"
+        write(
+            "src/main/kotlin/dev/example/feature/Items.kt",
+            """
+            package dev.example.feature
+            import java.net.URL
+            const val 기준 = "https://api.example.com/constant"
+            fun health() = URL("https://api.example.com/health").openConnection()
+            fun item(식별자: String) = URL("https://api.example.com/items/${d}식별자").openConnection()
+            fun mixed() { val id한글 = read(); URL("https://api.example.com/mixed/${d}id한글/tail").openConnection() }
+            fun braced() { val 식별자 = read(); URL("https://api.example.com/braced/$d{식별자}/tail").openConnection() }
+            fun digits() { val 값2 = read(); URL("https://api.example.com/digits/${d}값2/suffix").openConnection() }
+            fun quoted() { val `두 단어` = read(); URL("https://api.example.com/quoted/$d`두 단어`/tail").openConnection() }
+            fun constant() = URL("${d}기준/tail").openConnection()
+            fun price() = URL("https://api.example.com/price/$d/5${d}_").openConnection()
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Other.kt",
+            "package dev.example.feature\nimport java.net.URL\nfun other() = URL(\"https://api.example.com/other\").openConnection()",
+        )
+        val facts = scan().facts.associateBy { it.symbol!!.qualifiedName.substringAfterLast('.') }
+
+        assertEquals(setOf("health", "item", "mixed", "braced", "digits", "quoted", "constant", "price", "other"), facts.keys)
+        assertEquals(
+            listOf("/health", "/items/{}", "/mixed/{}/tail", "/braced/{}/tail", "/digits/{}/suffix", "/quoted/{}/tail", "/other"),
+            listOf("health", "item", "mixed", "braced", "digits", "quoted", "other").map { facts.getValue(it).channel },
+        )
+        val located = listOf("health", "item", "mixed", "braced", "digits", "quoted", "other").map(facts::getValue)
+        assertEquals(listOf<String?>("api.example.com"), located.map { it.route?.authority }.distinct())
+        assertTrue(located.none { it.dynamic })
+        // 색인이 읽지 못한 이름의 상수는 모르는 base 하나다. 이름 일부를 경로로 남기지 않는다.
+        assertEquals("/tail", facts.getValue("constant").channel)
+        assertNull(facts.getValue("constant").route?.authority)
+    }
+
+    @Test
     fun `stale or unused wrapper declarations are reported instead of reading as no calls`() {
         write("src/main/kotlin/dev/example/net/Endpoint.kt", endpointSource)
         val missing = sendWrapper(owner = "dev.example.net.Missing")
