@@ -858,7 +858,8 @@ def successful_pair(left, right):
 # 그래프 한계 안내를 고친 변경은 고정 baseline c7c1049 대비 아래 문구만 의도적으로 바꾼다. `graph` stderr에는
 # dispatch-candidates-included 한 줄이 늘고 over-limit 줄에 옵션 안내가 붙으며, `dead` stdout의 unavailable-source-paths에는
 # 원인별 집계가 들어간다. 후보 출력에서 이 문구만 정확히 한 번씩 걷어 낸 바이트가 baseline과 같아야 하고, 집계의 합은
-# 전체 수와 같아야 한다. 이전 구조 delta와 달리 해시를 고정하지 않으므로 입력 class가 바뀌어도 낡지 않는다. profile 계수,
+# 전체 수와 같아야 한다. dispatch-candidates-included의 간선 수는 baseline에 없던 값이라 여기서 대조하지 않는다. 그 수가 맞는지는
+# Kotlin 테스트가 본다. 이전 구조 delta와 달리 해시를 고정하지 않으므로 입력 class가 바뀌어도 낡지 않는다. profile 계수,
 # semantic graph, raw payload는 계속 완전 동일 비교다. BASELINE을 이 변경의 병합 commit으로 옮기면 비활성화되며, 그때 이 절과
 # 테스트를 함께 지운다.
 LIMITATION_DELTA_BASELINE = "c7c10492e956b43806e1835f3cca462fd88ef254"
@@ -872,8 +873,8 @@ _GRAPH_LIMITATION_DELTA = ("stderr", (
 ))
 _DEAD_LIMITATION_DELTA = ("stdout", (
     (re.compile(rb"(unavailable-source-paths: (?P<total>[0-9]+) located node\(s\) have no package-compatible source file) "
-                rb"\((?P<synthesized>[0-9]+) marked compiler-generated, (?P<other>[0-9]+) with a same-named source file only in "
-                rb"another package, (?P<absent>[0-9]+) with no source file of that name\)"), rb"\1"),
+                rb"\((?P<synthesized>[0-9]+) marked compiler-generated, (?P<other>[0-9]+) with a same-named source file whose "
+                rb"package could not be matched, (?P<absent>[0-9]+) with no source file of that name\)"), rb"\1"),
 ))
 LIMITATION_DELTAS = {"graph": _GRAPH_LIMITATION_DELTA, "dead": _DEAD_LIMITATION_DELTA, "dead_private": _DEAD_LIMITATION_DELTA}
 

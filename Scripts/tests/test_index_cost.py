@@ -323,7 +323,7 @@ class IndexCostTest(unittest.TestCase):
                 b"all candidates for those calls were omitted")
         advice = b" (raise --dispatch-candidate-limit, or dispatchCandidateLimit in Gradle, to include them)"
         path = b"limitation\tEXTERNAL_RETENTIONS\tunavailable-source-paths: 9 located node(s) have no package-compatible source file"
-        parts = b" (4 marked compiler-generated, 2 with a same-named source file only in another package, 3 with no source file of that name)"
+        parts = b" (4 marked compiler-generated, 2 with a same-named source file whose package could not be matched, 3 with no source file of that name)"
         tail = b"; generated, external or omitted sources may be absent\nlimitation\tOTHER\tx\n"
 
         def result(stdout=b"", stderr=b"", code=0):

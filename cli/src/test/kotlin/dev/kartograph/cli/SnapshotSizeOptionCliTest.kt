@@ -205,6 +205,25 @@ class SnapshotSizeOptionCliTest {
     }
 
     @Test
+    fun `a graph file behind a locked directory is not reported as missing`(@TempDir root: Path) {
+        val directory = root.resolve("locked").createDirectories()
+        val file = directory.resolve("snapshot.json").also { Files.writeString(it, emptySnapshot()) }
+        val absent = directory.resolve("absent.json")
+        assumeTrue(directory.toFile().setExecutable(false, false) && Files.notExists(file) == Files.exists(file), "디렉터리 권한을 거둘 수 없는 환경이다")
+        val unreadable = "the snapshot file could not be read completely; check its permissions and that nothing is rewriting it\n"
+        try {
+            for ((command, prefix) in SCANNERS) for (target in listOf(file, absent)) {
+                val result = execute(*command.toTypedArray(), "--project", root.toString(), "--graph-file", target.toString())
+                assertEquals(2, result.status)
+                assertEquals("error: $prefix: $unreadable", result.error)
+            }
+            assertEquals("error: unable to read query snapshot: $unreadable", execute("query", "Target", "--graph-file", file.toString()).error)
+        } finally {
+            directory.toFile().setExecutable(true, false)
+        }
+    }
+
+    @Test
     fun `source scanners validate the snapshot limit option`(@TempDir root: Path) {
         val file = root.resolve("snapshot.json").also { Files.writeString(it, emptySnapshot()) }
         for ((command, _) in SCANNERS) {

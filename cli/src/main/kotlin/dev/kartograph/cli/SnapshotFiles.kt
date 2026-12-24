@@ -6,7 +6,9 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * 저장 snapshot을 읽지 못한 원인이다. 문구는 원인과 고칠 방향만 담은 고정 영어이며 경로·입력 원문·하위 예외 문구를 싣지 않는다.
@@ -25,7 +27,7 @@ internal sealed class SnapshotReadException(message: String) : IllegalArgumentEx
     /** UTF-8·JSON·문서 형식·버전·무결성 검사 중 하나를 통과하지 못했다. */
     class Malformed : SnapshotReadException("the file is not a valid kartograph query snapshot; recapture it with `kartograph snapshot`")
 
-    /** 파일은 있지만 내용을 끝까지 읽지 못했다. */
+    /** 내용을 끝까지 읽지 못했다. 상위 디렉터리의 접근 거부처럼 파일이 있는지 확인하지 못한 경우도 여기다. */
     class Unreadable : SnapshotReadException("the snapshot file could not be read completely; check its permissions and that nothing is rewriting it")
 
     private companion object {
@@ -103,13 +105,17 @@ internal object SnapshotFiles {
 
     private fun readSnapshotBytes(value: String, maximumBytes: Int): ByteArray {
         val path = Path.of(value)
-        if (!Files.isRegularFile(path)) throw SnapshotReadException.Missing()
         return try {
-            val observed = Files.size(path)
+            // `isRegularFile`은 접근 거부와 부재를 모두 거짓으로 돌려주므로 속성을 직접 읽어 가른다.
+            val attributes = Files.readAttributes(path, BasicFileAttributes::class.java)
+            if (!attributes.isRegularFile) throw SnapshotReadException.Missing()
+            val observed = attributes.size()
             if (observed > maximumBytes) throw SnapshotReadException.TooLarge(observed, maximumBytes)
             readBytes(value, maximumBytes, true)
         } catch (known: SnapshotReadException) {
             throw known
+        } catch (_: NoSuchFileException) {
+            throw SnapshotReadException.Missing()
         } catch (_: IOException) {
             throw SnapshotReadException.Unreadable()
         } catch (_: IllegalArgumentException) {

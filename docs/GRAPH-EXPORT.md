@@ -78,8 +78,8 @@ plain v1·compact v2 query snapshot도 외부 호출 operand target이 없거나
 경로 후보는 package 디렉터리와 읽을 수 있는 소스 package 선언으로 좁힌다.
 `ambiguous-source-paths`와 `unavailable-source-paths`는 각각 여러 후보와 후보 부재를
 구분한다. `unavailable-source-paths`는 확인할 수 있는 세 경우로 나눠 센다: compiler 생성 표시(`synthesized`)가
-있는 노드, 같은 이름의 소스가 다른 package에만 있는 노드, 그 이름의 소스를 찾지 못한 노드. 세 수의 합은 전체와
-같다. 외부 라이브러리와 생성 코드는 class 파일만으로 구분할 수 없어 나누지 않는다(`build` 아래는 훑지 않으므로
+있는 노드, 같은 이름의 소스는 있지만 package를 맞추지 못한 노드(다른 package이거나, package 선언을 읽지 못했고 디렉터리도
+다름), 그 이름의 소스를 찾지 못한 노드. 세 수의 합은 전체와 같다. 외부 라이브러리와 생성 코드는 class 파일만으로 구분할 수 없어 나누지 않는다(`build` 아래는 훑지 않으므로
 kapt·KSP 소스도 마지막 경우다). 어떤 파일이 빠졌는지는 `pathKind`가 `sourceFileName`인 노드를 파일 이름별로 세면
 볼 수 있다.
 

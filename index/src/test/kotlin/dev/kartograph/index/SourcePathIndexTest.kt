@@ -108,11 +108,14 @@ class SourcePathIndexTest {
         val project = root.resolve("project").createDirectories()
         write(project, "src/p/Real.kt")
         write(project, "src/other/Shared.kt")
+        // package 선언을 읽지 못하면 다른 package라고 말할 수 없다.
+        project.resolve("src/other/Unread.kt").writeText("package `unterminated\nclass Unread")
         // 산출물 디렉터리는 훑지 않으므로 그 안의 생성 소스는 찾지 못한 것으로 센다.
         write(project, "build/generated/p/Generated.kt")
         val graph = CodeGraph(listOf(
             node("class:p/Real", "Real", "Real.kt"),
             node("class:p/Shared", "Shared", "Shared.kt"),
+            node("class:p/Unread", "Unread", "Unread.kt"),
             node("class:p/Generated", "Generated", "Generated.kt"),
             node("class:p/Library", "Library", "Library.kt"),
             // 표시가 있으면 파일 유무와 상관없이 compiler 생성으로만 센다.
@@ -122,10 +125,24 @@ class SourcePathIndexTest {
 
         val limitations = SourcePathIndex.resolve(graph, project).limitations
 
-        assertEquals("unavailable-source-paths: 5 located node(s) have no package-compatible source file " +
-            "(2 marked compiler-generated, 1 with a same-named source file only in another package, 2 with no source file of that name); " +
+        assertEquals("unavailable-source-paths: 6 located node(s) have no package-compatible source file " +
+            "(2 marked compiler-generated, 2 with a same-named source file whose package could not be matched, 2 with no source file of that name); " +
             "generated, external or omitted sources may be absent", limitations.single { it.startsWith("unavailable-source-paths:") })
-        assertTrue(limitations.any { it.startsWith("unresolved-source-paths: 5 of 6 ") })
+        assertTrue(limitations.any { it.startsWith("unresolved-source-paths: 6 of 7 ") })
+    }
+
+    @Test
+    fun `backticked package segments match the JVM package`(@TempDir root: Path) {
+        // 디렉터리가 package와 달라도 선언으로 확정한다. 수정 전에는 "다른 package에만 있음"으로 셌다.
+        fun source(relative: String, header: String) = root.resolve(relative).also { it.parent.createDirectories(); it.writeText("$header\nclass Screen") }
+        source("feature-one/Screen.kt", "@file:Suppress(\"unused\")\npackage app.`when`")
+        source("feature-two/Screen.kt", "package app . `in` . ui ;")
+        val first = node("class:app/when/Screen", "Screen", "Screen.kt")
+        val second = node("class:app/in/ui/Screen", "Screen", "Screen.kt")
+        val absent = node("class:app/is/Screen", "Screen", "Screen.kt")
+        val result = SourcePathIndex.resolve(CodeGraph(listOf(first, second, absent), emptyList()), root)
+        assertEquals(mapOf(first.id to "feature-one/Screen.kt", second.id to "feature-two/Screen.kt"), result.byNodeId)
+        assertTrue(result.limitations.any { "1 with a same-named source file whose package could not be matched" in it }, result.limitations.toString())
     }
 
     @Test
