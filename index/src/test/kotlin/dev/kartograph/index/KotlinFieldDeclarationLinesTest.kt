@@ -57,6 +57,19 @@ class KotlinFieldDeclarationLinesTest {
     }
 
     @Test
+    fun `compiler companion references never take the line of a same-named property`(@TempDir root: Path) {
+        for ((type, companion) in listOf("TrickyNamedFixture" to "Factory", "TrickyUnnamedFixture" to "Companion")) {
+            val reference = fields(enriched(root.resolve(type), type)).single()
+            assertEquals("field:$PACKAGE/$type#$companion:L$PACKAGE/$type\$$companion;", reference.id.value)
+            assertNull(reference.location?.line, type)
+            assertNull(reference.sourceDeclaration, type)
+            assertTrue(NodeAttribute.SOURCE_DECLARATION_LOCATION !in reference.attributes, type)
+        }
+        assertEquals(mapOf("Factory" to "val Factory: NestedNameFixture.Factory = NestedNameFixture.Factory()", "Companion" to null),
+            lines(root.resolve("nested"), "NestedNameFixture"))
+    }
+
+    @Test
     fun `primary constructor properties take their header lines`(@TempDir root: Path) {
         assertEquals(mapOf(
             "callback" to "val callback: (first: Int, second: String) -> Unit = { first, _ -> val inner = first; println(inner) },",

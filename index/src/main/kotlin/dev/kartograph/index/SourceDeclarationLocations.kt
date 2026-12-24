@@ -67,6 +67,7 @@ public object SourceDeclarationLocations {
             val expectedPackage = identity.owner.substringBeforeLast('/', "").replace('/', '.')
             if (source.packageName != expectedPackage) return@map node
             val key = declarationKey(node, identity) ?: return@map node
+            if (isCompanionReference(node, identity, source.companions[key.owners])) return@map node
             val candidates = jvmCandidates[identity.owner to key].orEmpty()
             val locations = source.declarations[if (relative.endsWith(".kt")) kotlinSourceKey(node, key) else key].orEmpty()
             val declaration = if (candidates.size == 1 && locations.size == 1) locations.single()
@@ -121,6 +122,8 @@ public object SourceDeclarationLocations {
     private data class SourceDeclarations(
         val packageName: String?,
         val declarations: Map<DeclarationKey, List<DeclarationLocation>>,
+        /** 타입 이름 사슬 → 그 타입의 동반 객체 이름이다. */
+        val companions: Map<List<String>, String> = emptyMap(),
     )
 
     private data class DeclarationLocation(
@@ -186,8 +189,8 @@ public object SourceDeclarationLocations {
 
     /**
      * Kotlin class의 JVM field 중 metadata가 property로 바꾸지 않고 남긴 것의 source 선언 key다. enum 상수이거나, companion
-     * property라서 field만 바깥 class에 static으로 있는 경우다. compiler가 만든 `Companion`·`INSTANCE`는 같은 이름의
-     * companion property가 없어 찾지 못한다.
+     * property라서 field만 바깥 class에 static으로 있는 경우다. compiler가 만든 `INSTANCE`는 같은 이름의 companion property가
+     * 없어 찾지 못하고, 동반 객체 참조는 [isCompanionReference]가 먼저 거른다.
      */
     private fun kotlinSourceKey(node: GraphNode, key: DeclarationKey): DeclarationKey = when {
         node.kind != NodeKind.FIELD -> key
@@ -195,6 +198,14 @@ public object SourceDeclarationLocations {
         JvmModifier.STATIC in node.jvmModifiers -> key.copy(kind = DeclarationKind.KOTLIN_COMPANION_PROPERTY)
         else -> key
     }
+
+    /**
+     * compiler가 만든 동반 객체 참조 field(`Companion:Lapp/A$Companion;`)인지 본다. source에 field 선언이 없으므로 이름이 같은 companion
+     * property의 줄을 붙이지 않는다. 이름만 같은 사용자 property(`val Factory: A.Factory`)는 동반 객체 이름이 달라 해당하지 않는다.
+     */
+    private fun isCompanionReference(node: GraphNode, identity: JvmIdentity, companion: String?): Boolean =
+        node.kind == NodeKind.FIELD && companion != null && identity.member == companion &&
+            node.id.value.endsWith("#$companion:L${identity.owner}$$companion;")
 
     private fun identity(node: GraphNode): JvmIdentity? {
         val value = node.id.value
@@ -358,7 +369,8 @@ public object SourceDeclarationLocations {
             )
             listOfNotNull(key, companionKey).forEach { result.getOrPut(it) { mutableListOf() } += location }
         }
-        return SourceDeclarations(file.packageName, result.mapValues { it.value.toList() })
+        val companions = file.types.filter { it.companion }.mapNotNull { type -> owners[type.start]?.let { scopes -> scopes.map { it.name } to type.name } }
+        return SourceDeclarations(file.packageName, result.mapValues { it.value.toList() }, companions.toMap())
     }
 
     /**
@@ -411,50 +423,6 @@ public object SourceDeclarationLocations {
             }
         }
         return if (index < type.headerEnd) properties else emptyList()
-    }
-
-    /** 타입 이름 뒤 타입 매개변수·어노테이션·수식어를 지나 만나는 주 생성자의 `(` 위치다. 주 생성자가 없으면 null이다. */
-    private fun primaryConstructorOpen(text: String, type: RouteTypeDecl): Int? {
-        var index = (TYPE_IDENTIFIER.matchAt(text, type.start) ?: return null).range.last + 1
-        while (index < type.headerEnd) {
-            val character = text[index]
-            index = when {
-                character == '(' -> return index
-                character.isWhitespace() -> index + 1
-                character == '<' -> skipBalanced(text, index, type.headerEnd)
-                character == '@' -> {
-                    val end = annotationNameEnd(text, index, type.headerEnd)
-                    if (end < type.headerEnd && text[end] in "(<[") skipBalanced(text, end, type.headerEnd) else end
-                }
-                else -> CONSTRUCTOR_MODIFIER.matchAt(text, index)?.range?.last?.plus(1) ?: return null
-            }
-        }
-        return null
-    }
-
-    /** [at]의 `@` 뒤 어노테이션 이름(사용 지점 대상과 한정자 포함)이 끝나는 위치다. */
-    private fun annotationNameEnd(text: String, at: Int, limit: Int): Int {
-        var end = at + 1
-        while (end < limit && (Character.isJavaIdentifierPart(text[end]) || text[end] == '.' || text[end] == ':')) end++
-        return end
-    }
-
-    /** [open]의 여는 괄호와 짝인 괄호 다음 위치다. `<`는 함수 타입의 `->`를 닫는 괄호로 세지 않는다. 짝이 없으면 [limit]이다. */
-    private fun skipBalanced(text: String, open: Int, limit: Int): Int {
-        val angle = text[open] == '<'
-        var depth = 0
-        var index = open
-        while (index < limit) {
-            when (text[index]) {
-                '(', '[', '{' -> depth++
-                ')', ']', '}' -> depth--
-                '<' -> if (angle) depth++
-                '>' -> if (angle && text[index - 1] != '-') depth--
-            }
-            index++
-            if (depth == 0) return index
-        }
-        return limit
     }
 
     private fun functionDeclaration(
@@ -735,9 +703,7 @@ public object SourceDeclarationLocations {
     private val KOTLIN_PLAIN_PARAMETER = Regex("[A-Za-z_]\\w*\\s*:\\s*([A-Za-z_][\\w.]*)")
     private val UNSUPPORTED_OVERLOAD_CONTEXT = Regex("\\b(?:typealias|suspend|context)\\b")
     private val JAVA_INHERITANCE = Regex("\\b(?:extends|implements)\\b")
-    private val TYPE_IDENTIFIER = Regex("(?:class|interface|object)\\s+([A-Za-z_]\\w*)")
     private val ENUM_MODIFIER = Regex("\\benum\\b")
-    private val CONSTRUCTOR_MODIFIER = Regex("(?:public|internal|protected|private|constructor)\\b")
     private val JAVA_HEADER_MODIFIERS = Regex("\\b(?:public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\\b")
     private val JAVA_HEADER_ANNOTATIONS = Regex("@[A-Za-z_][\\w.]*(?:\\s*\\([^)]*\\))?")
     private val KOTLIN_PROPERTY = Regex("\\b(?:val|var)[ \\t]+([A-Za-z_]\\w*)\\b")

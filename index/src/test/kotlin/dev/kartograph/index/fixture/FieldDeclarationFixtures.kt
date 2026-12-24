@@ -80,3 +80,25 @@ class HeaderPropertiesFixture<T : (Int) -> Unit> @FieldMark("(val ghost: Int", f
 }
 
 @JvmInline value class InlineHeaderFixture(val raw: String)
+
+/** 동반 객체 이름과 같은 property다. field가 없는 getter라 JVM에는 compiler가 만든 `Factory` 참조 field만 있다. */
+class TrickyNamedFixture {
+    companion object Factory {
+        val Factory: Int get() = 1
+    }
+}
+
+class TrickyUnnamedFixture {
+    companion object {
+        val Companion: String get() = "x"
+    }
+}
+
+/** 동반 객체가 아닌 중첩 타입과 이름이 같은 property는 사용자가 선언한 field다. */
+class NestedNameFixture {
+    class Factory
+
+    companion object {
+        val Factory: NestedNameFixture.Factory = NestedNameFixture.Factory()
+    }
+}
