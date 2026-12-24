@@ -6,6 +6,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
@@ -30,6 +31,15 @@ internal sealed class SnapshotReadException(message: String) : IllegalArgumentEx
     /** 내용을 끝까지 읽지 못했다. 상위 디렉터리의 접근 거부처럼 파일이 있는지 확인하지 못한 경우도 여기다. */
     class Unreadable : SnapshotReadException("the snapshot file could not be read completely; check its permissions and that nothing is rewriting it")
 
+    /**
+     * 파일은 상한 안이지만 JVM 힙에 올리지 못했다. 읽기는 바이트 배열, 문자열, 파싱한 문서를 함께 들고 있어 파일 크기의 몇 배가 든다.
+     * 시작 스크립트는 힙을 정하지 않으므로(JVM 기본값은 보통 물리 메모리의 1/4) 큰 snapshot은 `JAVA_OPTS`로 올려야 한다.
+     */
+    class InsufficientHeap : SnapshotReadException(
+        "the snapshot did not fit in the JVM heap (reading needs several times the file size); raise the heap, for example " +
+            "JAVA_OPTS=-Xmx4g, or recapture it with `kartograph snapshot --compact` or a narrower input scope",
+    )
+
     private companion object {
         const val MIB = 1024L * 1024L
 
@@ -37,6 +47,10 @@ internal sealed class SnapshotReadException(message: String) : IllegalArgumentEx
         fun mebibytes(bytes: Long): Long = (bytes + MIB - 1) / MIB
     }
 }
+
+/** 도입 파일(baseline·suppress)이 상한보다 크다. 문구에 경로를 싣지 않는다. */
+internal class AdoptionFileLimitException(label: String, maximumBytes: Int) :
+    IllegalArgumentException("$label file exceeds the ${maximumBytes / (1024 * 1024)} MiB limit")
 
 /** 저장 질의와 영향 점검에 같은 UTF-8·크기 제한을 적용한다. */
 internal object SnapshotFiles {
@@ -76,17 +90,27 @@ internal object SnapshotFiles {
 
     /** @throws SnapshotReadException 읽지 못한 원인이다. 경로 문법 오류는 `InvalidPathException`으로 둔다 */
     fun read(path: String, maximumBytes: Int = QuerySnapshotCodec.MAX_BYTES): QuerySnapshot =
-        parseSnapshot(readSnapshotBytes(path, maximumBytes), maximumBytes)
+        heapBounded { parseSnapshot(readSnapshotBytes(path, maximumBytes), maximumBytes) }
+
+    /**
+     * snapshot을 읽고 푸는 [read]가 힙을 다 쓰면 원인과 고칠 방향을 담은 [SnapshotReadException.InsufficientHeap]으로 바꾼다. 그대로 두면
+     * 상한 안의 큰 snapshot이 안내 없이 스택 트레이스로 끝난다. 실패한 읽기가 쥐고 있던 배열은 이 시점에 더 참조되지 않는다.
+     */
+    inline fun <T> heapBounded(read: () -> T): T = try {
+        read()
+    } catch (_: OutOfMemoryError) {
+        throw SnapshotReadException.InsufficientHeap()
+    }
 
     /** 파서가 소비하는 같은 bounded byte 배열의 identity다. live freshness를 검사하지 않는다. */
     data class Loaded(val snapshot: QuerySnapshot, val sha256: String)
 
-    fun readWithIdentity(path: String, maximumBytes: Int = QuerySnapshotCodec.MAX_BYTES): Loaded {
+    fun readWithIdentity(path: String, maximumBytes: Int = QuerySnapshotCodec.MAX_BYTES): Loaded = heapBounded {
         val bytes = readSnapshotBytes(path, maximumBytes)
         val snapshot = parseSnapshot(bytes, maximumBytes)
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        return Loaded(snapshot, hash)
+        Loaded(snapshot, hash)
     }
 
     fun readText(value: String, maximum: Int, followLinks: Boolean = true): String = decode(readBytes(value, maximum, followLinks))
@@ -99,7 +123,7 @@ internal object SnapshotFiles {
      */
     fun readBounded(path: Path, label: String, maximumBytes: Int = QuerySnapshotCodec.MAX_BYTES): String {
         val bytes = Files.newInputStream(path).use { input -> input.readNBytes(maximumBytes + 1) }
-        require(bytes.size <= maximumBytes) { "$label file exceeds the ${maximumBytes / (1024 * 1024)} MiB limit" }
+        if (bytes.size > maximumBytes) throw AdoptionFileLimitException(label, maximumBytes)
         return decode(bytes)
     }
 
@@ -131,14 +155,25 @@ internal object SnapshotFiles {
         throw SnapshotReadException.Malformed()
     }
 
+    /**
+     * 일반 파일을 [maximum]까지만 통째로 읽는다. [followLinks]가 거짓이면 종류와 크기 확인도 링크를 따라가지 않는다 — 확인은 링크의
+     * 대상을 보고 열기만 링크를 거부하면, 같은 입력이 확인을 지난 뒤 다른 종류의 실패로 끝난다. 확인한 크기만큼 읽고 끝을 확인하므로
+     * 그 사이 파일이 바뀌면 실패한다.
+     */
     private fun readBytes(value: String, maximum: Int, followLinks: Boolean): ByteArray {
         require(maximum > 0)
         val path = Path.of(value)
-        require(Files.isRegularFile(path))
-        val observedSize = Files.size(path)
+        val links = if (followLinks) emptyArray() else arrayOf(LinkOption.NOFOLLOW_LINKS)
+        // 없는 파일과 일반 파일이 아닌 것(링크 포함)은 예전 `isRegularFile` 확인처럼 같은 실패다.
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, *links)
+        } catch (_: IOException) {
+            null
+        }
+        require(attributes != null && attributes.isRegularFile)
+        val observedSize = attributes.size()
         require(observedSize in 0..maximum.toLong())
         val bytes = ByteArray(observedSize.toInt())
-        val links = if (followLinks) emptyArray() else arrayOf(java.nio.file.LinkOption.NOFOLLOW_LINKS)
         Files.newInputStream(path, *links).use { input ->
             require(input.readNBytes(bytes, 0, bytes.size) == bytes.size && input.read() == -1)
         }

@@ -85,6 +85,17 @@ class DeadAdoptionInputCliTest {
             assertFalse(execution.error.contains(root.toString()))
         }
         assertContains(project.dead("--baseline", root.resolve("missing.json").toString()).error, "unable to read or write adoption file")
+
+        // query와 snapshot도 같은 상한으로 읽는다. 예전에는 크기를 묻지 않고 파일 전체를 문자열로 올렸다.
+        for (command in listOf(arrayOf("query", "class:feature/Helper"), arrayOf("snapshot"))) {
+            val execution = project.run(*command, "--baseline", oversized.toString())
+            assertEquals(ExitStatus.FAILURE.code, execution.status, execution.error)
+            assertEquals("error: baseline file exceeds the 64 MiB limit\n", execution.error)
+        }
+        root.resolve("baseline.json").writeText(dev.kartograph.export.BaselineCodec.renderFingerprints(listOf("dead|class:feature/Helper|Helper.java")))
+        val suppressed = project.run("query", "class:feature/Helper", "--baseline", "baseline.json")
+        assertEquals(ExitStatus.SUCCESS.code, suppressed.status, suppressed.error)
+        assertContains(suppressed.output, "\"suppressedByBaseline\": true")
     }
 
     @Test
@@ -120,11 +131,13 @@ class DeadAdoptionInputCliTest {
             return dead("--suppress", "suppress.json")
         }
 
-        fun dead(vararg extra: String): Execution {
+        fun dead(vararg extra: String): Execution = run("dead", *extra)
+
+        fun run(vararg command: String): Execution {
             val output = ByteArrayOutputStream()
             val error = ByteArrayOutputStream()
-            val status = KartographCli.run(arrayOf("dead", "--classes", classes.toString(), "--project", root.toString(),
-                "--manifest", "AndroidManifest.xml", "--resources", "res", "--namespace", "sample", *extra),
+            val status = KartographCli.run(arrayOf(*command, "--classes", classes.toString(), "--project", root.toString(),
+                "--manifest", "AndroidManifest.xml", "--resources", "res", "--namespace", "sample"),
                 PrintStream(output), PrintStream(error))
             return Execution(status, output.toString(), error.toString())
         }
