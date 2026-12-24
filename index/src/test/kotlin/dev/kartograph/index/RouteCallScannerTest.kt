@@ -1295,6 +1295,38 @@ class RouteCallScannerTest {
                 fun final(call: MutableList<Ticket>) = call("/real-project-element-on-string")
                 fun open(call: Set<Ticket>) = call("/shadowed-project-element-on-any")
             }
+            class MultiLine {
+                val call: MutableList<
+                    Int
+                > = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-element-multi-line")
+            }
+            class TrailingComma {
+                val call: MutableList<Int,> = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-element-trailing-comma")
+            }
+            class MultiLineSame {
+                val call: MutableList<
+                    String,
+                > = mutableListOf()
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/shadowed-same-element-multi-line")
+            }
+            abstract class MultiLineAbstract {
+                abstract val call: MutableMap<
+                    String,
+                    Int,
+                >
+                operator fun Map<String, String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-map-value-multi-line")
+            }
+            class NestedElements {
+                operator fun List<List<String>>.invoke(path: String) = path.length
+                fun other(call: MutableList<List<Int>>) = call("/real-other-nested-element")
+                fun same(call: MutableList<MutableList<String>>) = call("/shadowed-same-nested-element")
+            }
             """,
         )
         val document = scan(wrappers)
@@ -1302,12 +1334,14 @@ class RouteCallScannerTest {
         // 수신 타입의 이름이 맞아도 타입 인자가 맞지 않으면 그 확장 함수는 후보가 아니다: `List<String>`의 확장 함수는
         // `MutableList<Int>` 값을 받지 않는다. `*`, `Any`, 상위 타입(`Number`), `out` 표기, 함수 자신의 타입 매개변수는 받는다.
         // `Comparable<in T>`는 `Comparable<Number>` 값을 `Comparable<Int>`로 받는다. 불변인 자리(`MutableList<E>`, `Map`의 키)는 같은
-        // 타입만 받고, nullable 원소는 nullable이 아닌 원소 자리에 들지 못하며, 프로젝트 타입은 `String`이 아니다.
+        // 타입만 받고, nullable 원소는 nullable이 아닌 원소 자리에 들지 못하며, 프로젝트 타입은 `String`이 아니다. 타입 표기를 여러 줄로
+        // 쓰거나 끝 쉼표를 붙여도 같은 타입이고, 타입 인자의 타입 인자도 견준다.
         assertEquals(
             listOf(
                 "/real-invariant-map-key", "/real-invariant-supertype-element", "/real-nullable-element", "/real-other-element",
-                "/real-other-element-body-property", "/real-other-element-constructor-property", "/real-other-element-local", "/real-other-map-key",
-                "/real-other-map-value", "/real-project-element-on-int", "/real-project-element-on-string",
+                "/real-other-element-body-property", "/real-other-element-constructor-property", "/real-other-element-local",
+                "/real-other-element-multi-line", "/real-other-element-trailing-comma", "/real-other-map-key", "/real-other-map-value",
+                "/real-other-map-value-multi-line", "/real-other-nested-element", "/real-project-element-on-int", "/real-project-element-on-string",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1436,6 +1470,60 @@ class RouteCallScannerTest {
         // 래퍼 호출로 낸다 — 타입 표기만 지운 `mapOf(…)`와 답이 달라진다. 매개변수 타입 `Map<String, Int>`도 같다. 수 리터럴과 견주는
         // `a < 1, b > 2`는 타입 인자가 아니라 인자 둘이다.
         assertEquals(listOf("/real-second-argument"), document.facts.mapNotNull { it.channel }.sorted())
+    }
+
+    @Test
+    fun `comparisons against a function call stay separate call arguments`() {
+        write("src/main/kotlin/dev/example/net/Probe.kt", "package dev.example.net\nfun probe(path: String, low: Boolean = false, high: Boolean = false): String = path")
+        val probe = HttpWrapperDeclaration(
+            language = "kotlin", kind = "function", owner = "dev.example.net.ProbeKt", name = "probe",
+            methodArg = null, pathArg = HttpWrapperArgument(0, "path"), defaultMethod = "GET",
+            methodEnum = emptyMap(), pathAnchor = "root", service = null,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.probe
+            class Comparisons {
+                val probe = "tag"
+                operator fun String.invoke(path: String, low: Boolean, high: Boolean) = path + low + high
+                fun min() = 1
+                fun call(a: Int, b: Int) = probe("/shadowed-call-comparison", a < min(), b > 2)
+                fun callWithArguments(a: Int, b: Int) = probe("/shadowed-call-with-arguments-comparison", a < maxOf(a, b), b > 2)
+                fun number(a: Int, b: Int) = probe("/shadowed-number-comparison", a < 1, b > 2)
+                fun parenthesized(a: Int, b: Int) = probe("/shadowed-parenthesized-comparison", (a < min()), (b > 2))
+                fun member(a: Int, b: Int, limits: List<Int>) = probe("/shadowed-member-call-comparison", a < limits.first(), b > limits.last())
+            }
+            class TooFew {
+                val probe = "tag"
+                operator fun String.invoke(path: String, low: Boolean) = path + low
+                fun min() = 1
+                fun call(a: Int, b: Int) = probe("/real-call-comparison", a < min(), b > 2)
+                fun callWithArguments(a: Int, b: Int) = probe("/real-call-with-arguments-comparison", a < maxOf(a, b), b > 2)
+                fun parenthesized(a: Int, b: Int) = probe("/real-parenthesized-comparison", (a < min()), (b > 2))
+                fun one(a: Int) = probe("/shadowed-one-comparison", a < min())
+            }
+            class FunctionTypes {
+                val probe = "tag"
+                operator fun String.invoke(path: String, options: Any) = path + options
+                fun typed() = probe("/shadowed-function-type-arguments", mapOf<String, (Int, Int) -> Int>())
+                fun annotated() = probe("/shadowed-annotated-type-arguments", mapOf<@Rank(1) String, Int>())
+            }
+            @Target(AnnotationTarget.TYPE)
+            annotation class Rank(val rank: Int = 1)
+            fun simple() = probe("/real-simple")
+            """,
+        )
+        val document = scan(listOf(probe))
+
+        // `a < min(), b > 2`는 비교 둘이다. 그 사이의 쉼표를 타입 인자의 쉼표로 읽으면 인자 셋을 둘로 세어, 매개변수 셋인 `invoke`를
+        // 후보에서 빼거나 매개변수 둘인 `invoke`를 후보로 넣는다. 비교를 괄호로 감싼 표기와 답이 같아야 한다. 함수 타입의 괄호와 타입
+        // 어노테이션의 인자는 타입 인자 안에 올 수 있다.
+        assertEquals(
+            listOf("/real-call-comparison", "/real-call-with-arguments-comparison", "/real-parenthesized-comparison", "/real-simple"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
     }
 
     @Test

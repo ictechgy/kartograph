@@ -252,13 +252,35 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
             ?: return EnclosingMember(null, null, type.start + 1)
         // 직접 쓴 getter나 위임의 타입은 초기식에서 읽지 못한다.
         val initializer = property.initializer?.takeIf { property.getterBody == null && property.lazyBody == null }
-        val end = (property.initializer?.first ?: property.getterBody?.first ?: property.lazyBody?.first
-            ?: file.masked.indexOf('\n', property.start).let { if (it < 0) file.masked.length else it }).coerceIn(property.start, file.masked.length)
-        // 표기는 선언한 줄에서만 읽는다. 다음 줄의 getter나 `by` 위임은 타입이 아니다.
-        val annotation = Regex("\\b${Regex.escape(name)}\\s*:([^=\\n]*)").find(file.masked.substring(property.start, end))?.groupValues?.get(1)
-            ?.substringBefore(" by ")?.trim()
+        val end = (property.initializer?.first ?: property.getterBody?.first ?: property.lazyBody?.first ?: file.masked.length)
+            .coerceIn(property.start, file.masked.length)
+        // 이름과 `:`는 선언한 줄에 있어야 한다. 그 뒤의 표기는 꺾쇠가 열린 동안 다음 줄로 이어질 수 있다.
+        val line = file.masked.indexOf('\n', property.start).let { if (it < 0) end else minOf(it, end) }
+        val annotation = Regex("\\b${Regex.escape(name)}\\s*:").find(file.masked.substring(property.start, line))
+            ?.let { property.start + it.range.last + 1 }
+            ?.let { from -> file.masked.substring(from, declaredTypeEnd(file.masked, from, end)) }?.substringBefore(" by ")?.trim()
         return EnclosingMember(annotation?.takeIf { it.isNotEmpty() },
             initializer?.let { file.masked.substring(it.first, (it.last + 1).coerceAtMost(file.masked.length)) }, property.start)
+    }
+
+    /**
+     * 속성 선언의 `:` 뒤 [from]에서 시작한 타입 표기가 끝나는 위치다([until] 앞). 표기는 선언한 줄에서 끝난다 — 다음 줄의 getter나 `by`
+     * 위임은 타입이 아니다. 꺾쇠나 괄호가 열린 동안에는 줄바꿈을 지나 읽는다(`MutableList<\n    Int\n>`). 괄호 밖의 `=`는 초기식의 시작이다.
+     */
+    private fun declaredTypeEnd(masked: String, from: Int, until: Int): Int {
+        var angles = 0
+        var parentheses = 0
+        for (index in from until until) when (masked[index]) {
+            '<' -> angles++
+            // `->`의 `>`는 함수 타입의 화살표다.
+            '>' -> if (masked[index - 1] != '-') angles--
+            '(' -> parentheses++
+            ')' -> parentheses--
+            // 괄호 안의 `=`는 타입 어노테이션의 이름 붙인 인자다(`List<@Tag(rank = 1) String>`).
+            '=' -> if (parentheses <= 0) return index
+            '\n' -> if (angles <= 0 && parentheses <= 0) return index
+        }
+        return until
     }
 
     /**

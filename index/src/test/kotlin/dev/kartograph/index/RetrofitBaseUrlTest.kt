@@ -307,7 +307,7 @@ class RetrofitBaseUrlTest {
 
     @Test
     fun `type arguments over several lines, after a space or holding a function type end a local function`() {
-        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi")
+        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi")
         names.forEach { name ->
             write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
         }
@@ -368,6 +368,27 @@ class RetrofitBaseUrlTest {
                 return Retrofit.Builder().baseUrl("https://less.example/").build()
             }
             fun lessApi(left: Int, right: Int, limit: Int?) = lessProvider(left, right, limit).create(LessApi::class.java)
+
+            fun rankProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.rank.example/").build()
+                fun helper() = value as List<@Rank(1) String>
+                return Retrofit.Builder().baseUrl("https://second.rank.example/").build()
+            }
+            fun rankApi(flag: Boolean, value: Any) = rankProvider(flag, value).create(RankApi::class.java)
+
+            fun keyProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.key.example/").build()
+                fun helper() = value as Map<@Rank(rank = 1) String, Int>
+                return Retrofit.Builder().baseUrl("https://second.key.example/").build()
+            }
+            fun keyApi(flag: Boolean, value: Any) = keyProvider(flag, value).create(KeyApi::class.java)
+
+            fun callProvider(left: Int, right: Int, limit: Int?): Retrofit {
+                fun between(): Boolean = left < minOf(left, right) || right >
+                    (limit ?: return false)
+                return Retrofit.Builder().baseUrl("https://call.example/").build()
+            }
+            fun callApi(left: Int, right: Int, limit: Int?) = callProvider(left, right, limit).create(CallApi::class.java)
             """,
         )
         val document = scan()
@@ -381,6 +402,10 @@ class RetrofitBaseUrlTest {
         assertEquals(listOf("root nested.example /status"), hosts("nested"))
         // `<`가 앞에 있어도 비교 연산자 `>`는 피연산자를 기다린다. 이어진 줄의 return은 지역 함수의 반환이다.
         assertEquals(listOf("root less.example /status"), hosts("less"))
+        // 타입 어노테이션의 인자(`@Rank(1)`, `@Rank(rank = 1)`)는 타입 인자 안의 식이다. 그 수 리터럴은 비교의 피연산자가 아니다.
+        assertEquals(listOf("root first.rank.example /status", "root second.rank.example /status"), hosts("rank"))
+        assertEquals(listOf("root first.key.example /status", "root second.key.example /status"), hosts("key"))
+        assertEquals(listOf("root call.example /status"), hosts("call"))
         assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
     }
 
