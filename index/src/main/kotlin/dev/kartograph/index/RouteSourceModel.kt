@@ -698,18 +698,31 @@ internal class RouteSourceFile(
     }
 
     /**
-     * [close]의 `>`가 타입 인자 목록을 닫는지 본다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자(이름, `.`, `,`, `?`, `*`, 공백)만 있고 그 `<`가
-     * 이름에 붙어 있을 때다. 비교(`a < b && c >`)와 화살표(`->`)는 아니다.
+     * [close]의 `>`가 타입 인자 목록을 닫는지 본다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자만 있고 그 `<` 앞에 이름이 올 때다 — 이름, `.`,
+     * `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와 화살표(`List<() -> String>`)다. 이름과 `<` 사이에는 공백이 올 수
+     * 있다(`List <*>`). 괄호는 그 안에서 짝이 맞아야 한다.
+     *
+     * 비교는 아니다: `a < b && c >`는 `&`에서, `x = left >`는 `<`를 만나기 전에, `if (a < b) x else y >`는 짝 없는 `)`에서 걸린다. [close]
+     * 자신이 화살표(`->`)의 `>`여도 아니다.
      */
     private fun closesTypeArguments(close: Int): Boolean {
-        var depth = 0
+        if (masked.getOrNull(close - 1) == '-') return false
+        var angles = 0
+        var parentheses = 0
         var index = close
         while (index >= 0) {
             val character = masked[index]
             when {
-                character == '>' -> { if (masked.getOrNull(index - 1) == '-') return false; depth++ }
-                character == '<' -> if (--depth == 0) return masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) == true
-                Character.isJavaIdentifierPart(character) || character in " \t.,?*" -> Unit
+                // 타입 인자 안의 `->`는 함수 타입의 화살표다. 꺾쇠로 세지 않는다.
+                character == '>' -> if (masked.getOrNull(index - 1) == '-') index-- else angles++
+                character == '<' -> if (--angles == 0) {
+                    var name = index - 1
+                    while (name >= 0 && masked[name].isWhitespace()) name--
+                    return parentheses == 0 && name >= 0 && Character.isJavaIdentifierPart(masked[name])
+                }
+                character == ')' -> parentheses++
+                character == '(' -> if (--parentheses < 0) return false
+                Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?*@" -> Unit
                 else -> return false
             }
             index--

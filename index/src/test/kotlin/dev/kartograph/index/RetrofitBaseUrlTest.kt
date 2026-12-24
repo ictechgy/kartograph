@@ -306,6 +306,74 @@ class RetrofitBaseUrlTest {
     }
 
     @Test
+    fun `type arguments over several lines, after a space or holding a function type end a local function`() {
+        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NestedApi", "LessApi")
+        names.forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun mapProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.map.example/").build()
+                fun helper() = value is Map<
+                    *,
+                    *
+                >
+                return Retrofit.Builder().baseUrl("https://second.map.example/").build()
+            }
+            fun mapApi(flag: Boolean, value: Any) = mapProvider(flag, value).create(MapApi::class.java)
+
+            fun spaceProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.space.example/").build()
+                fun helper() = value is List <*>
+                return Retrofit.Builder().baseUrl("https://second.space.example/").build()
+            }
+            fun spaceApi(flag: Boolean, value: Any) = spaceProvider(flag, value).create(SpaceApi::class.java)
+
+            fun arrowProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.arrow.example/").build()
+                fun helper() = value as List<() -> String>
+                return Retrofit.Builder().baseUrl("https://second.arrow.example/").build()
+            }
+            fun arrowApi(flag: Boolean, value: Any) = arrowProvider(flag, value).create(ArrowApi::class.java)
+
+            fun nestedProvider(value: Any): Retrofit {
+                fun helper() = value as Map<String, List<(Int, Map<@Tag String, *>) -> Pair<Int, String>>>
+                return Retrofit.Builder().baseUrl("https://nested.example/").build()
+            }
+            fun nestedApi(value: Any) = nestedProvider(value).create(NestedApi::class.java)
+
+            fun lessProvider(left: Int, right: Int, limit: Int?): Retrofit {
+                fun between(): Boolean = left < right && right >
+                    (limit ?: return false)
+                fun picked(): Boolean = (if (left < right) left else right) >
+                    (limit ?: return false)
+                fun arrow(): (Int) -> Boolean = { it ->
+                    it > (limit ?: return@arrow { false }) }
+                return Retrofit.Builder().baseUrl("https://less.example/").build()
+            }
+            fun lessApi(left: Int, right: Int, limit: Int?) = lessProvider(left, right, limit).create(LessApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 닫는 `>`가 타입 인자의 끝이면 지역 함수는 거기서 끝나고, 다음 줄의 return은 바깥 provider의 두 번째 반환이다.
+        assertEquals(listOf("root first.map.example /status", "root second.map.example /status"), hosts("map"))
+        assertEquals(listOf("root first.space.example /status", "root second.space.example /status"), hosts("space"))
+        assertEquals(listOf("root first.arrow.example /status", "root second.arrow.example /status"), hosts("arrow"))
+        assertEquals(listOf("root nested.example /status"), hosts("nested"))
+        // `<`가 앞에 있어도 비교 연산자 `>`는 피연산자를 기다린다. 이어진 줄의 return은 지역 함수의 반환이다.
+        assertEquals(listOf("root less.example /status"), hosts("less"))
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
     fun `an inline builder resolves relative, rooted, climbing and absolute paths against a literal base`() {
         write(
             "src/main/kotlin/dev/example/api/UsersApi.kt",
