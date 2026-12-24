@@ -623,6 +623,57 @@ class KartographCliTest {
     }
 
     @Test
+    fun `bridges read code after a comment opener in a string template`(@TempDir root: Path) {
+        root.resolve("Plugin.kt").writeText(
+            """
+            /* 예전 구현 /* 안쪽 */
+            val old = MethodChannel(messenger, "old")
+            */
+            val glob = "§{"/*"}"
+            val channel = MethodChannel(messenger, "camera")
+            fun register() {
+              channel.setMethodCallHandler { call, _ -> when (call.method) { "hello" -> Unit } }
+              EventChannel(messenger, "frames").setStreamHandler(handler)
+              System.loadLibrary("camera")
+            }
+            """.trimIndent().replace('§', '$'),
+        )
+        val methods = execute("bridges", "--project", root.toString())
+        assertEquals(ExitStatus.SUCCESS.code, methods.status)
+        assertContains(methods.output, "\"channel\": \"camera\"")
+        assertContains(methods.output, "\"method\": \"hello\"")
+        assertContains(methods.output, "unscanned-ffi-interop: 1")
+        assertTrue(!methods.output.contains("\"channel\": \"old\""))
+        val events = execute("bridges", "--project", root.toString(), "--target", "flutter", "--events")
+        assertEquals(ExitStatus.SUCCESS.code, events.status)
+        assertContains(events.output, "\"channel\": \"frames\"")
+    }
+
+    @Test
+    fun `bridges survive an escaped delimiter in a java text block`(@TempDir root: Path) {
+        root.resolve("Test.java").writeText(
+            """
+            class Test {
+              static String doc = §Q
+                multiline example with an escaped delimiter \§Q
+                description: "a\
+                b"
+                §Q;
+              void load() { System.loadLibrary("demo"); }
+            }
+            """.trimIndent().replace("§Q", "\"\"\""),
+        )
+        root.resolve("Plugin.kt").writeText("val channel = MethodChannel(messenger, \"camera\")\nchannel.setMethodCallHandler(handler)\n")
+
+        val flutter = execute("bridges", "--project", root.toString(), "--target", "flutter")
+
+        assertEquals(ExitStatus.SUCCESS.code, flutter.status)
+        assertContains(flutter.output, "\"channel\": \"camera\"")
+        assertContains(flutter.output, "\"line\": 2")
+        assertContains(flutter.output, "unscanned-ffi-interop: 1")
+    }
+
+    @Test
     fun `bridges validates target against the selected event transport`(@TempDir root: Path) {
         for (options in listOf(
             arrayOf("--target", "unknown"),
@@ -912,7 +963,7 @@ class KartographCliTest {
 
     @Test
     fun `dead reports unreachable classes and strict exits with findings`(@TempDir projectRoot: Path) {
-        val arguments = deadArguments(projectRoot, "<manifest />", "--strict")
+        val arguments = deadArguments(projectRoot, "<manifest />", "--strict", classes = withoutLauncherMain(projectRoot))
 
         val execution = execute(*arguments)
 
@@ -962,7 +1013,7 @@ class KartographCliTest {
 
     @Test
     fun `dead since includes an untracked source basename and excludes other findings`(@TempDir projectRoot: Path) {
-        val arguments = deadArguments(projectRoot, "<manifest />")
+        val arguments = deadArguments(projectRoot, "<manifest />", classes = withoutLauncherMain(projectRoot))
         git(projectRoot, "init")
         git(projectRoot, "config", "user.email", "test@example.invalid")
         git(projectRoot, "config", "user.name", "Test")
@@ -988,6 +1039,7 @@ class KartographCliTest {
             emptyRoot.toString(),
             "--explain",
             "class:dev/kartograph/cli/KartographCli",
+            classes = withoutLauncherMain(projectRoot),
         )
 
         val execution = execute(*arguments)
@@ -1407,13 +1459,13 @@ class KartographCliTest {
         check(process.waitFor() == 0) { output }
     }
 
-    private fun deadArguments(projectRoot: Path, manifest: String, vararg extra: String): Array<String> {
+    private fun deadArguments(projectRoot: Path, manifest: String, vararg extra: String, classes: Path = classRoot): Array<String> {
         projectRoot.resolve("AndroidManifest.xml").writeText(manifest)
         projectRoot.resolve("res").createDirectories()
         return arrayOf(
             "dead",
             "--classes",
-            classRoot.toString(),
+            classes.toString(),
             "--project",
             projectRoot.toString(),
             "--manifest",
@@ -1428,6 +1480,10 @@ class KartographCliTest {
 
     private val classRoot: Path
         get() = Path.of(requireNotNull(KartographCli::class.java.protectionDomain.codeSource).location.toURI())
+
+    /** 전체 CLI class root에서는 launcher `main`이 [KartographCli]를 쓴다. 쓰이지 않는 class가 필요한 시험은 그 class만 담은 root를 쓴다. */
+    private fun withoutLauncherMain(projectRoot: Path): Path =
+        projectRoot.resolve("unused-classes").also { copyClassToRoot(KartographCli::class.java, it) }
 
     private fun copyClassToRoot(type: Class<*>, root: Path): Path {
         val entryName = type.name.replace('.', '/') + ".class"

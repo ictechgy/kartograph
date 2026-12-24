@@ -88,6 +88,36 @@ class ArchitectureAnalysisTest {
     }
 
     @Test
+    fun `cycle representative is the shortest cycle of the component`() {
+        fun representative(vararg edges: Pair<String, String>): List<String> {
+            val names = edges.flatMap { listOf(it.first, it.second) }.distinct()
+            return CycleAnalyzer.analyze(CodeGraph(names.map { node(it) }, edges.map { (source, target) -> edge(source, target) }))
+                .single().path.map { it.value }
+        }
+        val ring = arrayOf("a" to "b", "b" to "c", "c" to "d", "d" to "a")
+
+        // 첫 정점 a는 길이 4 순환에만 있다. 상호 참조와 길이 3 순환이 그 뒤에 가려지지 않는다.
+        assertEquals(listOf("c", "d"), representative(*ring, "d" to "c"))
+        assertEquals(listOf("b", "c", "d"), representative(*ring, "d" to "b"))
+        assertEquals(listOf("a", "b", "c", "d"), representative(*ring))
+        // 여러 정점 SCC의 자기 참조는 SCC를 묶는 순환이 아니다.
+        assertEquals(listOf("a", "b", "c", "d"), representative(*ring, "a" to "a"))
+    }
+
+    @Test
+    fun `mutual dependency is found anywhere in a large component`() {
+        val names = (0 until 200).map { "n%03d".format(it) }
+        val ring = names.indices.map { edge(names[it], names[(it + 1) % names.size]) }
+        val graph = CodeGraph(names.map { node(it) }, ring + edge(names[151], names[150]))
+
+        val cycle = CycleAnalyzer.analyze(graph).single()
+
+        assertEquals(names, cycle.component.map { it.value })
+        assertEquals(listOf(names[150], names[151]), cycle.path.map { it.value })
+        assertEquals(edge(names[150], names[151]), cycle.weakestEdge)
+    }
+
+    @Test
     fun `layer evaluator reports deterministic usage evidence and assignments`() {
         val source = GraphNode(
             NodeId("presentation"), "CheckoutViewModel", NodeKind.CLASS,

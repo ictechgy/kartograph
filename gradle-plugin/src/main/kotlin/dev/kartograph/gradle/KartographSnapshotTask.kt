@@ -50,6 +50,8 @@ import org.gradle.work.DisableCachingByDefault
 @DisableCachingByDefault(because = "Keep-rule includes and captured timestamp diagnostics require cache lifecycle validation")
 public abstract class KartographSnapshotTask : DefaultTask() {
     @get:Internal internal var safeArgsCapture: (() -> SafeArgsGenerationLifecycle.Result)? = null
+    /** 입력 파일을 찾은 뒤 첫 지문을 뜨기 전에 부른다. 그 사이의 편집을 시험이 재현하는 자리다. */
+    @get:Internal internal var beforeCapture: (() -> Unit)? = null
     @get:Nested
     public abstract val compilations: ListProperty<SnapshotCompilation>
 
@@ -233,7 +235,9 @@ public abstract class KartographSnapshotTask : DefaultTask() {
             .filter { it.toFile().canonicalFile.toPath() !in excluded } else emptyList()
         val existingGeneratedRules = AndroidKeepRules.existing(generatedRules, buildDirectory.get().asFile.toPath())
         val missingGeneratedRules = generatedRules - existingGeneratedRules.toSet()
-        val rules = scanner.scan(keepRuleFiles.files.filter { it.canonicalFile.toPath() !in excluded }.map { it.toPath() } + existingGeneratedRules)
+        val ruleFiles = keepRuleFiles.files.filter { it.canonicalFile.toPath() !in excluded }.map { it.toPath() } + existingGeneratedRules
+        // 지문을 뜰 include까지 찾는 스캔이다. 그래프에 쓸 규칙은 검증 구간 안에서 다시 읽는다.
+        scanner.scan(ruleFiles)
         val files = roots.map { "classes" to it } + classpath.map { "classpath" to it } +
             generation?.files.orEmpty() +
             processorOutputs.files +
@@ -264,7 +268,9 @@ public abstract class KartographSnapshotTask : DefaultTask() {
             return observeHiltArtifacts(provenance, bindings)
         }
         val indexCache = if (indexCacheEnabled.get()) ClassIndexCache(indexCacheDirectory.get().asFile.toPath()) else null
+        beforeCapture?.invoke()
         val prepared = ContentFingerprint.withVerifiedCapture(::capture, indexCache) { observation, before ->
+            val rules = scanner.rescan(ruleFiles)
             bindCompilerInputs(before, bindings)
             val compilerEvidence = bindCompilerEvidence(before, compilerEvidenceCandidates, bindings)
             compiledOutputs.forEach { (witness, outputs) ->

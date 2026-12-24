@@ -8,7 +8,6 @@ import java.io.InputStream
 import java.io.UncheckedIOException
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.jar.JarEntry
 import java.util.jar.JarFile
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -177,7 +176,7 @@ public class ClassHierarchyIndexer(private val cache: ClassIndexCache? = null) {
     private fun readDirectory(root: Path): List<HierarchyFact> = try {
         Files.walk(root).use { paths ->
             paths.filter { path -> Files.isRegularFile(path) && path.fileName.toString().endsWith(".class") }
-                .filter { path -> !root.relativize(path).startsWith(MULTI_RELEASE_PREFIX) }
+                .filter { path -> !isVersionedDirectoryClass(root, path) }
                 .sorted()
                 .map { path -> Files.newInputStream(path).use(::readClasspathClass) }
                 .toList()
@@ -291,17 +290,11 @@ public class ClassHierarchyIndexer(private val cache: ClassIndexCache? = null) {
 
     private fun readJarFile(jar: Path, javaFeature: Int): List<HierarchyFact> = try {
         JarFile(jar.toFile(), false).use { archive ->
-            val multiRelease = archive.manifest?.mainAttributes?.getValue("Multi-Release")
-                ?.equals("true", ignoreCase = true) == true
-            archive.entries().asSequence()
-                .mapNotNull { entry -> entry.toClassCandidate(multiRelease, javaFeature) }
-                .groupBy(ClassCandidate::logicalName)
-                .toSortedMap()
-                .values
-                .map { candidates -> candidates.maxBy(ClassCandidate::version).entry }
-                .map { entry -> archive.getInputStream(entry).use(::readClasspathClass) }
-                .toList()
+            // SKIP_CODE는 방문할 내용만 줄인다. 풀어 읽는 크기는 class root와 같은 상한으로 따로 막는다.
+            archive.classEntries { javaFeature }.map { entry -> readClasspathClass(archive.readClassEntry(entry).inputStream()) }
         }
+    } catch (error: ClassIndexingException) {
+        throw ClassHierarchyIndexingException("classpath ${error.message}", error)
     } catch (error: IOException) {
         throw ClassHierarchyIndexingException("classpath JAR cannot be read", error)
     }
@@ -382,20 +375,7 @@ public class ClassHierarchyIndexer(private val cache: ClassIndexCache? = null) {
         }
     }
 
-    private fun JarEntry.toClassCandidate(multiRelease: Boolean, javaFeature: Int): ClassCandidate? {
-        if (isDirectory || !name.endsWith(".class")) return null
-        if (!name.startsWith(MULTI_RELEASE_PREFIX)) return ClassCandidate(name, 0, this)
-        if (!multiRelease) return null
-        val versionAndName = name.removePrefix(MULTI_RELEASE_PREFIX)
-        val version = versionAndName.substringBefore('/').toIntOrNull() ?: return null
-        val logicalName = versionAndName.substringAfter('/', missingDelimiterValue = "")
-        return logicalName.takeIf(String::isNotEmpty)
-            ?.takeIf { version in 9..javaFeature }
-            ?.let { ClassCandidate(it, version, this) }
-    }
-
     internal companion object {
-        private const val MULTI_RELEASE_PREFIX = "META-INF/versions/"
         private const val MAX_PARALLEL_HEADER_BATCH = 16
         private const val MAX_JAR_SNAPSHOT_BYTES = 256 * 1024 * 1024
         private val JDK_PACKAGE_PREFIXES = listOf("java/", "javax/", "jdk/", "com/sun/", "sun/")
@@ -445,8 +425,6 @@ private class MutableHierarchyIndexingStatistics {
         hierarchyUnavailableEntries,
     )
 }
-
-private data class ClassCandidate(val logicalName: String, val version: Int, val entry: JarEntry)
 
 private class HierarchyVisitor : ClassVisitor(Opcodes.ASM9) {
     private lateinit var internalName: String

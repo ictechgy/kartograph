@@ -22,10 +22,10 @@ internal class RouteSourceFile(
     private val maximumParameterChars: Int? = null,
 ) {
     /** 주석만 공백으로 지운 뷰다. 인자 원문은 이 뷰에서 읽는다. */
-    val code: String = stripComments(source)
+    val code: String = stripComments(source, templates = !isJava)
 
     /** 문자열 내용까지 공백으로 가린 뷰다. 구조 regex는 이 뷰에서만 찾는다. */
-    val masked: String = maskStringContents(code)
+    val masked: String = maskStringContents(code, templates = !isJava)
 
     /** 선언된 패키지다. 없으면 빈 문자열이다. */
     val packageName: String = PACKAGE.find(masked)?.let { match ->

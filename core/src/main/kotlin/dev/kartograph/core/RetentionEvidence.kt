@@ -13,7 +13,7 @@ public enum class RetentionReason(public val description: String) {
     DEPENDENCY_INJECTION("retained by a supported dependency-injection annotation model"),
     SERIALIZATION("participates in reflection or generated serialization"),
     GENERATED_CODE("generated companion of a retained framework declaration"),
-    RUNTIME_ENTRY_POINT("invoked by an Android framework, test runner, or reflection-based library"),
+    RUNTIME_ENTRY_POINT("invoked by the JVM launcher, an Android framework, test runner, or reflection-based library"),
     INLINE_CONSTANT("compile-time constant declaration or owner; inlined use sites may be absent"),
     EXTERNAL_MEMBER_ENTRY("conservatively treated as a possible entry point in private-member analysis"),
     SERVICE_PROVIDER("declared in META-INF/services for external runtime discovery"),

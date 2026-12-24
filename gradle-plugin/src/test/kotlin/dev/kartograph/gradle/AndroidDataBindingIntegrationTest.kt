@@ -48,7 +48,7 @@ class AndroidDataBindingIntegrationTest {
         println("data-binding-native releaseCalls=${calledAdapters(release).sorted()}")
 
         // 생성물을 직접 지우거나 graph를 잘라내지 않고 진짜 진입 호출만 제거하여 재컴파일한다.
-        // 전체 보존은 mapper의 상수도 root로 삼으므로 Activity 진입 경로와 따로 검사한다.
+        // 전체 보존은 DataBinding runtime이 부르는 생성 mapper도 root로 삼으므로 Activity 진입 경로와 따로 검사한다.
         write(root, "src/main/java/p/MainActivity.java", activity(inflate = false))
         val uncalledBuild = build(root, "kartographSnapshotDebug")
         assertEquals(TaskOutcome.SUCCESS, uncalledBuild.task(":compileDebugJavaWithJavac")?.outcome)
@@ -70,8 +70,8 @@ class AndroidDataBindingIntegrationTest {
         for ((source, target) in ownerPath.orEmpty().zipWithNext()) {
             println("data-binding-native noInflation pathEdges=" + uncalled.graph.outgoingEdgesFrom(source).filter { it.target == target })
         }
-        assertEquals(listOf(NodeId("class:p/DataBinderMapperImpl"), NodeId("method:p/DataBinderMapperImpl#getDataBinder(Landroidx/databinding/DataBindingComponent;Landroid/view/View;I)Landroidx/databinding/ViewDataBinding;"), bindingOwner), ownerPath)
-        assertTrue(rootEvidence.any { it.reason == RetentionReason.INLINE_CONSTANT }, rootEvidence.toString())
+        assertEquals(listOf(NodeId("method:p/DataBinderMapperImpl#getDataBinder(Landroidx/databinding/DataBindingComponent;Landroid/view/View;I)Landroidx/databinding/ViewDataBinding;"), bindingOwner), ownerPath)
+        assertTrue(rootEvidence.any { it.reason == RetentionReason.RUNTIME_ENTRY_POINT }, rootEvidence.toString())
         assertTrue(bindingExecute in reachability.reachableNodeIds)
         val entryReachability = activityClosure(uncalled)
         assertFalse(bindingOwner in entryReachability.reachableNodeIds)
@@ -80,7 +80,7 @@ class AndroidDataBindingIntegrationTest {
             assertTrue(id in reachability.reachableNodeIds, id.value)
             assertFalse(id in entryReachability.reachableNodeIds, id.value)
         }
-        println("data-binding-native defaultRetention owner=${bindingOwner.value} reachable=true reason=INLINE_CONSTANT")
+        println("data-binding-native defaultRetention owner=${bindingOwner.value} reachable=true reason=RUNTIME_ENTRY_POINT")
         println("data-binding-native uncalledOwner=${bindingOwner.value} scope=activity-entry reachable=false compiledCallsPreserved=true")
     }
 

@@ -31,7 +31,7 @@ artifact로 올리기 전에는 `project` 값을 치환하거나 지운다(예: 
 분석 대상은 신뢰된 build output이어야 한다. 조작된 class/JAR/resource를 처리하는 것은 보안 격리가 아니며,
 CLI를 sandbox로 취급해서는 안 된다.
 
-저장 snapshot(`--graph-file`·`--base-graph`·MCP 시작)은 byte 상한(기본 64 MiB, 최대 128 MiB) 안에서 읽는다. compact v2는
+저장 snapshot(`--graph-file`·`--base-graph`·MCP 시작)은 byte 상한(기본 64 MiB, 최대 1024 MiB) 안에서 읽는다. compact v2는
 문자열 하나를 여러 행이 참조하므로, 문자열 사전 참조와 정점 위치 참조가 펼치는 문자열이 합계 2,147,483,648자·33,554,432개를
 넘으면 검증 전에 거부한다(exit 2). 이때 CLI는 원인을 따로 밝히지 않고 명령마다의 일반 snapshot 읽기 오류(일부는 byte
 상한을 함께 적는다)를 낸다. byte 상한을 올려도 풀리지 않으므로 snapshot을 다시 capture한다. 상한 안의 문서라도 읽기 비용은 모양에 따라 다르다. 상한 바로 아래로 만든 적대 문서는

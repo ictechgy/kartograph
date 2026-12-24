@@ -31,52 +31,61 @@ public object KeepRuleRetention {
         dependencyHierarchy: ClassHierarchy = ClassHierarchy.EMPTY,
         lenient: Boolean,
     ): List<RetentionEvidence> {
-        val compiledRules = rules.map(::CompiledKeepRule)
-        val unknownLocations = linkedSetOf<dev.kartograph.core.SourceLocation>()
-        val incompleteRules = linkedSetOf<KeepRule>()
+        val sourceRules = rules.toList()
+        val compiledRules = sourceRules.filterNot(KeepRule::unresolved).map(::CompiledKeepRule)
+        // 상속을 확인하지 못한 규칙과 그 판정을 처음 요구한 정점이다.
+        val incompleteRules = linkedMapOf<KeepRule, NodeId>()
         val evidence = graph.nodeIds.flatMap { nodeId ->
             val node = graph.nodes.getValue(nodeId)
             compiledRules.flatMap { rule ->
-                val reason = when {
-                    rule.source.shrinkingDisabled -> RetentionReason.SHRINKING_DISABLED
-                    rule.source.unresolved -> RetentionReason.UNKNOWN_KEEP_RULE
-                    else -> RetentionReason.KEEP_RULE
-                }
-                val matched = if (rule.source.shrinkingDisabled || rule.source.unresolved) listOf(nodeId) else try {
+                val reason = if (rule.source.shrinkingDisabled) RetentionReason.SHRINKING_DISABLED else RetentionReason.KEEP_RULE
+                val matched = if (rule.source.shrinkingDisabled) listOf(nodeId) else try {
                     rule.matchingNodeIds(node, graph, dependencyHierarchy)
                 } catch (problem: IncompleteKeepRuleHierarchyException) {
-                    if (lenient) unknownLocations.add(rule.source.location)
-                    else incompleteRules.add(rule.source)
+                    incompleteRules.putIfAbsent(rule.source, nodeId)
                     emptyList()
                 }
                 matched.map { retainedNodeId ->
                     RetentionEvidence(retainedNodeId, reason, rule.source.location)
                 }
             }
-        }.plus(unknownLocations.flatMap { location ->
-            graph.nodeIds.map { RetentionEvidence(it, RetentionReason.UNKNOWN_KEEP_RULE, location) }
-        }).distinct()
+        }
         // 한 노드에서 실패해도 나머지 규칙의 누락 근거를 모아 한 번에 보고한다.
-        if (incompleteRules.isNotEmpty()) throw IncompleteKeepRuleHierarchyException(incompleteRules.toList())
-        return evidence
+        if (incompleteRules.isNotEmpty() && !lenient) throw IncompleteKeepRuleHierarchyException(incompleteRules.keys.toList())
+        return (evidence + unknownEvidence(graph, sourceRules, incompleteRules)).distinct()
+    }
+
+    /**
+     * 해석하지 못한 규칙이 하나라도 있으면 모든 정점의 보존 여부가 unknown이다.
+     * 정점마다 규칙 수만큼 근거를 만들면 정점 × 규칙으로 커지므로 첫 규칙의 위치 하나만 싣는다. 나머지 규칙의 원문과 위치는
+     * scanner 진단이 알린다. 상속 미확인 규칙은 진단에 없으므로 판정을 요구한 정점에 규칙별 근거를 하나씩 더 남긴다.
+     */
+    private fun unknownEvidence(
+        graph: CodeGraph,
+        rules: List<KeepRule>,
+        incompleteRules: Map<KeepRule, NodeId>,
+    ): List<RetentionEvidence> {
+        val first = rules.firstOrNull { rule -> rule.unresolved || rule in incompleteRules } ?: return emptyList()
+        return graph.nodeIds.map { nodeId -> RetentionEvidence(nodeId, RetentionReason.UNKNOWN_KEEP_RULE, first.location) } +
+            incompleteRules.map { (rule, nodeId) -> RetentionEvidence(nodeId, RetentionReason.UNKNOWN_KEEP_RULE, rule.location) }
     }
 
     /**
      * 보존 근거를 하나도 만들지 않은 규칙을 스캔 순서대로 반환한다.
      * find가 매칭된 규칙의 위치를 근거에 그대로 싣기 때문에 근거 부재는 매칭 부재와 동치다.
-     * 불완전한 상속 판정은 find 단계에서 이미 실패하므로 미해결 규칙이 unmatched로 분류되지 않는다.
+     * 해석하지 못한 규칙은 일치 여부를 모르므로 근거 수와 관계없이 unmatched로 분류하지 않는다.
      */
     public fun unmatched(rules: Iterable<KeepRule>, evidence: Iterable<RetentionEvidence>): List<KeepRule> {
         val matchedLocations = evidence.asSequence()
             .filter { item -> item.reason in setOf(RetentionReason.KEEP_RULE, RetentionReason.SHRINKING_DISABLED, RetentionReason.UNKNOWN_KEEP_RULE) }
             .mapNotNull { item -> item.location }
             .toSet()
-        return rules.filter { rule -> rule.location !in matchedLocations }
+        return rules.filter { rule -> !rule.unresolved && rule.location !in matchedLocations }
     }
 
     private data class CompiledKeepRule(
         val source: KeepRule,
-        val classNamePattern: Regex = source.classNamePattern.toJvmNameRegex(),
+        val classNamePatterns: List<Regex> = source.classNamePattern.split(',').map { name -> name.toJvmNameRegex() },
         val extendsPattern: Regex? = source.extendsPattern?.toJvmNameRegex(),
         val annotationPattern: Regex? = source.requiredAnnotationPattern?.toJvmNameRegex(),
         val memberConditions: List<CompiledMemberCondition> = source.memberConditions.map(::CompiledMemberCondition),
@@ -88,7 +97,7 @@ public object KeepRuleRetention {
             dependencyHierarchy: ClassHierarchy,
         ): List<NodeId> {
             val internalName = node.classInternalName ?: return emptyList()
-            if (!source.declarationKind.matches(node.kind) || !classNamePattern.matches(internalName)) {
+            if (!source.declarationKind.matches(node.kind) || classNamePatterns.none { it.matches(internalName) }) {
                 return emptyList()
             }
             if (source.requiredJvmVisibilities.isNotEmpty() &&
@@ -136,7 +145,16 @@ public object KeepRuleRetention {
             source.requiredJvmModifiers.all(node.jvmModifiers::contains) &&
             source.forbiddenJvmModifiers.none(node.jvmModifiers::contains) &&
             (namePattern == null || namePattern.matches(node.name)) &&
-            (source.jvmDescriptor == null || node.jvmDescriptor == source.jvmDescriptor)
+            matchesDescriptor(node)
+
+        private fun matchesDescriptor(node: GraphNode): Boolean {
+            if (source.jvmDescriptor == null && source.jvmReturnDescriptor == null && source.jvmParameterDescriptor == null) return true
+            val descriptor = node.jvmDescriptor ?: return false
+            // 한쪽만 wildcard인 specification은 나머지 쪽을 따로 대조한다. method descriptor의 ')'는 하나뿐이다.
+            return (source.jvmDescriptor == null || descriptor == source.jvmDescriptor) &&
+                (source.jvmReturnDescriptor == null || descriptor.substringAfterLast(')') == source.jvmReturnDescriptor) &&
+                (source.jvmParameterDescriptor == null || descriptor.substringBeforeLast(')') + ")" == source.jvmParameterDescriptor)
+        }
     }
 
     private fun GraphNode.supertypeMatch(

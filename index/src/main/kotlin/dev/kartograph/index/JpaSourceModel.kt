@@ -101,8 +101,8 @@ internal class JpaSourceFile(
 ) {
     val relative: String = root.relativize(path.toAbsolutePath().normalize()).joinToString("/")
     val isJava: Boolean = path.fileName.toString().endsWith(".java")
-    val code: String = stripComments(source)
-    val masked: String = maskStringContents(code)
+    val code: String = stripComments(source, templates = !isJava)
+    val masked: String = maskStringContents(code, templates = !isJava)
     val packageName: String = PACKAGE.find(masked)?.groupValues?.get(1).orEmpty()
     val imports: List<String> = IMPORT.findAll(masked).map { it.groupValues[1] }.toList()
     private val annotationTokens: List<JpaAnnotation> = collectAnnotations()

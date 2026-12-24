@@ -21,14 +21,22 @@ public class IndexedClasses internal constructor(
     /** 공개 externalCalls에서 제거된 내부 virtual/interface opcode를 재보강 때 재사용한다. */
     private val projectCalls: List<dev.kartograph.core.ExternalCall> = emptyList(),
     private val androidDerivation: AndroidFrameworkDerivation = AndroidFrameworkDerivation(),
+    /**
+     * class 내부 이름마다 그래프의 사실이 나온 root 순번과 물리 class다. 출처 검증은 이름으로 파일을 다시 고르지 않고 이 선택만 쓴다.
+     * 관측 없이 만든 값에는 비어 있어 어떤 출처도 확정하지 않는다.
+     */
+    internal val selectedClasses: Map<String, SelectedClass> = emptyMap(),
 ) {
     /** 1회 파싱한 그래프에 dependency header를 보강하며 관측값과 호출 위치는 재사용한다. */
     public fun withHierarchy(hierarchy: ClassHierarchy): IndexedClasses {
         val android = AndroidFrameworkCallbacks.enrich(androidDerivation.removeFrom(graph), hierarchy)
         return IndexedClasses(CallDeclarationIndexer(ExternalDispatchIndexer.enrichBounded(android.graph, hierarchy, null, projectCalls).graph, hierarchy).enrich(),
-            observations, hierarchy, declarationsByRoot, selectedRootByNode, statistics, projectCalls, android.derivation)
+            observations, hierarchy, declarationsByRoot, selectedRootByNode, statistics, projectCalls, android.derivation, selectedClasses)
     }
 }
+
+/** 같은 이름의 후보 가운데 그래프가 고른 class다. */
+internal data class SelectedClass(val root: Int, val origin: ClassOrigin)
 
 /** 한 인덱싱 실행에서 관측한 캐시 수명주기와 주요 phase 시간이다. */
 public data class IndexingStatistics(

@@ -12,7 +12,7 @@ CASE = "실제 DataBinding 생성 호출과 보존 경로를 Activity 진입 경
 MARKERS = (
     "data-binding-native debugCalls=",
     "data-binding-native releaseCalls=",
-    "data-binding-native defaultRetention owner=class:p/databinding/ScreenBindingImpl reachable=true reason=INLINE_CONSTANT",
+    "data-binding-native defaultRetention owner=class:p/databinding/ScreenBindingImpl reachable=true reason=RUNTIME_ENTRY_POINT",
     "data-binding-native uncalledOwner=class:p/databinding/ScreenBindingImpl scope=activity-entry reachable=false compiledCallsPreserved=true",
 )
 

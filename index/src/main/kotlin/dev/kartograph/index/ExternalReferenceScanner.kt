@@ -25,8 +25,10 @@ import org.objectweb.asm.TypePath
  * class root의 classfile에서 참조하는 모든 class internal 이름을 모은다.
  * 그래프를 만들지 않고 descriptor·annotation(type-use 포함)·invokedynamic·LDC·지역 변수까지 읽으며,
  * descriptor에서 지워진 제네릭 타입은 classfile Signature에서 함께 읽는다.
+ *
+ * @param javaFeature multi-release JAR에서 고를 분석 대상 Java 버전이다. 기본값은 실행 JVM의 버전이다
  */
-public class ExternalReferenceScanner {
+public class ExternalReferenceScanner(private val javaFeature: Int = Runtime.version().feature()) {
     /** 입력 root를 순서대로 읽고 중복 없는 참조 class 이름을 정렬해 반환한다. */
     public fun scan(classRoots: Iterable<Path>): Set<String> {
         val referenced = sortedSetOf<String>()
@@ -44,6 +46,7 @@ public class ExternalReferenceScanner {
     private fun scanDirectory(root: Path): Set<String> = try {
         val files = Files.walk(root).use { paths ->
             paths.filter { path -> Files.isRegularFile(path) && path.fileName.toString().endsWith(".class") }
+                .filter { path -> !isVersionedDirectoryClass(root, path) }
                 .sorted()
                 .toList()
         }
@@ -57,16 +60,7 @@ public class ExternalReferenceScanner {
 
     private fun scanJar(jar: Path): Set<String> = try {
         JarFile(jar.toFile(), false).use { archive ->
-            archive.entries().asSequence()
-                .filter { entry ->
-                    !entry.isDirectory && entry.name.endsWith(".class") &&
-                        !entry.name.startsWith("META-INF/versions/")
-                }
-                .sortedBy { entry -> entry.name }
-                .flatMap { entry ->
-                    archive.getInputStream(entry).use { input -> scanBytes(input.readBytes()).asSequence() }
-                }
-                .toSortedSet()
+            archive.classEntries { javaFeature }.flatMapTo(sortedSetOf()) { entry -> scanBytes(archive.readClassEntry(entry)) }
         }
     } catch (error: IOException) {
         throw ClassIndexingException("class JAR cannot be read", error)
@@ -239,7 +233,7 @@ internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
                 addDescriptor(descriptor)
                 // 메서드 Signature는 visitMethod에서 읽었다. invokedynamic에는 별도 Signature가 없다.
                 addHandle(bootstrapMethodHandle)
-                bootstrapMethodArguments.forEach(::addConstant)
+                addConstants(bootstrapMethodArguments.asIterable())
             }
 
             override fun visitTypeInsn(opcode: Int, type: String) {
@@ -290,29 +284,18 @@ internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
             }
 
             override fun visitLdcInsn(value: Any?) {
-                addConstant(value)
+                addConstants(listOf(value))
             }
 
-            private fun addConstant(value: Any?) {
-                when (value) {
-                    is Type -> referenced += descriptorClassNames(value.descriptor)
-                    is Handle -> addHandle(value)
-                    is ConstantDynamic -> addDynamic(value)
-                    else -> Unit
-                }
+            private fun addConstants(values: Iterable<Any?>) {
+                val constants = ConstantReferences(values)
+                constants.descriptors.forEach { referenced += descriptorClassNames(it) }
+                (constants.bootstraps + constants.handles).forEach(::addHandle)
             }
 
             private fun addHandle(handle: Handle) {
                 add(handle.owner)
                 addDescriptor(handle.desc)
-            }
-
-            private fun addDynamic(dynamic: ConstantDynamic) {
-                referenced += descriptorClassNames(dynamic.descriptor)
-                addHandle(dynamic.bootstrapMethod)
-                (0 until dynamic.bootstrapMethodArgumentCount).forEach { index ->
-                    addConstant(dynamic.getBootstrapMethodArgument(index))
-                }
             }
         }
     }

@@ -74,39 +74,73 @@ public object CycleAnalyzer {
         return result.sortedBy { it.joinToString("\u0000") { id -> id.value } }
     }
 
+    /**
+     * SCC에서 가장 짧은 순환 하나를 고른다. 시작점 하나만 탐색하면 그 정점을 지나지 않는 더 짧은 순환이 가려진다.
+     *
+     * 최단이 보장되는 것은 SCC에 길이 2 순환이 있거나 SCC 크기가 [MAXIMUM_SEARCH_STARTS] 이하일 때다. 그보다 큰 SCC에서는
+     * 식별자 순 앞쪽 시작점에서 찾은 것 가운데 가장 짧은 순환이며, 길이가 같으면 먼저 찾은 것을 쓴다.
+     */
     private fun representativeCycle(graph: CodeGraph, component: List<NodeId>): DependencyCycle? {
-        val members = component.toSet()
-        for (start in component) {
-            val queue = ArrayDeque<NodeId>()
-            val parent = mutableMapOf<NodeId, NodeId?>()
-            queue += start
-            parent[start] = null
-            while (queue.isNotEmpty()) {
-                val current = queue.removeFirst()
-                for (next in graph.usageSuccessorsOf(current).distinct().sorted().filter { it in members }) {
-                    if (next == start) {
-                        val reversed = mutableListOf(current)
-                        var cursor = parent[current]
-                        while (cursor != null) {
-                            reversed += cursor
-                            cursor = parent[cursor]
-                        }
-                        val path = reversed.asReversed()
-                        val edges = path.indices.map { position ->
-                            val target = path[(position + 1) % path.size]
-                            graph.outgoingEdgesFrom(path[position])
-                                .filter { it.target == target && it.kind.impliesUsage }
-                                .minWith(compareBy<GraphEdge>({ it.weight }, { it }))
-                        }
-                        return DependencyCycle(component, path, edges)
-                    }
-                    if (next !in parent) {
-                        parent[next] = current
-                        queue += next
-                    }
+        if (component.size == 1) return cycleOf(graph, component, component)
+        // component가 정렬돼 있으므로 색인 순서가 곧 식별자 순서다. 시작점마다 간선을 다시 거르지 않도록 한 번만 옮긴다.
+        val indices = component.withIndex().associate { (index, node) -> node to index }
+        val successors = component.map { node -> graph.usageSuccessorsOf(node).mapNotNull(indices::get).distinct().sorted() }
+        // 서로를 곧바로 가리키는 쌍은 가능한 가장 짧은 순환이며 간선을 한 번 훑으면 SCC 전체에서 찾는다.
+        val shortest = firstMutualPair(successors) ?: shortestFromBoundedStarts(successors) ?: return null
+        return cycleOf(graph, component, shortest.map(component::get))
+    }
+
+    private fun firstMutualPair(successors: List<List<Int>>): List<Int>? {
+        for (source in successors.indices) {
+            val target = successors[source].firstOrNull { it != source && successors[it].binarySearch(source) >= 0 } ?: continue
+            return listOf(source, target)
+        }
+        return null
+    }
+
+    private fun shortestFromBoundedStarts(successors: List<List<Int>>): List<Int>? {
+        val visitedBy = IntArray(successors.size) { -1 }
+        val predecessors = IntArray(successors.size)
+        var best: List<Int>? = null
+        for (start in 0 until minOf(successors.size, MAXIMUM_SEARCH_STARTS)) {
+            val path = breadthFirstCycle(successors, start, visitedBy, predecessors) ?: continue
+            if (path.size < (best?.size ?: Int.MAX_VALUE)) best = path
+            // 길이 2 순환이 없는 것을 이미 확인했으므로 3보다 짧은 순환은 없다.
+            if (best?.size == 3) break
+        }
+        return best
+    }
+
+    /** 방문 표시에 시작점 색인을 남겨 시작점마다 배열을 지우지 않는다. 자기 순환은 여러 정점 SCC를 설명하지 못해 건너뛴다. */
+    private fun breadthFirstCycle(successors: List<List<Int>>, start: Int, visitedBy: IntArray, predecessors: IntArray): List<Int>? {
+        val queue = ArrayDeque<Int>()
+        queue += start
+        visitedBy[start] = start
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            for (next in successors[current]) {
+                if (next == start && current != start) {
+                    return generateSequence(current) { node -> if (node == start) null else predecessors[node] }.toList().asReversed()
                 }
+                if (visitedBy[next] == start) continue
+                visitedBy[next] = start
+                predecessors[next] = current
+                queue += next
             }
         }
         return null
     }
+
+    private fun cycleOf(graph: CodeGraph, component: List<NodeId>, path: List<NodeId>): DependencyCycle {
+        val edges = path.indices.map { position ->
+            val target = path[(position + 1) % path.size]
+            graph.outgoingEdgesFrom(path[position])
+                .filter { it.target == target && it.kind.impliesUsage }
+                .minWith(compareBy<GraphEdge>({ it.weight }, { it }))
+        }
+        return DependencyCycle(component, path, edges)
+    }
+
+    /** 한 SCC에서 너비 우선 탐색을 시작할 정점 수의 상한이다. 큰 SCC에서 정점 수 × 간선 수로 커지지 않게 한다. */
+    private const val MAXIMUM_SEARCH_STARTS = 32
 }

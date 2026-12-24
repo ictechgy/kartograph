@@ -7,10 +7,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
-import java.util.zip.ZipFile
 import org.objectweb.asm.ClassReader
 
-/** API class 출력과 선택된 class root의 실제 bytes가 같을 때만 JVM 선언 귀속을 보강한다. */
+/** API class 출력과 그래프가 실제로 색인한 class의 bytes가 같을 때만 JVM 선언 귀속을 보강한다. */
 public object ProcessorOutputIndexer {
     /** 첫 class root 우선권을 유지하며 관찰만 추가한다. 그래프/보존/생성물 분류는 변경하지 않는다. */
     public fun attribute(project: Path, indexed: IndexedClasses, classRoots: List<Path>, observations: List<ProcessorOutputs>): List<ProcessorOutputs> =
@@ -30,20 +29,11 @@ public object ProcessorOutputIndexer {
                 val name = try { ClassReader(bytes).className } catch (_: RuntimeException) { throw IllegalArgumentException("invalid processor class output") }
                 require(name.isNotEmpty() && name.split('/').none { it in setOf("", ".", "..") } && '\\' !in name) { "invalid processor JVM identity" }
                 val owner = JvmNodeId.classId(name)
-                val selected = indexed.selectedRootByNode[owner] ?: return@mapNotNull null
-                require(selected in classRoots.indices) { "processor attribution requires original class root ownership" }
-                val root = classRoots[selected]
-                val matching = if (Files.isDirectory(root)) {
-                    val selectedFile = root.resolve("$name.class")
-                    Files.isRegularFile(selectedFile) && Files.size(selectedFile) <= MAXIMUM_CLASS_BYTES && CompilerEvidenceIndexer.sourceHash(selectedFile) == output.sha256
-                } else ZipFile(root.toFile()).use { archive ->
-                    val entry = archive.getEntry("$name.class") ?: return@use false
-                    require(entry.size <= MAXIMUM_CLASS_BYTES) { "indexed class entry exceeds limit" }
-                    val selectedBytes = archive.getInputStream(entry).use { it.readNBytes(MAXIMUM_CLASS_BYTES + 1) }
-                    selectedBytes.size <= MAXIMUM_CLASS_BYTES && sha(selectedBytes) == output.sha256
-                }
-                if (!matching) return@mapNotNull null
-                val symbols = (listOf(owner) + members[owner].orEmpty()).filter { indexed.selectedRootByNode[it] == selected }.distinct().sortedBy { it.value }
+                // 이름으로 root를 다시 열면 multi-release JAR에서 그래프가 고르지 않은 entry를 읽을 수 있다. 색인한 바이트의 해시만 비교한다.
+                val selected = indexed.selectedClasses[name] ?: return@mapNotNull null
+                require(selected.root in classRoots.indices) { "processor attribution requires original class root ownership" }
+                if (selected.origin.sha256 != output.sha256) return@mapNotNull null
+                val symbols = (listOf(owner) + members[owner].orEmpty()).filter { indexed.selectedRootByNode[it] == selected.root }.distinct().sortedBy { it.value }
                 ProcessorDeclaration(output.path, owner, symbols)
             })
         }

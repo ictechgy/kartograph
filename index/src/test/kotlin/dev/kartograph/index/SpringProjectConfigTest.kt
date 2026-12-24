@@ -253,6 +253,10 @@ class SpringProjectConfigTest {
         assertEquals("x = 1\n", SpringProjectConfig.withoutComments("libs.versions.toml", "x = 1\n# web = 2"))
         val gradle = SpringProjectConfig.withoutComments("build.gradle", "include(\"**/*.java\")\nimplementation(\"web\")\n/* flux */ keep // flux")
         assertTrue("implementation(\"web\")" in gradle && "**/*.java" in gradle && "keep" in gradle && "flux" !in gradle, gradle)
+        // Groovy 블록 주석은 처음 닫는 표시에서 끝나고 Kotlin DSL은 중첩된다.
+        val nested = "/* old /* note */ implementation(\"web\") // */"
+        assertEquals("implementation(\"web\")", SpringProjectConfig.withoutComments("build.gradle", nested).trim())
+        assertEquals("", SpringProjectConfig.withoutComments("build.gradle.kts", nested).trim())
     }
 
     private companion object {

@@ -21,8 +21,11 @@ class KeepRuleFeedbackTest {
         assertEquals(1, Regex("consumer\\.pro:7").findAll(message).count())
         assertFalse("unused.pro" in message)
         val unknown = KeepRuleRetention.find(inherited, rules, lenient = true)
-        assertEquals(2 * nodes.size, unknown.size)
+        // 모든 정점은 첫 규칙의 근거 하나로 unknown이 되고, 상속을 확인하지 못한 나머지 규칙은 근거 하나씩만 더한다.
+        assertEquals(nodes.size + 1, unknown.size)
+        assertEquals(nodes.map { it.id }.toSet(), unknown.map { it.nodeId }.toSet())
         assertTrue(unknown.all { it.reason == RetentionReason.UNKNOWN_KEEP_RULE })
+        assertEquals(listOf(rules[2]), KeepRuleRetention.unmatched(rules, unknown))
         val hierarchy = ClassHierarchy(mapOf("external/MissingA" to setOf("external/ContractA"),
             "external/MissingB" to setOf("external/ContractB"), "external/ContractA" to emptySet(),
             "external/ContractB" to emptySet()))
@@ -54,5 +57,32 @@ class KeepRuleFeedbackTest {
         val evidence = KeepRuleRetention.find(inherited, rules, lenient = true)
         assertEquals(inherited.nodeIds.toSet(), evidence.map { it.nodeId }.toSet())
         assertTrue(evidence.all { it.reason == RetentionReason.UNKNOWN_KEEP_RULE })
+    }
+    @Test fun `unknown rules add evidence per node once instead of per node and rule`() {
+        val nodes = (0 until 200).map { GraphNode(NodeId("class:Type$it"), "Type$it", NodeKind.CLASS) }
+        val rules = (1..100).map { KeepRule(KeepDeclarationKind.CLASS, "**", location = SourceLocation("keep.pro", it), unresolved = true) } +
+            KeepRule(KeepDeclarationKind.CLASS, "Absent", location = SourceLocation("keep.pro", 101))
+        val evidence = KeepRuleRetention.find(CodeGraph(nodes, emptyList()), rules, lenient = true)
+        assertEquals(nodes.size, evidence.size)
+        assertEquals(setOf(SourceLocation("keep.pro", 1)), evidence.map { it.location }.toSet())
+        // 근거가 없는 미해결 규칙은 일치하지 않은 규칙이 아니다.
+        assertEquals(listOf("Absent"), KeepRuleRetention.unmatched(rules, evidence).map { it.classNamePattern })
+    }
+    @Test fun `one sided member descriptors constrain only their own side`() {
+        fun method(descriptor: String) = GraphNode(NodeId("method:Example#load$descriptor"), "load", NodeKind.METHOD,
+            jvmSignature = "Example#load$descriptor")
+        val methods = listOf("()V", "(I)V", "(I)LResult;", "()[LResult;").map(::method)
+        val graph = CodeGraph(methods + owner, methods.map { GraphEdge(owner.id, it.id, EdgeKind.MEMBER) })
+        fun kept(condition: KeepMemberCondition) = KeepRuleRetention.find(graph, listOf(KeepRule(KeepDeclarationKind.CLASS, "Example",
+            location = SourceLocation("keep.pro", 1), keptMembers = listOf(condition)))).map { it.nodeId.value.substringAfter("#load", "class") }
+        val any = KeepMemberCondition(KeepMemberKind.METHODS, namePattern = "load")
+        assertEquals(setOf("class", "()V", "(I)V"), kept(any.copy(jvmReturnDescriptor = "V")).toSet())
+        assertEquals(setOf("class", "(I)V", "(I)LResult;"), kept(any.copy(jvmParameterDescriptor = "(I)")).toSet())
+        assertEquals(setOf("class", "()[LResult;"), kept(any.copy(jvmReturnDescriptor = "[LResult;", jvmParameterDescriptor = "()")).toSet())
+    }
+    @Test fun `comma separated class names match any listed pattern`() {
+        val nodes = listOf("app/First", "app/deep/Second", "other/Third").map { GraphNode(NodeId("class:$it"), it, NodeKind.CLASS) }
+        val rule = KeepRule(KeepDeclarationKind.CLASS, "app.First,app.**.Sec*", location = SourceLocation("keep.pro", 1))
+        assertEquals(nodes.take(2).map { it.id }, KeepRuleRetention.find(CodeGraph(nodes, emptyList()), listOf(rule)).map { it.nodeId })
     }
 }

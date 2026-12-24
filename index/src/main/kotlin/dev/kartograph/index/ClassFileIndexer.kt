@@ -26,6 +26,7 @@ import java.nio.file.attribute.FileTime
 import java.util.BitSet
 import java.util.jar.JarFile
 import kotlin.io.path.exists
+import kotlin.io.path.invariantSeparatorsPathString
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import org.objectweb.asm.AnnotationVisitor
@@ -144,7 +145,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
             // 메서드 값 흐름 분석의 한도 초과처럼 원인을 이미 밝힌 실패는 "invalid class file"로 덮지 않는다.
             throw error
         } catch (error: RuntimeException) {
-            throw ClassIndexingException("invalid class file", error)
+            throw ClassIndexingException(INVALID_CLASS_FILE, error)
         }
         val roots = classRoots.toList()
         val generated = generatedClassRoots.toList()
@@ -267,6 +268,9 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         val modeled = android.withCalls(runtimeModeled)
         runtimeNanos = System.nanoTime() - runtimeStart
         val selectedRootByNode = classFacts.flatMap { facts -> facts.nodes.map { it.id to rootByClass.getValue(facts.internalName) } }.toMap()
+        val selectedClasses = factsByClass.values.mapNotNull { facts ->
+            facts.origin?.let { origin -> facts.internalName to SelectedClass(rootByClass.getValue(facts.internalName), origin) }
+        }.toMap()
         val dispatchStart = System.nanoTime()
         val dispatchResult = when {
             exportOptions == null -> ExternalDispatchIndexer.enrichBounded(modeled, hierarchy, null, inheritedMembers.calls, android.edges)
@@ -292,7 +296,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         targetJdkFingerprint = hierarchyIndexer.targetJdkFingerprint
         return IndexedClasses(dispatched.graph, observations, hierarchy, dispatched.declarationsByRoot, selectedRootByNode, statistics,
             inheritedMembers.calls.filter { it.target in graph.nodes &&
-                (it.kind == InvocationKind.VIRTUAL || it.kind == InvocationKind.INTERFACE) }, android.derivation)
+                (it.kind == InvocationKind.VIRTUAL || it.kind == InvocationKind.INTERFACE) }, android.derivation, selectedClasses)
     }
 
     /** 전체 필터를 한 번 평가한 뒤 제거와 compiler 위치 상태가 없을 때만 정규화된 그래프를 재사용한다. */
@@ -335,7 +339,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
     private fun readRoot(root: Path, readMany: (List<() -> ClassInput>) -> List<ClassFacts>): List<ClassFacts> = when {
         root.isDirectory() -> readMany(discoverClassFiles(root).map { file ->
             { try {
-                ClassInput(Files.readAllBytes(file), Files.getLastModifiedTime(file))
+                ClassInput(Files.readAllBytes(file), Files.getLastModifiedTime(file), root.relativize(file).invariantSeparatorsPathString)
             } catch (error: IOException) {
                 throw ClassIndexingException("class file cannot be read", error)
             } }
@@ -351,7 +355,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         }
         return try {
             Files.walk(root).use { paths ->
-                paths.filter(::isClassFile).sorted().toList()
+                paths.filter { path -> isClassFile(path) && !isVersionedDirectoryClass(root, path) }.sorted().toList()
             }
         } catch (error: IOException) {
             throw ClassIndexingException("class root cannot be read", error)
@@ -360,19 +364,10 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
 
     private fun readJar(jar: Path, readMany: (List<() -> ClassInput>) -> List<ClassFacts>): List<ClassFacts> = try {
         JarFile(jar.toFile(), false).use { archive ->
-            val entries = archive.entries().asSequence()
-                .filter { entry ->
-                    !entry.isDirectory && entry.name.endsWith(".class") &&
-                        !entry.name.startsWith("META-INF/versions/")
-                }
-                .sortedBy { entry -> entry.name }
-                .toList()
+            val entries = archive.classEntries { targetJdkHome?.let(TargetJdkHeaders::javaFeature) ?: Runtime.version().feature() }
             readMany(entries.map { entry ->
-                { archive.getInputStream(entry).use { input ->
-                        val modified = entry.time.takeIf { it >= 0 }?.let(FileTime::fromMillis)
-                            ?: Files.getLastModifiedTime(jar)
-                        ClassInput(input.readBytes(), modified)
-                } }
+                { val modified = entry.time.takeIf { it >= 0 }?.let(FileTime::fromMillis) ?: Files.getLastModifiedTime(jar)
+                    ClassInput(archive.readClassEntry(entry), modified, entry.name) }
             }).map { parsed ->
                 // 일반 ZIP의 DOS timestamp는 2초 단위다. 더 정밀한 extra가 있어도 이 상한을 보수적으로 쓴다.
                 val facts = parsed.copy(runtime = parsed.runtime.copy(modifiedPrecisionMillis = 2_000))
@@ -381,7 +376,12 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         }
     } catch (error: IOException) {
         throw ClassIndexingException("class JAR cannot be read", error)
+    } catch (error: ClassHierarchyIndexingException) {
+        // multi-release 선택에 쓸 target JDK를 읽지 못했다. class 손상이 아니므로 원인을 그대로 알린다.
+        throw error
     } catch (error: RuntimeException) {
+        // 크기·분석 한도 초과처럼 원인을 이미 밝힌 실패는 "invalid class file"로 덮지 않는다.
+        if (error is ClassIndexingException && error.message != INVALID_CLASS_FILE) throw error
         throw ClassIndexingException("invalid class file in class JAR", error)
     }
 
@@ -729,48 +729,57 @@ internal class FactsVisitor : ClassVisitor(Opcodes.ASM9) {
                 vararg bootstrapMethodArguments: Any,
             ) {
                 val ordinal = callOrdinal++
-                val bootstrapCall = ExternalCall(methodId, bootstrapMethodHandle.owner, bootstrapMethodHandle.name,
-                    bootstrapMethodHandle.desc, InvocationKind.BOOTSTRAP, sourceLocation(currentLine), ordinal)
-                edges += GraphEdge(
-                    methodId,
-                    bootstrapCall.target,
-                    EdgeKind.CALL,
-                )
-                edges += GraphEdge(methodId, JvmNodeId.classId(bootstrapMethodHandle.owner), EdgeKind.REFERENCE)
-                calls += bootstrapCall
-                bootstrapMethodArguments.filterIsInstance<Handle>().forEach { handle ->
-                    when (handle.tag) {
-                        Opcodes.H_GETFIELD, Opcodes.H_GETSTATIC, Opcodes.H_PUTFIELD, Opcodes.H_PUTSTATIC -> {
-                            edges += GraphEdge(
-                                methodId,
-                                JvmNodeId.fieldId(handle.owner, handle.name, handle.desc),
-                                EdgeKind.FIELD_ACCESS,
-                            )
-                            edges += GraphEdge(methodId, JvmNodeId.classId(handle.owner), EdgeKind.REFERENCE)
-                        }
-                        Opcodes.H_INVOKEVIRTUAL,
-                        Opcodes.H_INVOKESTATIC,
-                        Opcodes.H_INVOKESPECIAL,
-                        Opcodes.H_NEWINVOKESPECIAL,
-                        Opcodes.H_INVOKEINTERFACE,
-                        -> {
-                            val kind = when (handle.tag) {
-                                Opcodes.H_INVOKESTATIC -> InvocationKind.STATIC
-                                Opcodes.H_INVOKEINTERFACE -> InvocationKind.INTERFACE
-                                Opcodes.H_INVOKEVIRTUAL -> InvocationKind.VIRTUAL
-                                else -> InvocationKind.SPECIAL
-                            }
-                            val call = ExternalCall(methodId, handle.owner, handle.name, handle.desc, kind, sourceLocation(currentLine), ordinal)
-                            calls += call
-                            edges += GraphEdge(
-                                methodId,
-                                call.target,
-                                EdgeKind.CALL,
-                            )
-                            edges += GraphEdge(methodId, JvmNodeId.classId(handle.owner), EdgeKind.REFERENCE)
-                        }
+                addBootstrapCall(bootstrapMethodHandle, ordinal)
+                // 만들어지는 functional interface·캡처 타입과 class 상수 인자는 다른 명령에 남지 않고 여기에만 있을 수 있다.
+                val types = linkedSetOf<String>()
+                addDescriptorClassNames(descriptor, types)
+                // 인자로 넘기는 handle처럼 부트스트랩 handle의 signature도 JVM이 해석한다. 인자가 없는 varargs의 타입은 여기에만 남는다.
+                addDescriptorClassNames(bootstrapMethodHandle.desc, types)
+                addConstants(bootstrapMethodArguments.asList(), types, ordinal)
+            }
+
+            /**
+             * [arguments]를 해석할 때 쓰이는 타입과 메서드를 이 명령의 참조로 잇는다. [types]에는 명령 자체의 타입을 미리 담는다.
+             * JVM은 method handle을 해석할 때 descriptor의 타입까지 읽는다. 호출은 직접 인자와 안쪽 handle을 나눠 한 번씩만 세지만,
+             * 타입은 부트스트랩과 모든 handle에서 모은다. 외부 class의 메서드라면 그 타입은 이 명령에만 남는다.
+             */
+            private fun addConstants(arguments: List<Any?>, types: MutableSet<String>, ordinal: Int) {
+                val constants = ConstantReferences(arguments)
+                val direct = arguments.filterIsInstance<Handle>()
+                val nested = constants.handles - direct.toSet()
+                constants.descriptors.forEach { addDescriptorClassNames(it, types) }
+                (constants.bootstraps + constants.handles).forEach { addDescriptorClassNames(it.desc, types) }
+                types.remove(internalName)
+                types.forEach { target -> edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE) }
+                direct.forEach { handle -> addHandle(handle, ordinal) }
+                constants.bootstraps.forEach { handle -> addBootstrapCall(handle, ordinal) }
+                nested.forEach { handle -> addHandle(handle, ordinal) }
+            }
+
+            private fun addBootstrapCall(handle: Handle, ordinal: Int) = addCall(handle, InvocationKind.BOOTSTRAP, ordinal)
+
+            private fun addHandle(handle: Handle, ordinal: Int) {
+                when (handle.tag) {
+                    Opcodes.H_GETFIELD, Opcodes.H_GETSTATIC, Opcodes.H_PUTFIELD, Opcodes.H_PUTSTATIC -> {
+                        edges += GraphEdge(
+                            methodId,
+                            JvmNodeId.fieldId(handle.owner, handle.name, handle.desc),
+                            EdgeKind.FIELD_ACCESS,
+                        )
+                        edges += GraphEdge(methodId, JvmNodeId.classId(handle.owner), EdgeKind.REFERENCE)
                     }
+                    Opcodes.H_INVOKESTATIC -> addCall(handle, InvocationKind.STATIC, ordinal)
+                    Opcodes.H_INVOKEINTERFACE -> addCall(handle, InvocationKind.INTERFACE, ordinal)
+                    Opcodes.H_INVOKEVIRTUAL -> addCall(handle, InvocationKind.VIRTUAL, ordinal)
+                    Opcodes.H_INVOKESPECIAL, Opcodes.H_NEWINVOKESPECIAL -> addCall(handle, InvocationKind.SPECIAL, ordinal)
                 }
+            }
+
+            private fun addCall(handle: Handle, kind: InvocationKind, ordinal: Int) {
+                val call = ExternalCall(methodId, handle.owner, handle.name, handle.desc, kind, sourceLocation(currentLine), ordinal)
+                calls += call
+                edges += GraphEdge(methodId, call.target, EdgeKind.CALL)
+                edges += GraphEdge(methodId, JvmNodeId.classId(handle.owner), EdgeKind.REFERENCE)
             }
 
             override fun visitTypeInsn(opcode: Int, type: String) {
@@ -797,6 +806,8 @@ internal class FactsVisitor : ClassVisitor(Opcodes.ASM9) {
                     descriptorClassNames(value.descriptor).forEach { target ->
                         edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
                     }
+                } else if (value.isInvokingConstant()) {
+                    addConstants(listOf(value), linkedSetOf(), callOrdinal++)
                 }
             }
 
@@ -1039,10 +1050,14 @@ internal data class ClassFacts(
     val parameterUses: List<ParameterUse> = emptyList(),
     /** 이 class 본문에서 람다 값이 호출 인자가 아닌 방식으로 쓰인 관측 사실이다. */
     val lambdaEscapes: List<LambdaEscape> = emptyList(),
+    /** 이번 실행이 이 사실을 읽은 물리 class다. 읽는 쪽이 붙이며 파서와 캐시는 모른다. */
+    val origin: ClassOrigin? = null,
 ) {
     // 내부 입력 상수가 디버그·예외 문자열에 섞이지 않게 한다.
     override fun toString(): String = "class-facts"
 }
+
+private const val INVALID_CLASS_FILE = "invalid class file"
 
 // CLASS-retention 생성 marker는 이름만 닮은 사용자 선언을 숨기지 않는다.
 private val GENERATED_MARKERS = setOf(

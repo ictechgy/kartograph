@@ -24,11 +24,29 @@ public class KeepRuleScanner @JvmOverloads constructor(
     /** 모든 독립 규칙의 오류를 수집하며 lenient에서도 누락을 보존한다. */
     public val diagnostics: List<String> get() = observedDiagnostics.toList()
     private val observedDiagnostics = mutableListOf<String>()
+    /** 한 스캔에서 노출 경로가 가리키는 실제 파일이다. 규칙은 위치로 구분하므로 두 파일이 한 경로를 나눠 쓰면 안 된다. */
+    private val displayPaths = mutableMapOf<String, Path>()
+
+    /**
+     * 검증 구간 안에서 [scan]과 같은 입력을 다시 읽어 그래프에 적용할 규칙을 만든다.
+     *
+     * 첫 스캔은 include까지 포함한 지문 대상을 찾는 데 쓴다. 그 규칙을 그대로 적용하면 첫 스캔과 첫 지문 사이의 편집이
+     * 새 지문과 옛 규칙으로 섞인다. 읽은 파일 목록이 달라지면 지문에 없는 파일을 적용한 것이므로 실패한다.
+     */
+    public fun rescan(ruleFiles: Iterable<Path>): List<KeepRule> {
+        val fingerprinted = inputFiles
+        val rules = scan(ruleFiles)
+        if (inputFiles != fingerprinted) {
+            throw KeepRuleScanningException("keep rule includes changed during verified capture; retry the snapshot")
+        }
+        return rules
+    }
 
     /** 모든 파일을 입력 순서로 읽되 불완전하게 해석할 keep 문법에서는 실패한다. */
     public fun scan(ruleFiles: Iterable<Path>): List<KeepRule> {
         observedFiles.clear()
         observedDiagnostics.clear()
+        displayPaths.clear()
         val realProjectRoot = resolveProjectRoot()
         val visited = mutableSetOf<Path>()
         val rules = buildList {
@@ -57,12 +75,13 @@ public class KeepRuleScanner @JvmOverloads constructor(
         if (!visited.add(ruleFile)) return emptyList()
         observedFiles.add(ruleFile)
         active.add(ruleFile)
-        val sourcePath = scope.display(ruleFile)
-        val lines = try {
+        val sourcePath = displayPath(ruleFile, scope)
+        val sourceLines = try {
             Files.readAllLines(ruleFile)
         } catch (error: IOException) {
             throw KeepRuleScanningException("keep rule file cannot be read", error)
         }
+        val lines = KeepRuleLayout.normalize(sourceLines)
         var memberBlockDepth = 0
         var memberBlockStart: SourceLocation? = null
         var conditionalRule: KeepRule? = null
@@ -74,10 +93,19 @@ public class KeepRuleScanner @JvmOverloads constructor(
         val plainKeptMembers = mutableListOf<KeepMemberCondition>()
         var conservativeMemberBlock = false
         var recovering = false
+        fun collectPlainMember(specification: String, location: SourceLocation) {
+            val member = try {
+                parsePlainMember(specification, location)
+            } catch (problem: KeepRuleScanningException) {
+                if (!conservativeMemberBlock) throw problem
+                PlainMember(keepAll = true)
+            } ?: return
+            plainKeepAllMembers = plainKeepAllMembers || member.keepAll
+            member.condition?.let(plainKeptMembers::add)
+        }
         return try {
             val parsedRules = buildList {
-                lines.forEachIndexed { index, rawLine ->
-                    val uncommented = rawLine.substringBefore('#')
+                lines.forEachIndexed { index, uncommented ->
                     if (recovering && !uncommented.trim().startsWith('-') && !uncommented.trim().startsWith('@')) {
                         return@forEachIndexed
                     }
@@ -104,8 +132,13 @@ public class KeepRuleScanner @JvmOverloads constructor(
                     if (retainClassMembers && insideMemberBlock && '}' in ruleLine && !ruleLine.trim().startsWith('}')) {
                         throw unsupported("member block closing must be on its own line", location)
                     }
-                    if (!insideMemberBlock && ruleLine.trim() == "{") {
+                    // 앞줄의 규칙에 이을 수 없는 block이다. 조용히 넘기면 그 안의 member 보존이 사라진다.
+                    if (!insideMemberBlock && ruleLine.trim().startsWith('{')) {
                         throw unsupported("member block opening must be on the keep rule line", location)
+                    }
+                    // 목록의 앞부분만 확정하면 나머지 class가 근거 없이 미도달로 보고된다. 첫 줄에서 선언 전체를 거부한다.
+                    if (!insideMemberBlock && isRetentionHeader(ruleLine) && KeepRuleLayout.nextLineStartsWith(lines, index, ',')) {
+                        throw unsupported("class name list must be on one line", location)
                     }
                     val openingBraces = ruleLine.count { character -> character == '{' }
                     val closingBraces = ruleLine.count { character -> character == '}' }
@@ -143,16 +176,7 @@ public class KeepRuleScanner @JvmOverloads constructor(
                                 plainKeepAllMembers = false
                                 plainKeptMembers.clear()
                             } else if (!skippingPlainRule) {
-                                val parsedMember = try {
-                                    parsePlainMember(ruleLine, location)
-                                } catch (problem: KeepRuleScanningException) {
-                                    if (!conservativeMemberBlock) throw problem
-                                    PlainMember(keepAll = true)
-                                }
-                                parsedMember?.let { member ->
-                                    plainKeepAllMembers = plainKeepAllMembers || member.keepAll
-                                    member.condition?.let(plainKeptMembers::add)
-                                }
+                                collectPlainMember(ruleLine, location)
                             }
                         }
                         !insideMemberBlock && isConditionalKeepHeader(ruleLine) -> {
@@ -169,14 +193,18 @@ public class KeepRuleScanner @JvmOverloads constructor(
                                     add(rule.copy(memberConditions = members))
                                 }
                             } else {
-                                conditionalRule = parseConditionalKeepHeader(ruleLine, location)
+                                conditionalRule = parseConditionalKeepHeader(ruleLine.substringBefore('{') + "{", location)
                                 skippingConditionalRule = conditionalRule == null
+                                if (!skippingConditionalRule) membersAfterOpening(ruleLine).forEach { specification ->
+                                    parseMemberCondition(specification, location)?.let(conditionalMembers::add)
+                                }
                             }
                         }
                         !insideMemberBlock && isPlainKeepHeader(ruleLine) &&
                             openingBraces == 1 && closingBraces == 0 -> {
-                            plainRule = parseLine(ruleLine, location, insideMemberBlock = false)
+                            plainRule = parseLine(ruleLine.substringBefore('{') + "{", location, insideMemberBlock = false)
                             skippingPlainRule = plainRule == null
+                            if (!skippingPlainRule) membersAfterOpening(ruleLine).forEach { collectPlainMember(it, location) }
                         }
                         else -> {
                             val include = includeValue(ruleLine, insideMemberBlock, location)
@@ -203,7 +231,7 @@ public class KeepRuleScanner @JvmOverloads constructor(
                         val location = SourceLocation(sourcePath, index + 1)
                         observedDiagnostics.add(problem.message ?: "unsupported keep rule at $sourcePath:${index + 1}")
                         add(KeepRule(KeepDeclarationKind.CLASS, "**", location = location,
-                            unresolved = true, rawSpecification = rawLine.trim()))
+                            unresolved = true, rawSpecification = sourceLines[index].trim()))
                         // 오류가 난 block의 나머지를 독립 규칙으로 오인하지 않는다.
                         memberBlockDepth = 0
                         memberBlockStart = null
@@ -229,6 +257,11 @@ public class KeepRuleScanner @JvmOverloads constructor(
             active.remove(ruleFile)
         }
     }
+
+    /** root를 만드는 규칙의 첫 줄인지다. 축소를 허용한 규칙은 어떻게 읽어도 보존 근거가 아니다. */
+    private fun isRetentionHeader(rawLine: String): Boolean =
+        (isPlainKeepHeader(rawLine) || isConditionalKeepHeader(rawLine)) &&
+            "allowshrinking" !in rawLine.trim().split(WHITESPACE, limit = 2).first().split(',')
 
     private fun isConditionalKeepHeader(rawLine: String): Boolean =
         rawLine.trim().split(WHITESPACE, limit = 2).first().substringBefore(',') == "-keepclasseswithmembers"
@@ -266,6 +299,10 @@ public class KeepRuleScanner @JvmOverloads constructor(
             parseMemberCondition("$specification;", location)
                 ?: throw unsupported("unsupported inline member specification", location)
         }
+
+    /** block을 여는 줄에 함께 적힌 member다. 다음 줄부터만 읽으면 이 member의 보존 근거가 사라진다. */
+    private fun membersAfterOpening(ruleLine: String): List<String> = ruleLine.substringAfter('{')
+        .split(';').map(String::trim).filter(String::isNotEmpty).map { specification -> "$specification;" }
 
     private fun parseWildcardMember(
         tokens: List<String>,
@@ -320,27 +357,35 @@ public class KeepRuleScanner @JvmOverloads constructor(
         val signature = tokens.drop(qualifiers.size).joinToString(" ")
         val method = METHOD_MEMBER.matchEntire(signature)
         if (method != null) {
-            val visibility = method.groupValues[1].toMemberVisibility()
-            val returnType = method.groupValues[2]
-            val name = method.groupValues[3]
-            val parameters = method.groupValues[4]
+            val returnType = method.groupValues[1]
+            val name = method.groupValues[2]
+            val parameters = method.groupValues[3]
             val constructor = name == "<init>"
             if (constructor && returnType.isNotEmpty()) {
                 throw unsupported("unsupported conditional member specification", location)
             }
-            return flags.copy(
+            val condition = flags.copy(
                 kind = if (constructor) KeepMemberKind.CONSTRUCTORS else KeepMemberKind.METHODS,
                 namePattern = if (constructor) "<init>" else name,
-                jvmDescriptor = methodDescriptor(returnType, parameters, constructor, location),
             )
+            val anyReturn = returnType == "***"
+            val anyParameters = parameters == "..."
+            return when {
+                !anyReturn && !anyParameters ->
+                    condition.copy(jvmDescriptor = methodDescriptor(returnType, parameters, constructor, location))
+                // 생성자의 반환은 항상 void라 매개변수가 열려 있으면 남길 제약이 없다.
+                anyParameters && !anyReturn && !constructor ->
+                    condition.copy(jvmReturnDescriptor = returnType.exactDescriptorOrNull(location))
+                anyReturn && !anyParameters -> condition.copy(jvmParameterDescriptor = parameterDescriptorOrNull(parameters, location))
+                else -> condition
+            }
         }
         val field = FIELD_MEMBER.matchEntire(signature)
             ?: throw unsupported("unsupported member specification", location)
-        val visibility = field.groupValues[1].toMemberVisibility()
         return flags.copy(
             kind = KeepMemberKind.FIELDS,
-            namePattern = field.groupValues[3],
-            jvmDescriptor = field.groupValues[2].takeUnless { it == "***" }?.toJvmDescriptor(location),
+            namePattern = field.groupValues[2],
+            jvmDescriptor = field.groupValues[1].takeUnless { it == "***" }?.toJvmDescriptor(location),
         )
     }
 
@@ -349,12 +394,27 @@ public class KeepRuleScanner @JvmOverloads constructor(
         parameters: String,
         constructor: Boolean,
         location: SourceLocation,
-    ): String? {
-        if (returnType == "***" || parameters == "...") return null
+    ): String {
         val parameterDescriptor = if (parameters.isBlank()) "" else parameters.split(',')
             .joinToString("") { type -> type.trim().toJvmDescriptor(location) }
         val resultDescriptor = if (constructor) "V" else returnType.toJvmDescriptor(location)
         return "($parameterDescriptor)$resultDescriptor"
+    }
+
+    /**
+     * 한쪽이 wildcard인 member에서 나머지 쪽을 정확히 옮길 수 있으면 그 제약을, 아니면 null을 반환한다.
+     * 전체 specification은 이미 보수적으로 받던 입력이라 옮기지 못한 쪽 때문에 거부하지 않고 제약 없이 둔다.
+     */
+    private fun String.exactDescriptorOrNull(location: SourceLocation): String? = try {
+        toJvmDescriptor(location)
+    } catch (_: KeepRuleScanningException) {
+        null
+    }
+
+    private fun parameterDescriptorOrNull(parameters: String, location: SourceLocation): String? {
+        if (parameters.isBlank()) return "()"
+        val types = parameters.split(',').map { type -> type.trim().exactDescriptorOrNull(location) ?: return null }
+        return types.joinToString("", "(", ")")
     }
 
     private fun String.toJvmDescriptor(location: SourceLocation): String {
@@ -382,17 +442,6 @@ public class KeepRuleScanner @JvmOverloads constructor(
             }
         }
         return "[".repeat(dimensions) + element
-    }
-
-    private fun String.toMemberVisibility(): MemberVisibility {
-        if (isEmpty()) return MemberVisibility()
-        val forbidden = startsWith('!')
-        val visibility = requireNotNull(JVM_VISIBILITIES[removePrefix("!")])
-        return if (forbidden) {
-            MemberVisibility(forbidden = setOf(visibility))
-        } else {
-            MemberVisibility(required = setOf(visibility))
-        }
     }
 
     private fun parsePlainMember(rawLine: String, location: SourceLocation): PlainMember? {
@@ -433,7 +482,8 @@ public class KeepRuleScanner @JvmOverloads constructor(
         if (line == "-dontshrink") return KeepRule(KeepDeclarationKind.CLASS, "**", location = location,
             shrinkingDisabled = true, rawSpecification = line)
         if (directive == "-if") {
-            throw unsupported("conditional keep rules are not supported", location)
+            // KeepRuleLayout이 조건 뒤의 keep 규칙을 찾지 못한 경우다.
+            throw unsupported("-if must be followed by a -keep rule", location)
         }
         if (directive == "-basedirectory") {
             throw unsupported("base directory directives are not supported", location)
@@ -475,11 +525,16 @@ public class KeepRuleScanner @JvmOverloads constructor(
         val forbiddenAccess = accessModifiers.filter { modifier -> modifier.startsWith('!') }
             .map { modifier -> modifier.removePrefix("!") }
         val declarationKind = tokens[declarationIndex].toDeclarationKind()
-        val classNamePattern = tokens.getOrNull(declarationIndex + 1)
-        val trailingTokens = tokens.drop(declarationIndex + 2)
+        var nameEnd = declarationIndex + 2
+        var classNamePattern = tokens.getOrNull(declarationIndex + 1)
+        // `A, B`·`A ,B`처럼 쉼표 주변에서 나뉜 이름 목록을 한 패턴으로 모은다. 다음 줄로 이어지는 목록은 거부한다.
+        while (classNamePattern != null && (classNamePattern.endsWith(',') || tokens.getOrNull(nameEnd)?.startsWith(',') == true)) {
+            classNamePattern = tokens.getOrNull(nameEnd++)?.let { next -> classNamePattern + next }
+        }
+        val trailingTokens = tokens.drop(nameEnd)
         val extendsPattern = parseExtendsPattern(trailingTokens, location)
         val inlineMembers = parseInlineMemberBlock(trailingTokens, location)
-        if (declarationKind == null || classNamePattern == null || !CLASS_PATTERN.matches(classNamePattern)) {
+        if (declarationKind == null || classNamePattern == null || !classNamePattern.split(',').all(CLASS_PATTERN::matches)) {
             throw unsupported("unsupported keep rule", location)
         }
         if ("allowshrinking" in modifiers) return null
@@ -587,17 +642,21 @@ public class KeepRuleScanner @JvmOverloads constructor(
         return realIncludedFile
     }
 
-    private data class RuleScope(val root: Path, val external: Boolean) {
-        fun display(ruleFile: Path): String {
-            val relativePath = root.relativize(ruleFile).toString().replace('\\', '/')
-            return if (external) "external/$relativePath" else relativePath
-        }
+    /**
+     * 절대경로 없이 파일을 구분하는 위치 경로를 정한다.
+     * 외부 규칙은 부모 디렉터리를 숨기므로 여러 라이브러리의 `proguard.txt`가 같은 이름이 된다. 뒤에 온 파일에 번호를 붙여
+     * 한 파일의 근거가 다른 파일의 미일치 규칙까지 일치한 것으로 만들지 않게 한다.
+     */
+    private fun displayPath(ruleFile: Path, scope: RuleScope): String {
+        val relativePath = scope.root.relativize(ruleFile).toString().replace('\\', '/')
+        if (!scope.external) return relativePath
+        val projectRoot = resolveProjectRoot()
+        return generateSequence(1) { number -> number + 1 }
+            .map { number -> (if (number == 1) "external/" else "external-$number/") + relativePath }
+            .first { candidate -> !Files.exists(projectRoot.resolve(candidate)) && displayPaths.putIfAbsent(candidate, ruleFile) == null }
     }
 
-    private data class MemberVisibility(
-        val required: Set<Visibility> = emptySet(),
-        val forbidden: Set<Visibility> = emptySet(),
-    )
+    private data class RuleScope(val root: Path, val external: Boolean)
 
     private data class PlainMember(
         val keepAll: Boolean = false,
@@ -630,8 +689,9 @@ public class KeepRuleScanner @JvmOverloads constructor(
         )
         val JVM_ACCESS_FLAGS = JVM_VISIBILITIES.keys + JVM_MODIFIERS.keys
         val SUPPORTED_MODIFIERS = setOf("allowoptimization", "allowobfuscation", "allowshrinking")
-        val METHOD_MEMBER = Regex("(?:(!?public|!?protected|!?private)\\s+)?(?:(\\S+)\\s+)?([^\\s(]+)\\(([^)]*)\\)")
-        val FIELD_MEMBER = Regex("(?:(!?public|!?protected|!?private)\\s+)?(\\S+)\\s+([^\\s]+)")
+        // 접근 제한자는 앞에서 KeepMemberCondition의 visibility·modifier 제약으로 옮긴 뒤 남은 부분만 대조한다.
+        val METHOD_MEMBER = Regex("(?:(\\S+)\\s+)?([^\\s(]+)\\(([^)]*)\\)")
+        val FIELD_MEMBER = Regex("(\\S+)\\s+([^\\s]+)")
         val NON_RETENTION_KEEP_DIRECTIVES = setOf(
             "-keepattributes",
             "-keepnames",

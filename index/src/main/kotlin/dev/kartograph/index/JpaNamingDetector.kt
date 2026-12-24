@@ -100,7 +100,9 @@ internal class JpaNamingDetector(private val projectRoot: Path) {
 
     /** 소스에 선언된 사용자 명명 전략 클래스·bean을 찾는다 — Boot는 이런 bean을 자동으로 쓴다. */
     private fun readSource(path: Path, evidence: Evidence) {
-        readMaskedSource(path, maskStringContents(stripComments(ProjectTraversal.readSourceLines(projectRoot, path).joinToString("\n"))), evidence)
+        val templates = !path.toString().endsWith(".java")
+        val code = stripComments(ProjectTraversal.readSourceLines(projectRoot, path).joinToString("\n"), templates)
+        readMaskedSource(path, maskStringContents(code, templates), evidence)
     }
 
     /**

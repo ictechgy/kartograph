@@ -72,8 +72,9 @@ internal class ChannelBridgeScanner(private val projectRoot: Path, private val s
     private fun scanFile(path: Path, facts: MutableList<BridgeFact>, stats: ScanStats) {
         val relative = projectRoot.toRealPath().relativize(path.toAbsolutePath().normalize()).toString().replace('\\', '/')
         val source = ProjectTraversal.readSourceLines(projectRoot, path).joinToString("\n")
-        val code = stripComments(source)
-        val eventCode = maskStringContents(code)
+        val templates = !relative.endsWith(".java")
+        val code = stripComments(source, templates)
+        val eventCode = maskStringContents(code, templates)
         // 채널 계약 밖의 JNI/FFI interop은 파일 수준 한계로만 관측한다.
         // 문자열 리터럴 안의 표식은 마스킹된 뷰로 제외한다 — 로그 메시지의
         // "System.loadLibrary(...)" 같은 텍스트를 선언으로 오인하지 않기 위해서다.
@@ -234,18 +235,36 @@ internal class ChannelBridgeScanner(private val projectRoot: Path, private val s
  * 문자열 리터럴 내용을 공백으로 마스킹한 뷰를 만든다 — 이벤트 regex와 JNI 표식
  * 판정이 코드처럼 생긴 문자열 텍스트를 사실·선언으로 오인하지 않기 위해서다.
  * v1·v2 브리지 스캐너가 공유한다. 백틱 이름은 식별자라 그대로 둔다([backtickNameEnd]).
+ * 가린 뷰는 원문과 길이와 줄바꿈 위치가 늘 같다([blank]). 줄 단위로 읽는 스캐너가 두 뷰를 같은 줄 번호로 잘라 쓴다.
+ *
+ * @param templates `${ … }`가 식 템플릿인 언어(Kotlin·Groovy)면 참이다. 템플릿은 안의 따옴표까지 통째로 문자열 내용으로
+ *   가린다([templateEnd]). Java·SQL에서는 `"${"`가 그 자체로 끝난 문자열이라 거짓을 준다
+ * @param kotlin Kotlin이면 참이다. Kotlin만 블록 주석이 중첩되고 `"""` 안의 `\`가 글자 그대로다. Java 텍스트 블록과 Groovy에서는
+ *   `\"""`가 문자열을 닫지 않는다. [stripComments]와 같은 값을 준다
+ * @param lineStrings 닫지 않은 `"`·`'`를 줄 끝에서 닫으면 참이다. Kotlin·Java의 한 줄 문자열은 줄을 넘지 못하므로, 편집하다 만
+ *   문자열 하나가 파일의 나머지를 가리지 않는다. SQL 문자열과 Groovy의 `'''`는 줄을 넘으므로 거짓을 준다
  */
-internal fun maskStringContents(source: String): String {
+internal fun maskStringContents(source: String, templates: Boolean = true, kotlin: Boolean = templates, lineStrings: Boolean = false): String {
     val out = StringBuilder(source.length)
     var quote: Char? = null
     var rawQuote = false
     var escaped = false
+    var templatesClose = templates
     var index = 0
     while (index < source.length) {
+        if (templatesClose && quote == '"' && !escaped && source.startsWith("\${", index)) {
+            val end = templateEnd(source, index, kotlin)
+            if (end >= 0) {
+                while (index < end) out.append(blank(source[index++]))
+                continue
+            }
+            // 닫히지 않는 템플릿은 온전한 소스가 아니다. 남은 범위를 매번 끝까지 다시 읽지 않게 이후로는 글자로만 본다.
+            templatesClose = false
+        }
         if (quote == null && source.startsWith("\"\"\"", index)) {
             rawQuote = true; quote = '"'; out.append("   "); index += 3; continue
         }
-        if (rawQuote && source.startsWith("\"\"\"", index)) {
+        if (rawQuote && !escaped && source.startsWith("\"\"\"", index)) {
             rawQuote = false; quote = null; out.append("   "); index += 3; continue
         }
         if (quote == null && source[index] == '`') {
@@ -254,22 +273,23 @@ internal fun maskStringContents(source: String): String {
         }
         val c = source[index]
         when {
-            rawQuote && c == '\n' -> out.append('\n')
-            rawQuote -> out.append(' ')
             // 문자 리터럴 `'`도 인용으로 본다 — `'"'` 안의 `"`가
             // 문자열을 열어 나머지 파일을 마스킹하지 않게 한다.
             quote == null && (c == '"' || c == '\'') -> { quote = c; out.append(c) }
-            quote != null && escaped -> { escaped = false; out.append(' ') }
-            quote != null && c == '\\' -> { escaped = true; out.append(' ') }
-            quote != null && c == quote -> { quote = null; out.append(c) }
-            quote != null && c == '\n' -> out.append('\n')
-            quote != null -> out.append(' ')
+            lineStrings && !rawQuote && c == '\n' -> { quote = null; escaped = false; out.append(c) }
+            quote != null && escaped -> { escaped = false; out.append(blank(c)) }
+            quote != null && c == '\\' -> { escaped = !(rawQuote && kotlin); out.append(' ') }
+            quote != null && !rawQuote && c == quote -> { quote = null; out.append(c) }
+            quote != null -> out.append(blank(c))
             else -> out.append(c)
         }
         index++
     }
     return out.toString()
 }
+
+/** 가린 자리에 남길 글자다. 줄바꿈까지 지우면 뒤의 모든 줄 번호가 원문과 어긋나므로 어떤 상태에서도 그대로 둔다. */
+private fun blank(c: Char): Char = if (c == '\n' || c == '\r') c else ' '
 
 /** transport별 표면 차이 — 생성자·등록 메서드·fact kind·한계 라벨만 다르고 스캔 의미는 같다. */
 internal data class ChannelScanSpec(
@@ -369,7 +389,8 @@ private data class SourceDeclaration(val name: String, val startLine: Int, val e
 /** 소스의 함수 선언과 몸체 줄 범위를 모두 찾는다. 경로는 Kotlin·Java 선언 모양을 가르는 데만 쓴다. */
 private fun sourceDeclarations(relativePath: String, source: String): List<SourceDeclaration> {
     // 사실을 찾은 스캐너 뷰와 같은 어휘 규칙을 쓴다 — `'"'` 같은 문자 리터럴이 문자열을 열어 뒤 함수 머리를 가리지 않게 한다.
-    val masked = maskStringContents(stripComments(source))
+    val templates = !relativePath.endsWith(".java")
+    val masked = maskStringContents(stripComments(source, templates), templates)
     val ranges = mutableListOf<SourceDeclaration>()
     var depth = 0
     val lines = masked.split('\n')
@@ -569,41 +590,115 @@ internal fun backtickNameEnd(source: String, start: Int): Int {
     return if (index < source.length && source[index] == '`') index + 1 else index
 }
 
+/**
+ * [start]의 `${`에서 시작하는 문자열 템플릿이 닫힌 다음 위치다. 닫히지 않으면 -1이다.
+ *
+ * 템플릿 안은 다시 코드라 문자열·문자 리터럴·백틱 이름·주석이 올 수 있고, 안쪽 문자열은 또 템플릿을 품는다. 그 따옴표와 중괄호를
+ * 바깥 문자열의 것으로 세면 `"${list.joinToString(", ")}"`가 중간에서 끝나고 뒤 코드의 가림이 뒤집힌다. 재귀 대신 열린 중괄호와
+ * 문자열을 한 목록에 쌓아 깊은 중첩도 호출 스택을 쓰지 않고 한 번에 읽는다. [kotlin]의 뜻은 [maskStringContents]와 같다.
+ */
+internal fun templateEnd(source: String, start: Int, kotlin: Boolean = true): Int {
+    val open = ArrayDeque(listOf(BRACE))
+    var index = start + 2
+    while (index < source.length) {
+        val c = source[index]
+        val inner = open.last()
+        when {
+            inner != BRACE && source.startsWith("\${", index) -> { open.addLast(BRACE); index += 2 }
+            inner == RAW_STRING -> when {
+                c == '\\' && !kotlin -> index += 2
+                source.startsWith(RAW_STRING, index) -> { open.removeLast(); index += 3 }
+                else -> index++
+            }
+            inner == STRING -> when (c) {
+                '\\' -> index += 2
+                '\n' -> return -1
+                else -> { if (c == '"') open.removeLast(); index++ }
+            }
+            c == '{' -> { open.addLast(BRACE); index++ }
+            c == '}' -> { open.removeLast(); index++; if (open.isEmpty()) return index }
+            source.startsWith(RAW_STRING, index) -> { open.addLast(RAW_STRING); index += 3 }
+            c == '"' -> { open.addLast(STRING); index++ }
+            c == '\'' -> index = characterLiteralEnd(source, index)
+            c == '`' -> index = backtickNameEnd(source, index)
+            source.startsWith("//", index) -> index = source.indexOf('\n', index).let { if (it < 0) source.length else it }
+            source.startsWith("/*", index) -> index = blockCommentEnd(source, index, kotlin)
+            else -> index++
+        }
+    }
+    return -1
+}
+
+/**
+ * [start]에서 여는 블록 주석의 끝 다음 위치다. 닫히지 않으면 원문 끝이다. Kotlin은 안쪽에서 여는 표시마다 닫는 표시를 하나씩 더
+ * 요구하고([nested]), Java·Groovy는 처음 닫는 표시에서 끝난다.
+ */
+private fun blockCommentEnd(source: String, start: Int, nested: Boolean): Int {
+    var depth = 1
+    var index = start + 2
+    while (index < source.length) when {
+        source.startsWith("*/", index) -> { index += 2; if (--depth == 0) return index }
+        nested && source.startsWith("/*", index) -> { depth++; index += 2 }
+        else -> index++
+    }
+    return source.length
+}
+
+/** [start]의 `'`에서 시작하는 문자 리터럴의 끝 다음 위치다. 문자 하나로 닫히지 않으면 그 `'`만 건너뛴다. */
+private fun characterLiteralEnd(source: String, start: Int): Int {
+    // `'\uXXXX'`가 가장 길다. 이스케이프된 글자 자체는 닫는 따옴표로 보지 않는다.
+    val closing = if (source.getOrNull(start + 1) == '\\') start + 3..start + 7 else start + 2..start + 2
+    return closing.firstOrNull { source.getOrNull(it) == '\'' }?.let { it + 1 } ?: (start + 1)
+}
+
+private const val BRACE = "{"
+private const val STRING = "\""
+private const val RAW_STRING = "\"\"\""
+
 // 문자열을 거스르지 않고 주석만 공백으로 지우는 전체 파일 뷰다 — channel과
 // schema 스캐너가 같은 어휘 경계를 공유해 결과가 어긋나지 않게 한다. 백틱 이름은 [backtickNameEnd]로 건너뛴다.
-internal fun stripComments(source: String): String {
+// 매개변수의 뜻과 원문과 같은 줄바꿈 위치는 [maskStringContents]와 같다. 문자열 안의 템플릿은 그대로 옮긴다.
+internal fun stripComments(source: String, templates: Boolean = true, kotlin: Boolean = templates, lineStrings: Boolean = false): String {
     val out = StringBuilder(source.length)
-    var block = false
     var quote: Char? = null
     var rawQuote = false
     var escaped = false
+    var templatesClose = templates
     var index = 0
     while (index < source.length) {
+        if (templatesClose && !escaped && (rawQuote || quote == '"') && source.startsWith("\${", index)) {
+            val end = templateEnd(source, index, kotlin)
+            if (end >= 0) { out.append(source, index, end); index = end; continue }
+            templatesClose = false
+        }
         val c = source[index]
         val next = source.getOrNull(index + 1)
-        if (block) {
-            if (c == '*' && next == '/') { out.append("  "); block = false; index += 2 }
-            else { out.append(if (c == '\n') '\n' else ' '); index++ }
-            continue
-        }
-        if (rawQuote && source.startsWith("\"\"\"", index)) {
+        if (rawQuote && !escaped && source.startsWith("\"\"\"", index)) {
             out.append("\"\"\""); rawQuote = false; index += 3; continue
         }
-        if (rawQuote) { out.append(source[index]); index++; continue }
+        if (rawQuote) { escaped = !escaped && !kotlin && c == '\\'; out.append(c); index++; continue }
         if (quote == null && source.startsWith("\"\"\"", index)) {
             out.append("\"\"\""); rawQuote = true; index += 3; continue
         }
         when {
             quote != null -> {
                 out.append(c)
-                when { escaped -> escaped = false; c == '\\' -> escaped = true; c == quote -> quote = null }
+                when {
+                    lineStrings && c == '\n' -> { quote = null; escaped = false }
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == quote -> quote = null
+                }
                 index++
             }
             c == '`' -> backtickNameEnd(source, index).let { end -> out.append(source, index, end); index = end }
             c == '"' || c == '\'' -> { quote = c; out.append(c); index++ }
-            c == '/' && next == '*' -> { out.append("  "); block = true; index += 2 }
+            c == '/' && next == '*' -> {
+                val end = blockCommentEnd(source, index, kotlin)
+                while (index < end) out.append(blank(source[index++]))
+            }
             c == '/' && next == '/' -> {
-                while (index < source.length && source[index] != '\n') { out.append(' '); index++ }
+                while (index < source.length && source[index] != '\n') out.append(blank(source[index++]))
             }
             else -> { out.append(c); index++ }
         }

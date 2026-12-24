@@ -16,8 +16,11 @@ import java.nio.file.Path
  * @param projectRoot 모듈 탐색의 상한이 되는 실제 프로젝트 루트다
  */
 internal class BuildConfigFields(private val projectRoot: Path) {
-    /** 모듈 디렉터리(프로젝트 상대) → 주석을 지운 빌드 파일 내용이다. 빌드 파일이 없으면 빈 문자열이다. */
-    private val buildFiles = mutableMapOf<String, String>()
+    /** 모듈 디렉터리(프로젝트 상대) → 빌드 파일이다. 빌드 파일이 없으면 내용이 비어 있다. */
+    private val buildFiles = mutableMapOf<String, BuildFile>()
+
+    /** 주석을 지운 내용과 거기서 문자열까지 가린 뷰다. */
+    private class BuildFile(val content: String, val masked: String)
 
     /**
      * [file]에서 참조한 `BuildConfig.[name]`의 값 집합이다.
@@ -26,11 +29,11 @@ internal class BuildConfigFields(private val projectRoot: Path) {
      * @return 중복을 뺀 값 목록. 선언이 없거나 리터럴이 아닌 선언이 있거나 namespace가 다르면 null이다
      */
     fun values(file: RouteSourceFile, name: String, referencePackage: String): List<String>? {
-        val content = moduleBuildFile(file.relative) ?: return null
+        val build = moduleBuildFile(file.relative) ?: return null
+        val content = build.content
         val namespace = NAMESPACE.find(content)?.groupValues?.get(1)
         if (namespace != null && namespace != referencePackage) return null
-        val masked = maskStringContents(content)
-        val values = BUILD_CONFIG_FIELD.findAll(masked).map { match -> fieldValue(content, masked, match.range.last + 1, name) }
+        val values = BUILD_CONFIG_FIELD.findAll(build.masked).map { match -> fieldValue(content, build.masked, match.range.last + 1, name) }
             .filter { it != FieldValue.OtherField }.toList()
         if (values.isEmpty() || values.any { it !is FieldValue.Literal }) return null
         return values.map { (it as FieldValue.Literal).value }.distinct().sorted()
@@ -73,25 +76,29 @@ internal class BuildConfigFields(private val projectRoot: Path) {
     }
 
     /** 소스 파일에서 프로젝트 루트까지 올라가며 처음 만나는 모듈 빌드 파일 내용이다. */
-    private fun moduleBuildFile(relative: String): String? {
+    private fun moduleBuildFile(relative: String): BuildFile? {
         var directory = relative.substringBeforeLast('/', "")
         while (true) {
-            val content = buildFiles.getOrPut(directory) { readBuildFile(directory) }
-            if (content.isNotEmpty()) return content
+            val build = buildFiles.getOrPut(directory) { readBuildFile(directory) }
+            if (build.content.isNotEmpty()) return build
             if (directory.isEmpty()) return null
             directory = directory.substringBeforeLast('/', "")
         }
     }
 
     /** 모듈 디렉터리의 빌드 파일을 주석을 지워 읽는다. 링크로 프로젝트 밖을 가리키면 읽지 않는다. */
-    private fun readBuildFile(directory: String): String {
+    private fun readBuildFile(directory: String): BuildFile {
+        val none = BuildFile("", "")
         val root = projectRoot.toRealPath()
         val base = if (directory.isEmpty()) root else root.resolve(directory)
-        val file = BUILD_FILE_NAMES.map(base::resolve).firstOrNull(Files::isRegularFile) ?: return ""
+        val file = BUILD_FILE_NAMES.map(base::resolve).firstOrNull(Files::isRegularFile) ?: return none
         val real = file.toRealPath()
-        if (!real.startsWith(root) || Files.size(real) > MAX_BUILD_FILE_BYTES) return ""
+        if (!real.startsWith(root) || Files.size(real) > MAX_BUILD_FILE_BYTES) return none
         // 깨진 UTF-8도 예외 없이 읽는다(대체 문자) — 빌드 파일 하나 때문에 스캔 전체가 실패하지 않게 한다.
-        return stripComments(String(Files.readAllBytes(real), Charsets.UTF_8))
+        // Groovy(`build.gradle`)의 블록 주석은 Kotlin과 달리 중첩되지 않는다.
+        val kotlin = file.fileName.toString().endsWith(".kts")
+        val content = stripComments(String(Files.readAllBytes(real), Charsets.UTF_8), kotlin = kotlin)
+        return BuildFile(content, maskStringContents(content, kotlin = kotlin))
     }
 
     private companion object {

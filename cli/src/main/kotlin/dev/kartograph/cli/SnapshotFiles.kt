@@ -39,6 +39,18 @@ internal object SnapshotFiles {
 
     fun readText(value: String, maximum: Int, followLinks: Boolean = true): String = decode(readBytes(value, maximum, followLinks))
 
+    /**
+     * 사용자가 고른 도입 파일(baseline·suppress)을 상한까지만 읽는다. process substitution 같은 비정규 파일도 받던 입력이라
+     * 크기를 미리 묻지 않고 상한보다 1바이트 더 읽어 초과를 판정한다.
+     *
+     * @param label 오류 문구에 쓰는 파일 종류다. 경로는 싣지 않는다
+     */
+    fun readBounded(path: Path, label: String, maximumBytes: Int = QuerySnapshotCodec.MAX_BYTES): String {
+        val bytes = Files.newInputStream(path).use { input -> input.readNBytes(maximumBytes + 1) }
+        require(bytes.size <= maximumBytes) { "$label file exceeds the ${maximumBytes / (1024 * 1024)} MiB limit" }
+        return decode(bytes)
+    }
+
     private fun readBytes(value: String, maximum: Int, followLinks: Boolean): ByteArray {
         require(maximum > 0)
         val path = Path.of(value)

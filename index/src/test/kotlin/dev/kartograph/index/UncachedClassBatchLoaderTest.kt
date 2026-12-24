@@ -2,6 +2,8 @@ package dev.kartograph.index
 
 import java.io.IOException
 import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -90,8 +92,9 @@ class UncachedClassBatchLoaderTest {
 
     @Test
     fun `ordered facts timestamps and counters match sequential reads across batches`() {
-        val values = (1..39).map(::input)
-        val expected = values.map { facts(it.bytes).let { f -> f.copy(runtime = f.runtime.copy(modified = it.modified)) } }
+        val values = (1..39).map { input(it).copy(path = "p/$it.class") }
+        val expected = values.map { facts(it.bytes).let { f -> f.copy(runtime = f.runtime.copy(modified = it.modified),
+            origin = ClassOrigin(it.path, HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(it.bytes)))) } }
         UncachedClassBatchLoader(::facts).use { loader ->
             val before = System.nanoTime()
             val actual = loader.load(values.map { { it } })

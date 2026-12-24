@@ -202,6 +202,25 @@ class SnapshotMergeCliTest {
         }
     }
 
+    @Test
+    fun `merge size failure names the maximum the option accepts`(@TempDir root: Path) {
+        val fixture = Fixture(root)
+        // 구성원은 각각 1 MiB 안에서 읽히고 합친 결과만 넘어야 병합 출력의 제한에 닿는다.
+        val methods = (0 until 1_200).joinToString("\n") { index -> "public abstract void value$index();" }
+        mapOf("core" to fixture.coreClasses, "app" to fixture.appClasses).forEach { (module, classes) ->
+            fixture.compile(classes, null, fixture.write("$module/src/$module/Large.java", "package $module; public abstract class Large {\n$methods\n}"))
+        }
+        fixture.captureMembers()
+        val sizes = listOf(fixture.coreSnapshot, fixture.appSnapshot).map(Files::size)
+        assertTrue(sizes.all { it < 1024 * 1024 } && sizes.sum() > 1024 * 1024, sizes.toString())
+
+        val rejected = run("snapshot", "merge", "--project", root.toString(), *fixture.memberArguments(),
+            "--input-bindings-output", fixture.mergedBindings.toString(), "--snapshot-max-mib", "1")
+
+        assertEquals(2, rejected.first, rejected.second)
+        assertContains(rejected.second, "merged snapshot exceeds 1 MiB; use --compact or increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}")
+    }
+
     /** `core` 라이브러리와 이를 호출하는 `app` 모듈을 각자 캡처한 두 snapshot이다. */
     private inner class Fixture(val root: Path) {
         val coreClasses: Path = Files.createDirectories(root.resolve("core/build/classes"))
@@ -218,6 +237,10 @@ class SnapshotMergeCliTest {
                     "public void click() { run(() -> api.load()); } static void run(Runnable task) { task.run(); } }")
             compile(coreClasses, null, api)
             compile(appClasses, coreClasses, screen)
+            captureMembers()
+        }
+
+        fun captureMembers() {
             Files.writeString(coreSnapshot, capture("core", "--classes", coreClasses.toString(), "--scope", ":core:jvm"))
             val app = capture("app", "--classes", appClasses.toString(), "--classpath", coreClasses.toString(), "--scope", ":app:jvm")
             Files.writeString(appSnapshot, app)
@@ -289,10 +312,10 @@ class SnapshotMergeCliTest {
             return result.stdout
         }
 
-        private fun write(relative: String, text: String): Path =
+        fun write(relative: String, text: String): Path =
             root.resolve(relative).also { Files.createDirectories(it.parent); Files.writeString(it, text) }
 
-        private fun compile(output: Path, classpath: Path?, source: Path) {
+        fun compile(output: Path, classpath: Path?, source: Path) {
             val options = listOf("-d", output.toString()) + (classpath?.let { listOf("-cp", it.toString()) } ?: emptyList())
             assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, *(options + source.toString()).toTypedArray()))
         }

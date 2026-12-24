@@ -24,9 +24,16 @@ public data class KeepMemberCondition(
     val forbiddenJvmModifiers: Set<JvmModifier> = emptySet(),
     val namePattern: String? = null,
     val jvmDescriptor: String? = null,
+    /** 매개변수만 `...`라 전체 [jvmDescriptor]를 만들 수 없을 때 남기는 반환 타입 제약이다. */
+    val jvmReturnDescriptor: String? = null,
+    /** 반환 타입만 `***`라 전체 [jvmDescriptor]를 만들 수 없을 때 남기는 괄호 포함 매개변수 제약이다. */
+    val jvmParameterDescriptor: String? = null,
 )
 
-/** 파일 파싱과 그래프 적용을 분리하기 위한 keep class specification 값이다. */
+/**
+ * 파일 파싱과 그래프 적용을 분리하기 위한 keep class specification 값이다.
+ * [classNamePattern]은 쉼표로 이은 여러 이름 패턴일 수 있으며 하나라도 맞으면 일치한다.
+ */
 public data class KeepRule(
     val declarationKind: KeepDeclarationKind,
     val classNamePattern: String,

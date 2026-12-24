@@ -103,7 +103,8 @@ internal object RuntimeValueAnalyzer {
                 if (frames != null && interpreter.limitReached) boundedMethods++
                 var ordinal = 0
                 for ((index, instruction) in method.instructions.toArray().withIndex()) {
-                    if (instruction is InvokeDynamicInsnNode) { ordinal++; continue }
+                    // 호출 사실의 순번은 메서드를 가리키는 상수 명령도 센다. 여기서 빠뜨리면 뒤 호출의 모델이 다른 호출에 붙는다.
+                    if (instruction is InvokeDynamicInsnNode || instruction is LdcInsnNode && instruction.cst.isInvokingConstant()) { ordinal++; continue }
                     if (instruction !is MethodInsnNode) continue
                     val currentOrdinal = ordinal++
                     val model = RuntimeLibraryModels.find(instruction.owner, instruction.name, instruction.desc,
