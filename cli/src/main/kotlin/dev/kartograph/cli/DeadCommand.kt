@@ -122,8 +122,9 @@ internal object DeadCommand {
             return status
         }
 
-        val suppressions = options.suppress?.let { path -> SuppressCodec.parse(Files.readString(path)) }.orEmpty()
-        val today = java.time.LocalDate.now()
+        val suppressions = options.suppress?.let { path -> SuppressCodec.parse(SnapshotFiles.readBounded(path, "suppressions")) }.orEmpty()
+        // 만료일은 시간대 없는 날짜다. 실행 기계의 시간대에 따라 같은 파일의 판정이 달라지지 않게 UTC 날짜로 비교한다.
+        val today = java.time.LocalDate.now(java.time.ZoneOffset.UTC)
         val activeSuppressions = suppressions.filter { entry -> entry.expires >= today }
             .mapTo(mutableSetOf()) { entry -> entry.fingerprint }
         val expiredSuppressions = suppressions.count { entry -> entry.expires < today }
@@ -147,9 +148,11 @@ internal object DeadCommand {
             val changed = ChangedFiles.since(reference, options.projectRoot)
             val sourceRoot = options.projectRoot.toRealPath()
             val sourcePaths = SourcePathIndex.byFileName(sourceRoot)
-            allFindings.filter { finding -> finding.matchesChangedFiles(changed, sourceRoot, sourcePaths) }
+            // 보고서와 같은 확정 경로로 판정한다. basename만으로는 같은 이름의 다른 파일이 바뀌어도 구분하지 못한다.
+            // fingerprint는 원래 위치로 계산하므로 finding 자체는 바꾸지 않는다.
+            allFindings.filter { finding -> finding.matchesChangedFiles(changed, sourceRoot, sourcePaths, analysis.projectPathOf(finding)) }
         } ?: allFindings
-        val fingerprints = options.baseline?.let { path -> BaselineCodec.parse(Files.readString(path)) }.orEmpty()
+        val fingerprints = options.baseline?.let { path -> BaselineCodec.parse(SnapshotFiles.readBounded(path, "baseline")) }.orEmpty()
         val findings = scoped.filterNot { it.fingerprint in fingerprints || it.fingerprint in activeSuppressions }
         val observedClasses = if (options.runtimeClasses.isEmpty() && options.coverageReports.isEmpty()) {
             emptySet()
@@ -163,7 +166,7 @@ internal object DeadCommand {
                 options.reportFormat,
                 findings.map { finding ->
                     val declaration = graph.node(finding.nodeId)?.sourceDeclaration
-                    val path = declaration?.path ?: analysis.sourcePaths[finding.nodeId]
+                    val path = analysis.projectPathOf(finding)
                     finding.copy(location = path?.let { dev.kartograph.core.SourceLocation(it,
                         declaration?.line ?: finding.location?.line, declaration?.column ?: finding.location?.column) } ?: finding.location)
                 },
@@ -432,11 +435,18 @@ internal object DeadCommand {
 
 }
 
+/** 선언 위치 보강이나 package까지 대조한 색인이 하나로 확정한 project 기준 경로다. 확정하지 못했으면 null이다. */
+private fun RetentionAnalysisResult.projectPathOf(finding: Finding): String? =
+    graph.node(finding.nodeId)?.sourceDeclaration?.path ?: sourcePaths[finding.nodeId]
+
+/** @param resolvedPath project 기준으로 확정한 source 경로다. 있으면 basename 추측 없이 이 경로만으로 판정한다 */
 internal fun Finding.matchesChangedFiles(
     changed: Set<Path>,
     projectRoot: Path,
     sourcePaths: Map<String, Set<Path>> = emptyMap(),
+    resolvedPath: String? = null,
 ): Boolean {
+    if (resolvedPath != null) return projectRoot.resolve(resolvedPath).normalize() in changed
     val sourcePath = location?.path ?: return true
     val relativePath = try {
         Path.of(sourcePath)

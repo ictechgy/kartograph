@@ -912,7 +912,7 @@ class KartographCliTest {
 
     @Test
     fun `dead reports unreachable classes and strict exits with findings`(@TempDir projectRoot: Path) {
-        val arguments = deadArguments(projectRoot, "<manifest />", "--strict")
+        val arguments = deadArguments(projectRoot, "<manifest />", "--strict", classes = withoutLauncherMain(projectRoot))
 
         val execution = execute(*arguments)
 
@@ -962,7 +962,7 @@ class KartographCliTest {
 
     @Test
     fun `dead since includes an untracked source basename and excludes other findings`(@TempDir projectRoot: Path) {
-        val arguments = deadArguments(projectRoot, "<manifest />")
+        val arguments = deadArguments(projectRoot, "<manifest />", classes = withoutLauncherMain(projectRoot))
         git(projectRoot, "init")
         git(projectRoot, "config", "user.email", "test@example.invalid")
         git(projectRoot, "config", "user.name", "Test")
@@ -988,6 +988,7 @@ class KartographCliTest {
             emptyRoot.toString(),
             "--explain",
             "class:dev/kartograph/cli/KartographCli",
+            classes = withoutLauncherMain(projectRoot),
         )
 
         val execution = execute(*arguments)
@@ -1407,13 +1408,13 @@ class KartographCliTest {
         check(process.waitFor() == 0) { output }
     }
 
-    private fun deadArguments(projectRoot: Path, manifest: String, vararg extra: String): Array<String> {
+    private fun deadArguments(projectRoot: Path, manifest: String, vararg extra: String, classes: Path = classRoot): Array<String> {
         projectRoot.resolve("AndroidManifest.xml").writeText(manifest)
         projectRoot.resolve("res").createDirectories()
         return arrayOf(
             "dead",
             "--classes",
-            classRoot.toString(),
+            classes.toString(),
             "--project",
             projectRoot.toString(),
             "--manifest",
@@ -1428,6 +1429,10 @@ class KartographCliTest {
 
     private val classRoot: Path
         get() = Path.of(requireNotNull(KartographCli::class.java.protectionDomain.codeSource).location.toURI())
+
+    /** 전체 CLI class root에서는 launcher `main`이 [KartographCli]를 쓴다. 쓰이지 않는 class가 필요한 시험은 그 class만 담은 root를 쓴다. */
+    private fun withoutLauncherMain(projectRoot: Path): Path =
+        projectRoot.resolve("unused-classes").also { copyClassToRoot(KartographCli::class.java, it) }
 
     private fun copyClassToRoot(type: Class<*>, root: Path): Path {
         val entryName = type.name.replace('.', '/') + ".class"

@@ -30,6 +30,7 @@ import kotlin.io.path.isRegularFile
 import org.objectweb.asm.AnnotationVisitor
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ConstantDynamic
 import org.objectweb.asm.FieldVisitor
 import org.objectweb.asm.Handle
 import org.objectweb.asm.Label
@@ -38,7 +39,10 @@ import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
 import org.objectweb.asm.tree.MethodNode
 
-/** b7ab3e9의 raw visitor를 고정한 test oracle다. 최적화 구현을 호출하지 않는다. */
+/**
+ * b7ab3e9의 raw visitor를 고정한 test oracle다. 최적화 구현을 호출하지 않는다.
+ * 그 뒤 의도적으로 더한 사실(invokedynamic의 타입 참조)만 같은 뜻으로 따로 옮겨 적었다.
+ */
 internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
     private lateinit var internalName: String
     private var enclosingClass: String? = null
@@ -264,6 +268,18 @@ internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
                     EdgeKind.CALL,
                 )
                 edges += GraphEdge(methodId, JvmNodeId.classId(bootstrapMethodHandle.owner), EdgeKind.REFERENCE)
+                val constants = ArrayDeque(bootstrapMethodArguments.toList())
+                val constantDescriptors = mutableListOf(descriptor)
+                while (constants.isNotEmpty()) when (val constant = constants.removeFirst()) {
+                    is Type -> constantDescriptors += constant.descriptor
+                    is ConstantDynamic -> {
+                        constantDescriptors += constant.descriptor
+                        constants.addAll(0, List(constant.bootstrapMethodArgumentCount, constant::getBootstrapMethodArgument))
+                    }
+                }
+                (constantDescriptors.flatMap(::legacyParseDescriptorClassNames).distinct() - internalName).forEach { target ->
+                    edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
+                }
                 calls += ExternalCall(methodId, bootstrapMethodHandle.owner, bootstrapMethodHandle.name,
                     bootstrapMethodHandle.desc, InvocationKind.BOOTSTRAP, sourceLocation(currentLine), ordinal)
                 bootstrapMethodArguments.filterIsInstance<Handle>().forEach { handle ->

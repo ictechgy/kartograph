@@ -182,7 +182,7 @@ public object GeneratedSourceIndexer {
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         // Unicode escapes alter Java tokenization before comments are removed; this bounded reader does not guess them.
         if (Regex("\\\\u+[0-9a-fA-F]{4}").containsMatchIn(text)) return null
-        val masked = maskStringContents(stripComments(text)).removePrefix("\uFEFF").trimStart()
+        val masked = maskStringContents(stripComments(text, templates = false), templates = false).removePrefix("\uFEFF").trimStart()
         return if (masked.startsWith("package")) PACKAGE.find(masked)?.groupValues?.get(1)?.replace(Regex("\\s+"), "")
             else if (Regex("^(import|public|final|abstract|class|interface|enum|record|@)\\b").containsMatchIn(masked)) "" else null
     }

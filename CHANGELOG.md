@@ -114,6 +114,33 @@
   경우의 것은 계속 보고될 수 있고, property 정점 하나라도 도달하면(생성자의 field 쓰기 포함) 읽지 않는 property의 타입 어노테이션도
   도달한다. 함수 본문 위치(지역 변수·cast·lambda 매개변수)의 것은 metadata에도 남지 않아 여전히 복원할 수
   없다([LIMITATIONS](docs/LIMITATIONS.md)).
+- JVM launcher가 시작하는 `main`(Java `public static void main(String[])`, Kotlin `fun main`의 `main(String[])`·`main()`)을
+  `RUNTIME_ENTRY_POINT` root로 보존한다. 전에는 `main`을 보고에서 빼기만 하고 root로 삼지 않아, `main`에서만 쓰는 class가 모두
+  `unreachable`로 보고됐다.
+- `dead --since`가 source 경로를 찾은 뒤에 변경 파일을 거른다. class 파일은 basename만 남기므로 전에는 같은 이름의 다른 파일이
+  바뀌어도 finding을 보고했다. baseline 지문은 그대로다.
+- snapshot(CLI·Gradle)이 입력을 찾을 때 읽은 keep rule이 아니라 지문이 검증하는 구간 안에서 다시 읽은 keep rule로 그래프를
+  만든다. 그 사이에 규칙이 바뀌면 새 규칙의 지문에 이전 규칙의 보존 근거가 붙었다. include 목록이 바뀌었으면 재시도를 요구하고 실패한다.
+- keep rule 해석을 고친다. 반환이나 매개변수 한쪽만 `***`·`...`인 member도 나머지 한쪽을 조건으로 지킨다. 쉼표로 나열한 class
+  이름, 다음 줄에서 여는 `{`, 여는 줄에 함께 적은 member(전에는 조용히 버렸다)를 읽는다. `-if X -keep Y`는 조건 없는 `-keep Y`로
+  넓혀 받고 `<n>`은 `**`로 읽는다. project 밖의 같은 이름 규칙 파일은 `external/`·`external-2/`로 구분한다. lenient 모드의
+  미해석 규칙 근거는 정점마다 하나만 만든다(전에는 정점 수 × 규칙 수였다).
+- `private` 상수와 `serialVersionUID`가 쓰이지 않는 owner class를 영구히 보존하지 않는다. 같은 nest(파일 facade는 같은 파일)의
+  class가 도달할 때만 `INLINE_CONSTANT`로 보존한다. 보존이 좁아지는 방향이라 전에 숨던 class finding이 새로 나올 수 있다. 상수 때문에
+  우연히 보존되던 Data Binding의 `DataBinderMapper` 구현은 `RUNTIME_ENTRY_POINT`로 직접 보존한다.
+- `invokedynamic`의 descriptor와 bootstrap 인자(class·method type·동적 상수)에만 나오는 class로 `REFERENCE` 간선을 잇는다. lambda로만
+  만드는 functional interface가 `unreachable`로 보고되던 문제다. graph·snapshot·query와 `cycles`·`rules`·`metrics`가 읽는 의존 간선이
+  늘어난다.
+- `impact --git-base`가 index·base tree 목록을 흘려 읽어, 추적 파일이 많아 목록이 4 MiB를 넘는 저장소에서도 동작한다. 변경 경로 출력이
+  제한을 넘으면 Git 종료 코드 대신 그 제한을 알린다.
+- `cycles`가 대표 순환으로 두 정점의 상호 순환을 먼저 찾고, 없으면 제한된 수의 시작점에서 가장 짧은 순환을 고른다. 전에는 첫 정점을
+  지나는 순환만 봐서 더 짧은 순환을 놓쳤다. 순환에 속한 정점 집합은 그대로다.
+- class root와 `ExternalReferenceScanner`가 multi-release JAR에서 dependency hierarchy와 같은 버전의 class를 읽는다(target JDK를 주면
+  그 버전, 아니면 실행 JVM 버전). JAR의 class entry는 32 MiB까지만 풀어 읽는다.
+- `--baseline`·`--suppress` 파일을 1024 MiB까지만 읽고, 만료일이 있는 suppression을 실행 환경의 시간대가 아니라 UTC 날짜로 판정한다.
+  snapshot 크기 오류가 `--snapshot-max-mib`의 실제 최댓값(1024)을 알린다.
+- 소스 스캐너가 Kotlin 문자열 템플릿 안의 따옴표를 바깥 문자열의 끝으로 읽지 않는다. `"${x.replace("\"", "")}"`처럼 템플릿 안에
+  문자열이 있으면 가림이 파일 끝까지 뒤집혀 뒤 선언·호출을 놓치거나 문자열 안의 글자를 코드로 읽었다.
 
 ### Added
 

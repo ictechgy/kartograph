@@ -103,13 +103,8 @@ internal class TargetJdkHeaders private constructor(
                 fail("target JDK java.base module is missing")
             }
             modules.sortBy { it.fileName.toString() }
-            val releaseFile = home.resolve("release")
-            checkRegular(releaseFile, limits.releaseBytes.toLong())
-            val release = Files.newInputStream(releaseFile, NOFOLLOW_LINKS).use { readBounded(it, limits.releaseBytes) }
-            val properties = Properties().apply { release.inputStream().reader(Charsets.UTF_8).use(::load) }
-            val version = properties.getProperty("JAVA_VERSION")?.removeSurrounding("\"")
-            val feature = version?.substringBefore('.')?.substringBefore('-')?.toIntOrNull()
-                ?.takeIf { it in 9..999 } ?: fail("target JDK release metadata is invalid")
+            val release = readRelease(home, limits)
+            val feature = releaseFeature(release)
             val identities = mutableListOf("target-jdk-headers-1", sha256(release))
             var totalBytes = 0L
             modules.forEach { module ->
@@ -120,6 +115,22 @@ internal class TargetJdkHeaders private constructor(
                 identities += hashModule(module, limits.moduleBytes, size)
             }
             CapturedSdk(modules, ContentFingerprint.values(identities), feature)
+        }
+
+        /** module을 열거나 해시하지 않고 `release`에서 SDK의 Java 버전만 읽는다. */
+        fun javaFeature(home: Path): Int = indexingErrors { releaseFeature(readRelease(home, TargetJdkLimits())) }
+
+        private fun readRelease(home: Path, limits: TargetJdkLimits): ByteArray {
+            val file = home.resolve("release")
+            checkRegular(file, limits.releaseBytes.toLong())
+            return Files.newInputStream(file, NOFOLLOW_LINKS).use { readBounded(it, limits.releaseBytes) }
+        }
+
+        private fun releaseFeature(release: ByteArray): Int {
+            val properties = Properties().apply { release.inputStream().reader(Charsets.UTF_8).use(::load) }
+            val version = properties.getProperty("JAVA_VERSION")?.removeSurrounding("\"")
+            return version?.substringBefore('.')?.substringBefore('-')?.toIntOrNull()
+                ?.takeIf { it in 9..999 } ?: fail("target JDK release metadata is invalid")
         }
 
         private fun hashModule(path: Path, maximum: Long, expectedSize: Long): String {

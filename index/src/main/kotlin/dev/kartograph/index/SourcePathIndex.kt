@@ -145,7 +145,8 @@ public object SourcePathIndex {
             if (bytes.size > 2 * 1024 * 1024) null else {
                 val source = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-                val masked = maskStringContents(stripComments(source)).removePrefix("\uFEFF")
+                val templates = !path.toString().endsWith(".java")
+                val masked = maskStringContents(stripComments(source, templates), templates).removePrefix("\uFEFF")
                 PACKAGE_DECLARATION.find(masked)?.groupValues?.get(1)?.replace(Regex("\\s+"), "")
             }
         }

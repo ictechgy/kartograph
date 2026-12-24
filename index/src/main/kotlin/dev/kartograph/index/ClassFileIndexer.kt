@@ -31,6 +31,7 @@ import kotlin.io.path.isRegularFile
 import org.objectweb.asm.AnnotationVisitor
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ConstantDynamic
 import org.objectweb.asm.FieldVisitor
 import org.objectweb.asm.Handle
 import org.objectweb.asm.Label
@@ -144,7 +145,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
             // 메서드 값 흐름 분석의 한도 초과처럼 원인을 이미 밝힌 실패는 "invalid class file"로 덮지 않는다.
             throw error
         } catch (error: RuntimeException) {
-            throw ClassIndexingException("invalid class file", error)
+            throw ClassIndexingException(INVALID_CLASS_FILE, error)
         }
         val roots = classRoots.toList()
         val generated = generatedClassRoots.toList()
@@ -351,7 +352,7 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         }
         return try {
             Files.walk(root).use { paths ->
-                paths.filter(::isClassFile).sorted().toList()
+                paths.filter { path -> isClassFile(path) && !isVersionedDirectoryClass(root, path) }.sorted().toList()
             }
         } catch (error: IOException) {
             throw ClassIndexingException("class root cannot be read", error)
@@ -360,19 +361,10 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
 
     private fun readJar(jar: Path, readMany: (List<() -> ClassInput>) -> List<ClassFacts>): List<ClassFacts> = try {
         JarFile(jar.toFile(), false).use { archive ->
-            val entries = archive.entries().asSequence()
-                .filter { entry ->
-                    !entry.isDirectory && entry.name.endsWith(".class") &&
-                        !entry.name.startsWith("META-INF/versions/")
-                }
-                .sortedBy { entry -> entry.name }
-                .toList()
+            val entries = archive.classEntries { targetJdkHome?.let(TargetJdkHeaders::javaFeature) ?: Runtime.version().feature() }
             readMany(entries.map { entry ->
-                { archive.getInputStream(entry).use { input ->
-                        val modified = entry.time.takeIf { it >= 0 }?.let(FileTime::fromMillis)
-                            ?: Files.getLastModifiedTime(jar)
-                        ClassInput(input.readBytes(), modified)
-                } }
+                { val modified = entry.time.takeIf { it >= 0 }?.let(FileTime::fromMillis) ?: Files.getLastModifiedTime(jar)
+                    ClassInput(archive.readClassEntry(entry), modified) }
             }).map { parsed ->
                 // 일반 ZIP의 DOS timestamp는 2초 단위다. 더 정밀한 extra가 있어도 이 상한을 보수적으로 쓴다.
                 val facts = parsed.copy(runtime = parsed.runtime.copy(modifiedPrecisionMillis = 2_000))
@@ -381,7 +373,12 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         }
     } catch (error: IOException) {
         throw ClassIndexingException("class JAR cannot be read", error)
+    } catch (error: ClassHierarchyIndexingException) {
+        // multi-release 선택에 쓸 target JDK를 읽지 못했다. class 손상이 아니므로 원인을 그대로 알린다.
+        throw error
     } catch (error: RuntimeException) {
+        // 크기·분석 한도 초과처럼 원인을 이미 밝힌 실패는 "invalid class file"로 덮지 않는다.
+        if (error is ClassIndexingException && error.message != INVALID_CLASS_FILE) throw error
         throw ClassIndexingException("invalid class file in class JAR", error)
     }
 
@@ -737,6 +734,12 @@ internal class FactsVisitor : ClassVisitor(Opcodes.ASM9) {
                     EdgeKind.CALL,
                 )
                 edges += GraphEdge(methodId, JvmNodeId.classId(bootstrapMethodHandle.owner), EdgeKind.REFERENCE)
+                // 만들어지는 functional interface·캡처 타입과 class 상수 인자는 다른 명령에 남지 않고 여기에만 있을 수 있다.
+                val types = linkedSetOf<String>()
+                addDescriptorClassNames(descriptor, types)
+                bootstrapMethodArguments.forEach { argument -> addConstantTypeNames(argument, types) }
+                types.remove(internalName)
+                types.forEach { target -> edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE) }
                 calls += bootstrapCall
                 bootstrapMethodArguments.filterIsInstance<Handle>().forEach { handle ->
                     when (handle.tag) {
@@ -1044,6 +1047,8 @@ internal data class ClassFacts(
     override fun toString(): String = "class-facts"
 }
 
+private const val INVALID_CLASS_FILE = "invalid class file"
+
 // CLASS-retention 생성 marker는 이름만 닮은 사용자 선언을 숨기지 않는다.
 private val GENERATED_MARKERS = setOf(
     "dagger/internal/DaggerGenerated",
@@ -1273,6 +1278,19 @@ private fun addDescriptorClassNames(descriptor: String, destination: MutableSet<
         destination.addDescriptorType(Type.getReturnType(descriptor))
     } else {
         destination.addDescriptorType(Type.getType(descriptor))
+    }
+}
+
+/** bootstrap 인자의 class·method type 상수가 가리키는 class를 모은다. 동적 상수는 결과 타입과 그 인자까지 따라간다. */
+private fun addConstantTypeNames(constant: Any?, destination: MutableSet<String>) {
+    when (constant) {
+        is Type -> addDescriptorClassNames(constant.descriptor, destination)
+        is ConstantDynamic -> {
+            addDescriptorClassNames(constant.descriptor, destination)
+            repeat(constant.bootstrapMethodArgumentCount) { index ->
+                addConstantTypeNames(constant.getBootstrapMethodArgument(index), destination)
+            }
+        }
     }
 }
 

@@ -108,8 +108,8 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         val isJava: Boolean = path.fileName.toString().endsWith(".java")
         val source: String = ProjectTraversal.readSourceLines(root, path).joinToString("\n")
         // .sq 파일은 SQL이라 주석 제거를 SQL 렉서가 맡는다.
-        val code: String = if (isSqlDelight) source else stripComments(source)
-        val masked: String = maskStringContents(code)
+        val code: String = if (isSqlDelight) source else stripComments(source, templates = !isJava)
+        val masked: String = maskStringContents(code, templates = !isJava && !isSqlDelight)
         val room = ROOM_GATE.containsMatchIn(masked)
         val jpa = JPA_GATE.containsMatchIn(masked)
         val entityManager = ENTITY_MANAGER_GATE.containsMatchIn(masked)

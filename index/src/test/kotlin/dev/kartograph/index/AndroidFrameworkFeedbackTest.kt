@@ -26,7 +26,7 @@ import org.junit.jupiter.api.io.TempDir
 
 class AndroidFrameworkFeedbackTest {
     @Test
-    fun `private mapper constant retains callback closure independently of inflation call`(@TempDir root: Path) {
+    fun `data binding mapper retains callback closure independently of inflation call and layout constants`(@TempDir root: Path) {
         val dependency = compile(root, "dependency", mapOf(
             "android/view/View" to "public class View {}",
             "androidx/databinding/ViewDataBinding" to "public abstract class ViewDataBinding { protected abstract void executeBindings(); }",
@@ -45,8 +45,9 @@ class AndroidFrameworkFeedbackTest {
         val reached = ReachabilityAnalyzer.analyze(graph, retention)
         val binding = JvmNodeId.classId("fixture/ScreenBindingImpl")
         val mapper = JvmNodeId.classId("fixture/AppMapper")
-        assertTrue(retention.any { it.nodeId == mapper && it.reason == RetentionReason.INLINE_CONSTANT })
-        assertEquals(listOf(mapper, JvmNodeId.methodId("fixture/AppMapper", "getDataBinder",
+        // 생성 LAYOUT_* 상수는 private이라 mapper를 보존하지 않는다. DataBindingUtil이 부르는 진입점이라는 사실이 근거다.
+        assertEquals(setOf(RetentionReason.RUNTIME_ENTRY_POINT), retention.filter { it.nodeId == mapper }.mapTo(mutableSetOf()) { it.reason })
+        assertEquals(listOf(JvmNodeId.methodId("fixture/AppMapper", "getDataBinder",
             "(Landroidx/databinding/DataBindingComponent;Landroid/view/View;I)Landroidx/databinding/ViewDataBinding;"), binding),
             reached.pathFromRootTo(binding))
         assertTrue(JvmNodeId.methodId("fixture/Adapters", "used", "()V") in reached.reachableNodeIds)

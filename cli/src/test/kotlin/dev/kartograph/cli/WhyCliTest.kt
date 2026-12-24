@@ -36,7 +36,9 @@ class WhyCliTest {
 
     @Test
     fun `why reports an unreachable class with confidence and limitations`(@TempDir projectRoot: Path) {
-        val execution = execute(*whyArguments(projectRoot, "<manifest />", "KartographCli"))
+        // CLI class root의 class는 launcher `main`이 쓰므로 어느 root에서도 닿지 않는 class로 확인한다.
+        val extraRoot = compileReachablePair(projectRoot)
+        val execution = execute(*whyArguments(projectRoot, "<manifest />", "Helper", "--classes", extraRoot.toString()))
 
         assertEquals(ExitStatus.SUCCESS.code, execution.status)
         assertContains(execution.output, "state\tunreachable")

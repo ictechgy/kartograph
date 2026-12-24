@@ -290,20 +290,17 @@ class KeepRuleScannerTest {
     }
 
     @Test
-    fun `rejects conditional rules instead of keeping their target unconditionally`(@TempDir projectRoot: Path) {
+    fun `rejects a condition without a keep rule at its own line`(@TempDir projectRoot: Path) {
         val rules = projectRoot.resolve("proguard-rules.pro")
-        rules.writeText(
-            """
-                -if class dev.fixture.Condition
-                -keep class dev.fixture.Target
-            """.trimIndent(),
-        )
+        for (following in listOf("", "-dontwarn dev.fixture.**", "-if class dev.fixture.Other")) {
+            rules.writeText("-if class dev.fixture.Condition\n$following")
 
-        val error = assertFailsWith<KeepRuleScanningException> {
-            KeepRuleScanner(projectRoot).scan(listOf(rules))
+            val error = assertFailsWith<KeepRuleScanningException> {
+                KeepRuleScanner(projectRoot).scan(listOf(rules))
+            }
+
+            assertEquals("-if must be followed by a -keep rule at proguard-rules.pro:1", error.message.orEmpty().lines().first())
         }
-
-        assertEquals("conditional keep rules are not supported at proguard-rules.pro:1", error.message)
     }
 
     @Test
@@ -481,11 +478,13 @@ class KeepRuleScannerTest {
                     kind = KeepMemberKind.METHODS,
                     requiredJvmVisibilities = setOf(Visibility.PUBLIC),
                     namePattern = "onEvent",
+                    jvmReturnDescriptor = "V",
                 ),
                 KeepMemberCondition(
                     kind = KeepMemberKind.METHODS,
                     requiredJvmVisibilities = setOf(Visibility.PUBLIC),
                     namePattern = "getName",
+                    jvmParameterDescriptor = "()",
                 ),
                 KeepMemberCondition(
                     kind = KeepMemberKind.CONSTRUCTORS,
@@ -586,6 +585,7 @@ class KeepRuleScannerTest {
                     kind = KeepMemberKind.METHODS,
                     requiredJvmVisibilities = setOf(Visibility.PUBLIC),
                     namePattern = "run",
+                    jvmReturnDescriptor = "V",
                 ),
             ),
             parsedRule.keptMembers,
@@ -632,22 +632,31 @@ class KeepRuleScannerTest {
     }
 
     @Test
-    fun `rejects a plain keep brace on the following line instead of dropping members`(@TempDir projectRoot: Path) {
+    fun `reads a member block that opens on the following line`(@TempDir projectRoot: Path) {
         val rules = projectRoot.resolve("proguard-rules.pro")
-        rules.writeText(
-            """
-                -keep class dev.fixture.Controller
-                {
-                    *;
-                }
-            """.trimIndent(),
-        )
+        for (body in listOf("{\n    *;\n}", "{ *; }", "{ *;\n}", "\n# comment\n\n{\n*;\n}")) {
+            rules.writeText("-keep class dev.fixture.Controller\n$body\n-keep class dev.fixture.Next\n")
 
-        val error = assertFailsWith<KeepRuleScanningException> {
-            KeepRuleScanner(projectRoot).scan(listOf(rules))
+            val parsed = KeepRuleScanner(projectRoot).scan(listOf(rules))
+
+            assertEquals(listOf("dev.fixture.Controller", "dev.fixture.Next"), parsed.map { it.classNamePattern }, body)
+            assertEquals(listOf(true, false), parsed.map { it.keepAllMembers }, body)
+            assertEquals(1, parsed.first().location.line)
         }
+    }
 
-        assertEquals("member block opening must be on the keep rule line at proguard-rules.pro:2", error.message)
+    @Test
+    fun `rejects a member block that does not follow a class rule`(@TempDir projectRoot: Path) {
+        val rules = projectRoot.resolve("proguard-rules.pro")
+        for (body in listOf("{\n*;\n}", "{ *; }")) {
+            rules.writeText("-dontwarn dev.fixture.**\n$body\n")
+
+            val error = assertFailsWith<KeepRuleScanningException> {
+                KeepRuleScanner(projectRoot).scan(listOf(rules))
+            }
+
+            assertEquals("member block opening must be on the keep rule line at proguard-rules.pro:2", error.message)
+        }
     }
 
     @Test

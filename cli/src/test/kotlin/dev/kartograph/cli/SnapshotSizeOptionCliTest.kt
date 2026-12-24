@@ -103,6 +103,8 @@ class SnapshotSizeOptionCliTest {
 
         assertEquals(2, rejected.status)
         assertContains(rejected.error, "${requiredMiB - 1} MiB")
+        // 안내 문구의 상한은 옵션이 실제로 받는 상한과 같아야 한다.
+        assertContains(rejected.error, "increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB},")
         assertEquals(0, accepted.status, accepted.error)
         assertEquals(default.output, accepted.output)
     }

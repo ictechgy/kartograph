@@ -46,6 +46,43 @@ class GitImpactCliTest {
         assertEquals(listOf("Target.java"), GitImpactContext.inspect(project, base, null, true).files)
     }
 
+    @Test fun `index larger than the output limit is read for submodule entries`(@TempDir root: Path) {
+        val project = repository(root)
+        git(project, "commit", "-qm", "base")
+        val head = git(project, "rev-parse", "HEAD").trim()
+        largeIndex(project)
+        assertFalse(GitImpactContext.inspect(project, head, head, false).submodules)
+        // 경로순 마지막 항목이라 앞부분만 읽고 멈추면 놓친다.
+        git(project, "update-index", "--add", "--cacheinfo", "160000,$head,zz/module")
+        assertTrue(GitImpactContext.inspect(project, head, head, false).submodules)
+    }
+
+    @Test fun `restored file is recognized in a base tree larger than the output limit`(@TempDir root: Path) {
+        val project = repository(root)
+        val file = project.resolve("Target.java")
+        Files.writeString(file, "class Target {}\n")
+        git(project, "add", "Target.java")
+        // 작업 트리에 만들지 않은 항목은 변경으로 세지 않게 sparse checkout과 같은 표시를 단다.
+        val paths = largeIndex(project)
+        git(project, "update-index", "--skip-worktree", "--stdin", input = paths)
+        git(project, "commit", "-qm", "base")
+        val base = git(project, "rev-parse", "HEAD").trim()
+        git(project, "rm", "-q", "--cached", "Target.java"); git(project, "commit", "-qm", "delete")
+        assertEquals(emptyList(), GitImpactContext.inspect(project, base, null, true).files)
+        Files.writeString(file, "class Target { int value; }\n")
+        assertEquals(listOf("Target.java"), GitImpactContext.inspect(project, base, null, true).files)
+    }
+
+    @Test fun `oversized selection reports the limit instead of the broken pipe exit code`(@TempDir root: Path) {
+        val project = repository(root)
+        git(project, "commit", "-qm", "base")
+        val base = git(project, "rev-parse", "HEAD").trim()
+        largeIndex(project)
+        git(project, "commit", "-qm", "large")
+        val failure = assertFailsWith<IllegalArgumentException> { GitImpactContext.inspect(project, base, "HEAD", false) }
+        assertEquals("Git impact selection exceeds 4 MiB", failure.message)
+    }
+
     @Test fun `witnessed inputs match while working tree null revision and MCP scope remain explicit`(@TempDir root: Path) {
         val project = repository(root)
         Files.writeString(project.resolve(".gitignore"), "classes/\n.capture/\n")
@@ -216,8 +253,17 @@ class GitImpactCliTest {
         return output
     }
 
-    private fun git(project: Path, vararg arguments: String): String {
+    /** 경로만으로 4 MiB를 넘는 index 항목을 파일 없이 더하고 그 경로를 줄마다 돌려준다. */
+    private fun largeIndex(project: Path): String {
+        val blob = git(project, "hash-object", "-w", ".gitignore").trim()
+        val paths = (0 until 24_000).map { "large/${"d".repeat(180)}/File$it.java" }
+        git(project, "update-index", "--index-info", input = paths.joinToString("") { "100644 $blob\t$it\n" })
+        return paths.joinToString("") { "$it\n" }
+    }
+
+    private fun git(project: Path, vararg arguments: String, input: String = ""): String {
         val process = ProcessBuilder(listOf("git", "-C", project.toString()) + arguments).redirectErrorStream(true).start()
+        process.outputStream.bufferedWriter().use { it.write(input) }
         val output = process.inputStream.bufferedReader().readText()
         assertEquals(0, process.waitFor(), output)
         return output

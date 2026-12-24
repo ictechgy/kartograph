@@ -184,7 +184,7 @@ internal object SnapshotMergeCommand {
         val content = try {
             QuerySnapshotCodec.render(merged.snapshot, compact, limit.maximumBytes)
         } catch (_: QuerySnapshotSizeException) {
-            return failure(error, "merged snapshot exceeds ${limit.maximumMiB} MiB; use --compact or increase --snapshot-max-mib up to 128")
+            return failure(error, "merged snapshot exceeds ${limit.maximumMiB} MiB; use --compact or increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}")
         }
         bindingsOutput?.let { path ->
             val file = Path.of(path).toAbsolutePath()

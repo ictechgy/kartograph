@@ -28,8 +28,8 @@ kartograph impact --git-base HEAD --working-tree --project . \
 `kartograph-change-impact` v1 wrapper의 `graphImpact`는 기존 보고서다. `change`는 실제 resolved commit과
 작업 트리 모드, old/new 경로를 함께 보존한다. rename은 삭제/추가 경로로 선택하며 revision 간 간선을 합치지 않는다.
 staged·unstaged·non-ignored untracked를 작업 트리 모드에 포함한다. 파일 seed는 변경 줄뿐 아니라 해당 파일의
-모든 캡처된 선언을 고르므로 과잉 후보가 있을 수 있다. 지원 경로는 20,000개, Git 출력은 4 MiB, 최종 JSON은 16 MiB로
-제한하며 초과 시 성공한 부분 JSON을 내보내지 않는다. 기존 graph depth/visit/path/page/summary 제한은 `graphImpact`에 남는다.
+모든 캡처된 선언을 고르므로 과잉 후보가 있을 수 있다. 지원 경로는 20,000개, 변경 경로를 담은 Git 출력은 4 MiB, 최종 JSON은 16 MiB로
+제한하며 초과 시 성공한 부분 JSON을 내보내지 않는다. 저장소 전체를 나열하는 index·base tree 목록은 담지 않고 흘려 읽으므로 이 제한을 받지 않는다. 기존 graph depth/visit/path/page/summary 제한은 `graphImpact`에 남는다.
 
 `snapshots`는 실제 파싱한 bytes의 SHA-256·scope·tool version·revision을 담는다. `freshness`는 before/current를
 별도로 rehash하며 필요한 외부 입력은 `--input external/slot=path`, `--base-input external/slot=path`로 전달한다.

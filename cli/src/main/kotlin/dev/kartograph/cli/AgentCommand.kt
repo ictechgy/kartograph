@@ -123,17 +123,24 @@ internal object AgentCommand {
         else compiledQuery(options, requested, output, error)
     }
 
-    fun snapshot(arguments: List<String>, output: PrintStream, error: PrintStream): Int {
+    /** @param beforeCapture 입력 파일을 찾은 뒤 첫 지문을 뜨기 전에 부른다. 그 사이의 편집을 시험이 재현하는 자리다 */
+    fun snapshot(arguments: List<String>, output: PrintStream, error: PrintStream, beforeCapture: () -> Unit = {}): Int {
         // 모듈별 snapshot 병합은 live 입력 capture와 옵션이 달라 별도 명령으로 처리한다.
         if (arguments.firstOrNull() == "merge") return SnapshotMergeCommand.run(arguments.drop(1), output, error)
         if (arguments == listOf("--help") || arguments == listOf("-h")) {
             output.print(SNAPSHOT_HELP)
             return ExitStatus.SUCCESS.code
         }
-        return compiledQuery(arguments, null, output, error)
+        return compiledQuery(arguments, null, output, error, beforeCapture)
     }
 
-    private fun compiledQuery(arguments: List<String>, requested: String?, output: PrintStream, error: PrintStream): Int {
+    private fun compiledQuery(
+        arguments: List<String>,
+        requested: String?,
+        output: PrintStream,
+        error: PrintStream,
+        beforeCapture: () -> Unit = {},
+    ): Int {
         val options = parsePaths(
             arguments,
             setOf(
@@ -194,7 +201,8 @@ internal object AgentCommand {
             val keepMode = options.single("--keep-rule-mode") ?: "strict"
             if (keepMode !in setOf("strict", "lenient")) return usage(error, "--keep-rule-mode must be strict or lenient")
             val keepScanner = KeepRuleScanner(project, options.values("--include-private-members").isNotEmpty(), keepMode == "lenient")
-            val keepRules = keepScanner.scan(options.values("--keep-rules").map { resolveProjectPath(project, it) })
+            val keepRuleFiles = options.values("--keep-rules").map { resolveProjectPath(project, it) }
+            val discoveredRules = keepScanner.scan(keepRuleFiles)
             val generatedRoots = options.values("--generated-classes").map(Path::of)
             val compilerEvidence = options.values("--compiler-evidence").map { resolveProjectPath(project, it) }
             val processorOutputs = ProcessorOutputFiles(project, options.values("--processor-output-config").map { resolveProjectPath(project, it) })
@@ -222,6 +230,8 @@ internal object AgentCommand {
                 }
             }
             fun analyze(scope: dev.kartograph.index.VerifiedCaptureScope?, provenance: dev.kartograph.core.SnapshotProvenance?): Int {
+                // 첫 스캔은 지문 대상을 찾은 것이다. 저장할 그래프에는 지문이 검증하는 구간 안에서 다시 읽은 규칙만 쓴다.
+                val keepRules = if (scope == null) discoveredRules else keepScanner.rescan(keepRuleFiles)
                 val services = options.values("--service-resources").map { resolveProjectPath(project, it) }
                 val indexed = scope?.indexWithObservations(classRoots, classpath, services, generatedRoots, indexCache)
                     ?: ClassFileIndexer().indexWithObservations(classRoots, classpath, services, generatedRoots)
@@ -295,7 +305,7 @@ internal object AgentCommand {
                             compact = options.values("--compact").isNotEmpty(), maximumBytes = selectedLimit.maximumBytes)
                     } catch (_: QuerySnapshotSizeException) {
                         renderNanos = System.nanoTime() - renderStarted
-                        error.println("error: query snapshot exceeds ${selectedLimit.maximumMiB} MiB; use --compact, increase --snapshot-max-mib up to 128, or capture a narrower input scope")
+                        error.println("error: query snapshot exceeds ${selectedLimit.maximumMiB} MiB; use --compact, increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}, or capture a narrower input scope")
                         return ExitStatus.FAILURE.code
                     }
                     renderNanos = System.nanoTime() - renderStarted
@@ -308,6 +318,7 @@ internal object AgentCommand {
                     if (document.status == "found") ExitStatus.SUCCESS.code else ExitStatus.USAGE.code
                 }
             }
+            beforeCapture()
             val status = if (requested == null) dev.kartograph.index.ContentFingerprint.withVerifiedCapture(::capture, indexCache) { scope, before ->
                 analyze(scope, before)
             } else analyze(null, null)

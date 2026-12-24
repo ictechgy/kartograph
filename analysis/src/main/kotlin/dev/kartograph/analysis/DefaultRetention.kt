@@ -34,9 +34,16 @@ public object DefaultRetention {
             addAll(FrameworkAnnotationRetention.find(graph, classHierarchy))
             addAll(GeneratedSiblingRetention.find(graph))
             addAll(AndroidEntryPointRetention.find(graph, classHierarchy))
+            addAll(JvmEntryPoint.find(graph))
             addAll(InlineConstantRetention.find(graph))
         }
-        val runtimeEvidence = RuntimeRetentionExpansion.expand(graph, ExternalBridgeRetention.expand(graph, evidence))
-        return if (includePrivateMembers) PrivateMemberRetention.expand(graph, runtimeEvidence) else runtimeEvidence
+        var retained = RuntimeRetentionExpansion.expand(graph, ExternalBridgeRetention.expand(graph, evidence))
+        while (true) {
+            if (includePrivateMembers) retained = PrivateMemberRetention.expand(graph, retained)
+            // 도달한 class에 달린 상수 근거라 다른 근거가 모두 정해진 뒤 판단한다. 새 owner가 생기면 외부 진입 member도 다시 넓힌다.
+            val scoped = InlineConstantRetention.expandScoped(graph, retained)
+            if (!includePrivateMembers || scoped.size == retained.size) return scoped
+            retained = scoped
+        }
     }
 }

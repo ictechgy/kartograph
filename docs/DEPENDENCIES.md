@@ -44,7 +44,7 @@ processor/runtime scope는 compile 참조만으로 사용을 판정하지 않는
 
 artifact는 class directory, JAR, AAR를 지원한다. AAR의 `classes.jar`와 `libs/*.jar`를 읽고,
 리소스 전용 artifact는 class가 없다는 계수로 남긴다. 내부 JAR는 중앙 디렉터리를 검증하며
-256 MiB를 넘으면 실패한다. multi-release JAR는 기존 규칙대로 base class만 사용한다.
+256 MiB를 넘으면 실패한다. multi-release JAR는 base class만 사용한다.
 같은 component/scope에 여러 artifact가 있으면 합쳐서 판단한다.
 
 ## 발견과 근거

@@ -137,7 +137,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             sourceBlockComment = stripped.inBlockComment
             stripped.code
         }.joinToString("\n")
-        val maskedSourceCode = maskStringContents(sourceCode)
+        val maskedSourceCode = maskStringContents(sourceCode, templates = !isJava)
         val guardedAssignments = mutableSetOf<Int>()
         val ordinaryBodies = mutableSetOf<Int>()
         CONTROL_CONDITION.findAll(maskedSourceCode).forEach { condition ->
@@ -403,7 +403,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             sourceLines.forEach { line ->
                 val stripped = stripComments(line, gateBlockComment)
                 gateBlockComment = stripped.inBlockComment
-                append(maskStringContents(stripped.code)).append('\n')
+                append(maskStringContents(stripped.code, templates = !isJava)).append('\n')
             }
         }
         val hasExpoModuleImport = EXPO_MODULE_GATE.containsMatchIn(gateView)
@@ -452,7 +452,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 }
                 pendingChainedChannel = null
             }
-            val maskedCode = maskStringContents(code)
+            val maskedCode = maskStringContents(code, templates = !isJava)
             CHANNEL_WRITE.findAll(maskedCode).forEach { match ->
                 val qualifier = match.groupValues[1].filterNot(Char::isWhitespace)
                 val offset = lineStarts[zeroBased] + match.range.first
@@ -658,7 +658,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         // JNI 표식은 문자열이 마스킹된 전체 뷰에서 판정한다 — 문자열 안의
         // "System.loadLibrary(...)" 같은 텍스트를 선언으로 오인하지 않고,
         // 여러 줄 `native` 시그니처도 잡기 위함이다.
-        val maskedSource = maskStringContents(strippedSource.toString())
+        val maskedSource = maskStringContents(strippedSource.toString(), templates = !isJava)
         if (JNI_INTEROP_PATTERN.containsMatchIn(maskedSource) ||
             (isJava && JAVA_NATIVE_METHOD_PATTERN.containsMatchIn(maskedSource))
         ) stats.jniInteropSources++

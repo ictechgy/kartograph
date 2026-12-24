@@ -24,3 +24,7 @@
 -keep class dev.kartograph.analysis.AuthoredCallUniverse {
     public dev.kartograph.analysis.AuthoredCallUniverseResult examine(dev.kartograph.core.CodeGraph, dev.kartograph.analysis.AuthoredCallerScope);
 }
+# CLI·plugin은 쓰지 않고 index JAR를 쓰는 소비자가 부르는 공개 의존성 참조 스캔이다.
+-keep class dev.kartograph.index.ExternalReferenceScanner {
+    public java.util.Set scan(java.lang.Iterable);
+}
