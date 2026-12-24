@@ -653,6 +653,7 @@ class RouteCallScannerTest {
             import dev.example.net.Api
             class Other { fun get(path: String) = path }
             val client = Api()
+            val api = Other()
             class Init(api: Api) {
                 init {
                     fun load() = api.get("/in-init")
@@ -662,7 +663,7 @@ class RouteCallScannerTest {
                     fun loadInline() = api.get("/in-initializer")
                     loadInline()
                 }
-                fun plain() = api.get("/undeclared-in-method")
+                fun plain() = api.get("/toplevel-other-in-method")
             }
             class Hidden(client: Other) {
                 init {
@@ -674,17 +675,23 @@ class RouteCallScannerTest {
                     loadInline()
                 }
                 val task = object : Runnable {
-                    override fun run() { fun nested() = client.get("/shadowed-in-anonymous"); nested() }
+                    override fun run() {
+                        fun nested() = client.get("/shadowed-in-anonymous")
+                        nested()
+                    }
                 }
                 fun plain() = client.get("/real-toplevel")
-                fun outer() { fun local() = client.get("/real-toplevel-local"); local() }
+                fun outer() {
+                    fun local() = client.get("/real-toplevel-local")
+                    local()
+                }
             }
             """,
         )
         val document = scan(wrappers)
 
         // 초기화 블록과 속성 초기식의 지역 함수는 생성자 매개변수를 붙잡는다: `Init`에서는 `Api`, `Hidden`에서는 `Other`다. 멤버 함수와 그
-        // 안의 지역 함수에서는 매개변수가 보이지 않아 파일의 `client`(`Api`)다.
+        // 안의 지역 함수에서는 매개변수가 보이지 않아 파일의 `api`(`Other`)와 `client`(`Api`)다.
         assertEquals(
             listOf("/in-init", "/in-initializer", "/real-toplevel", "/real-toplevel-local"),
             document.facts.mapNotNull { it.channel }.sorted(),
@@ -699,7 +706,7 @@ class RouteCallScannerTest {
             """
             package dev.example.feature
             import dev.example.net.call
-            class WithOperator {
+            open class WithOperator {
                 operator fun String.invoke(path: String) = this + path
                 val call = "test"
                 fun load() = call("/shadowed-member-literal")

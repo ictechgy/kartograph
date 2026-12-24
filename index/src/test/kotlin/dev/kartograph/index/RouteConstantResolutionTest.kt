@@ -782,7 +782,7 @@ class RouteConstantResolutionTest {
         write(
             "src/main/java/app/ArgumentThrows.java",
             "package app;\npublic class ArgumentThrows {\n" +
-                "    public String getRoot() throws IllegalStateException, @Maybe(reason = 1) java.io.IOException { return \"https://right.example/\"; }\n}",
+                "    public String getRoot() throws IllegalStateException, java.io.@Maybe(reason = 1) IOException { return \"https://right.example/\"; }\n}",
         )
         write("src/main/java/app/AbstractThrows.java", "package app;\npublic interface AbstractThrows {\n    String getRoot() throws @Maybe Exception;\n}")
         write(
