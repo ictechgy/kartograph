@@ -668,6 +668,75 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a java is-getter declared by the receiver type is a property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val isUrl = \"https://wrong.example/is-url\"\nconst val issue = \"https://wrong.example/issue\"")
+        write(
+            "src/main/java/app/JavaSite.java",
+            "package app;\npublic class JavaSite {\n    public String isUrl() { return \"https://right.example/\"; }\n    public String issue() { return \"x\"; }\n}",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.isUrl
+            import other.issue
+
+            fun JavaSite.alt() { URL(isUrl).openConnection() }
+            fun useWith(site: JavaSite) { with(site) { URL(isUrl).openConnection() } }
+            fun useRun(site: JavaSite) { site.run { URL(isUrl).openConnection() } }
+            fun noReceiver() { URL(isUrl).openConnection() }
+            fun JavaSite.lowercase() { URL(issue).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // Kotlin은 Java의 `isUrl()`을 속성 `isUrl`로 읽는다. 컴파일한 세 호출은 모두 `JavaSite.isUrl()`이다.
+        facts.assertDynamic("alt", "useWith", "useRun")
+        // 수신 객체가 없으면 import한 상수다. `is` 다음이 소문자인 `issue()`는 속성이 아니다.
+        assertEquals(listOf("/is-url", "/issue"), facts.channels("noReceiver", "lowercase"))
+        assertEquals("wrong.example", facts.getValue("noReceiver").route?.authority)
+    }
+
+    @Test
+    fun `a getter call or a nested type getter in a java receiver body is not its property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write("src/main/java/app/Site.java", "package app;\npublic class Site { public String getRoot() { return \"https://right.example/items\"; } }")
+        write("src/main/java/app/Forwarder.java", "package app;\npublic class Forwarder {\n    public String from(Site site) { return site.getRoot(); }\n}")
+        write(
+            "src/main/java/app/Shell.java",
+            "package app;\npublic class Shell {\n    public static class Config { public String getRoot() { return \"https://inner.example/\"; } }\n}",
+        )
+        write(
+            "src/main/java/app/Quiet.java",
+            "package app;\npublic class Quiet {\n    private String getRoot() { return \"x\"; }\n    public static String getROOT() { return \"y\"; }\n" +
+                "    public void getRoot(String value) { }\n}",
+        )
+        write("src/main/java/app/Contract.java", "package app;\npublic interface Contract {\n    String getRoot();\n}")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun Forwarder.forwarder() { URL(root).openConnection() }
+            fun Shell.shell() { URL(root).openConnection() }
+            fun Quiet.quiet() { URL(root).openConnection() }
+            fun Shell.Config.config() { URL(root).openConnection() }
+            fun Contract.contract() { URL(root).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // 메서드 몸체의 `site.getRoot()` 호출, 중첩 타입의 getter, private·static·인자 있는 메서드는 그 타입의 속성 `root`가 아니다.
+        assertEquals(listOf("/user", "/user", "/user"), facts.channels("forwarder", "shell", "quiet"))
+        assertEquals("wrong.example", facts.getValue("forwarder").route?.authority)
+        // getter를 직접 선언한 중첩 타입과 몸체 없이 선언한 인터페이스는 속성을 준다.
+        facts.assertDynamic("config", "contract")
+    }
+
+    @Test
     fun `captured and constructor names shadow a package constant`() {
         write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
         write(

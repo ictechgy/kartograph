@@ -49,6 +49,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     /** 상위 타입 항목 하나를 푼 결과다. [candidates]가 비면 색인에 없고, 둘 이상이면 어느 선언인지 모른다. */
     private class Supertype(val candidates: List<TypeRef>, val mayBeClass: Boolean)
 
+    /** Java 타입 → 그 타입이 직접 선언한 getter 이름이다([javaGetters]). */
+    private val javaGetterNames = HashMap<TypeRef, Set<String>>()
+
     /**
      * 타입 FQN → 다른 파일에서 보이는 선언 전부다(build flavor는 같은 FQN을 여러 번 선언한다). [types]와 달리 이름으로 부를 수 있는 타입만
      * 싣는다. `private` 타입은 선언한 파일 밖에서 보이지 않는다.
@@ -379,10 +382,55 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             return !constant.isPrivate && !file.isPrivate(constant.owners.last()) && (!constant.isPackagePrivate || file.packageName == use.packageName)
         }
 
-        /** Kotlin은 Java의 `getName()`을 속성 `name`으로도 부른다. 약어의 대소문자 규칙(`getURL` → `url`)은 따지지 않고 모두 막는다. */
-        fun hasSyntheticProperty(file: RouteSourceFile, type: RouteTypeDecl): Boolean = file.isJava && !use.isJava && type.bodyStart >= 0 &&
-            Regex("\\bget${Regex.escape(name)}\\s*\\(\\s*\\)", RegexOption.IGNORE_CASE).containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))
+        /**
+         * Kotlin은 Java의 `getName()`을 속성 `name`으로, `isName()`을 속성 `isName`으로도 부른다. [type]이 직접 선언한 getter만
+         * 본다([javaGetters]). 약어의 대소문자 규칙(`getURL` → `url`)은 따지지 않고 모두 막는다.
+         */
+        fun hasSyntheticProperty(file: RouteSourceFile, type: RouteTypeDecl): Boolean = file.isJava && !use.isJava &&
+            javaGetters(file, type).any { getter -> getter.equals("get$name", ignoreCase = true) || getter == name && IS_GETTER.matches(getter) }
     }
+
+    /**
+     * Java [type]이 직접 선언한, Kotlin에서 속성으로 부를 수 있는 메서드 이름들이다 — 인자가 없고 값을 돌려주는 인스턴스 메서드다. 몸체
+     * 바로 아래의 선언만 센다. 메서드 몸체 안의 호출(`return site.getRoot();`)과 중첩 타입의 메서드는 이 타입의 getter가 아니다. 몸체 없는
+     * 선언(`String getRoot();`)도 센다. `private`은 다른 파일에서 보이지 않고 `static`은 속성으로 부르지 못한다.
+     */
+    private fun javaGetters(file: RouteSourceFile, type: RouteTypeDecl): Set<String> = javaGetterNames.getOrPut(TypeRef(file, type)) {
+        if (type.bodyStart < 0) return@getOrPut emptySet()
+        val names = HashSet<String>()
+        val heads = JAVA_GETTER.toPattern().matcher(file.masked).region(type.bodyStart + 1, type.bodyEnd.coerceAtLeast(type.bodyStart + 1))
+        var depth = 0
+        var cursor = type.bodyStart + 1
+        while (heads.find()) {
+            while (cursor < heads.start()) when (file.masked[cursor++]) { '{', '(', '[' -> depth++; '}', ')', ']' -> depth-- }
+            val hidden = JAVA_GETTER_HIDDEN.containsMatchIn(heads.group(1))
+            if (depth == 0 && !hidden && heads.group(2) !in JAVA_NON_TYPES && heads.group(2) != "void") names += heads.group(3)
+        }
+        names
+    }
+
+    /**
+     * [file]의 [offset]에서 쓴 타입 이름 [typeName]의 값을 함수처럼 부를 수 있는지(`value(…)`) 본다. 부를 수 없다고 증명한 때만 거짓이다 —
+     * `invoke`가 없는 Kotlin 기본 타입이거나, 색인에 있는 타입과 그 상위 타입 어디에도 `invoke`가 없을 때다. 색인에 없는 타입(라이브러리,
+     * typealias)과 색인에 없는 상위 타입을 가진 타입은 부를 수 있다고 본다. 프로젝트가 확장 함수 `invoke`를 선언하면 어느 타입이든 부를 수
+     * 있을 수 있다.
+     */
+    fun mayBeInvocable(file: RouteSourceFile, typeName: String, offset: Int): Boolean {
+        if (declaresInvokeExtension) return true
+        val owners = typesNamed(file, typeName.split('.'), offset) ?: return true
+        if (owners.isEmpty()) return typeName.removePrefix("kotlin.") !in VALUE_TYPES
+        val visited = HashSet<TypeRef>()
+        fun declares(ref: TypeRef): Boolean {
+            if (!visited.add(ref)) return false
+            val (owner, type) = ref
+            if (type.bodyStart >= 0 && INVOKE.containsMatchIn(owner.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))) return true
+            return supertypes(ref).any { supertype -> supertype.candidates.isEmpty() || supertype.candidates.any(::declares) }
+        }
+        return owners.any(::declares)
+    }
+
+    /** 프로젝트의 Kotlin 소스가 확장 함수 `invoke`(`operator fun String.invoke(…)`)를 선언하는지다. */
+    private val declaresInvokeExtension: Boolean by lazy { files.any { !it.isJava && INVOKE_EXTENSION.containsMatchIn(it.masked) } }
 
     /** [ref]의 상위 타입들이다. 이름은 선언 위치에서 푼다. */
     private fun supertypes(ref: TypeRef): List<Supertype> {
@@ -644,6 +692,28 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         private val JAVA_FIELD = Regex(
             "(?m)(?:^|(?<=[;{}]))[ \\t]*((?:@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?\\s+)*)((?:(?:public|protected|private|static|final|volatile|transient)\\s+)*)" +
                 "([A-Za-z_][\\w.]*(?:<[^;=(){}]*>)?(?:\\[\\])*)\\s+([A-Za-z_]\\w*)\\s*(=(?!=)|;)",
+        )
+
+        /**
+         * Java의 인자 없는 메서드 선언 머리다: (수식어와 어노테이션)(반환 타입) (이름)`()` 뒤에 몸체나 `;`가 온다. 호출식
+         * `site.getRoot()`는 이름 앞에 타입이 없어 맞지 않는다.
+         */
+        private val JAVA_GETTER = Regex(
+            "(?<![\\w.])((?:(?:public|protected|private|static|final|abstract|default|synchronized|native|strictfp)\\s+|@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?\\s+)*)" +
+                "([A-Za-z_][\\w.]*(?:<[^;{}()=]*>)?(?:\\s*\\[\\s*])*)\\s+([A-Za-z_]\\w*)\\s*\\(\\s*\\)\\s*(?:throws\\s+[\\w.,\\s]+)?(?=[{;])",
+        )
+        private val JAVA_GETTER_HIDDEN = Regex("\\b(?:private|static)\\b")
+
+        /** Kotlin이 속성 `isName`으로 부르는 Java getter 이름이다. `is` 다음 글자가 소문자면(`issue`) 아니다. */
+        private val IS_GETTER = Regex("is[^a-z].*")
+        private val INVOKE = Regex("\\binvoke\\b")
+        private val INVOKE_EXTENSION = Regex("\\bfun\\b[^(){}=\\n]*\\.\\s*invoke\\s*\\(")
+
+        /** `invoke`가 없는 Kotlin 기본 타입이다. 이 타입의 값은 함수처럼 부를 수 없다. */
+        private val VALUE_TYPES = setOf(
+            "String", "CharSequence", "Int", "Long", "Short", "Byte", "Boolean", "Char", "Double", "Float", "Number", "Unit", "Any", "UInt", "ULong",
+            "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap", "Collection", "Iterable", "Sequence", "Array", "Pair", "Triple",
+            "IntArray", "LongArray", "ByteArray", "BooleanArray", "CharArray", "DoubleArray", "FloatArray", "ShortArray",
         )
 
         private val KOTLIN_DECLARATOR = Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)")
