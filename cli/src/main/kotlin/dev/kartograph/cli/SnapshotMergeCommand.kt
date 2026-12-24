@@ -99,7 +99,8 @@ internal object SnapshotMergeCommand {
         val indexed = index(members)
         val memberSources = members.map { member -> member to sources(member) }
         val sources = memberSources.flatMap { it.second }.distinct()
-        val paths = if (includePaths) SourcePathIndex.resolve(indexed.graph, project, sources, capturedPaths(memberSources)) else null
+        // 정점은 그 class를 내놓은 구성원의 소스 안에서만 파일을 찾는다. 합친 소스에서 찾으면 소스 없는 구성원의 정점에 다른 모듈의 파일이 붙는다.
+        val paths = if (includePaths) SourcePathIndex.resolveByMember(indexed.graph, project, memberSources.map { it.second }, owners(members)) else null
         // 일반 capture와 같은 순서다. 확정된 파일에서 선언 좌표를 보강한 뒤 경로를 project 기준으로 옮긴다.
         val graph = paths?.let { resolution ->
             relocate(SourceDeclarationLocations.enrich(indexed.graph, project, resolution.byNodeId, fillMissingLines = false), resolution.byNodeId)
@@ -199,34 +200,15 @@ internal object SnapshotMergeCommand {
     }
 
     /**
-     * 구성원 capture가 `--include-paths`로 이미 확정한 정점별 소스 파일이다. 그 구성원의 검증된 소스([sources]) 안에 실제로
-     * 있는 파일만 남긴다. 합친 소스에서 같은 package·같은 이름의 파일이 여러 모듈에 있을 때 [SourcePathIndex.resolve]가 이
-     * 파일로 좁힌다. class root처럼 앞선 구성원이 이긴다.
+     * 합친 그래프의 정점마다 그 class를 내놓은 구성원의 순번이다. 구성원 그래프에 stub이 아닌 정점으로 있는 첫 구성원이고, [index]가
+     * 중복 class를 앞선 class root에서 읽는 것과 같은 순서다. classpath에서만 본 class(stub)는 그 구성원의 것이 아니다.
      */
-    private fun capturedPaths(memberSources: List<Pair<AggregateMember, List<Path>>>): Map<NodeId, Path> {
-        val captured = mutableMapOf<NodeId, Path>()
-        memberSources.forEach { (member, files) ->
-            if (files.isEmpty()) return@forEach
-            val verified = files.toSet()
-            // 정점마다 파일 시스템을 다시 묻지 않도록 구성원 문서의 경로 문자열별로 한 번만 실제 경로를 구한다.
-            val located = mutableMapOf<String, Path?>()
-            member.snapshot.graph.nodes.values.forEach { node ->
-                val path = node.location?.path ?: return@forEach
-                if (NodeAttribute.EXTERNAL_STUB in node.attributes || node.id in captured) return@forEach
-                located.getOrPut(path) {
-                    try {
-                        member.directory.resolve(path).normalize().takeIf { Files.isRegularFile(it) }?.toRealPath()?.takeIf(verified::contains)
-                    } catch (_: InvalidPathException) {
-                        // 구성원 문서의 경로 문자열이 이 OS의 경로가 아니다. 확정에 쓰지 않는다.
-                        null
-                    } catch (_: java.io.IOException) {
-                        // 그 사이 파일이 사라졌거나 읽을 수 없다. 전후 provenance 검증이 stale로 알린다.
-                        null
-                    }
-                }?.let { file -> captured[node.id] = file }
-            }
+    private fun owners(members: List<AggregateMember>): Map<NodeId, Int> {
+        val owners = HashMap<NodeId, Int>()
+        members.forEachIndexed { index, member ->
+            member.snapshot.graph.nodes.values.forEach { node -> if (NodeAttribute.EXTERNAL_STUB !in node.attributes) owners.putIfAbsent(node.id, index) }
         }
-        return captured
+        return owners
     }
 
     private fun relocate(graph: CodeGraph, paths: Map<NodeId, String>): CodeGraph = CodeGraph(graph.nodes.values.map { node ->

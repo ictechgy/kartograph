@@ -314,9 +314,13 @@ class SnapshotMergeCliTest {
             "--classpath", libClasses.toString(), "--scope", ":app:jvm", "--source-root", "src", "--include-paths"))
         val slot = QuerySnapshotCodec.parse(Files.readString(app)).provenance!!.inputs.single { it.role == "classpath" }.path
         Files.writeString(bindings, ExternalInputBindingsCodec.render(mapOf(slot to libClasses.toString())))
-        fun merge(): Outcome = run("snapshot", "merge", "--project", root.toString(), "--include-paths",
-            "--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString(),
-            "--module", "lib", "--graph-file", lib.toString(), "--input-bindings-output", mergedBindings.toString())
+        fun merge(libFirst: Boolean = false): Outcome {
+            val appMember = listOf("--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString())
+            val libMember = listOf("--module", "lib", "--graph-file", lib.toString())
+            val members = if (libFirst) libMember + appMember else appMember + libMember
+            return run("snapshot", "merge", "--project", root.toString(), "--include-paths", *members.toTypedArray(),
+                "--input-bindings-output", mergedBindings.toString())
+        }
         fun paths(snapshot: QuerySnapshot): Map<NodeId, String> = snapshot.graph.nodes.values
             .filter { NodeAttribute.EXTERNAL_STUB !in it.attributes }.mapNotNull { node -> node.location?.let { node.id to it.path } }.toMap()
         fun usrs(file: Path): List<String?> {
@@ -368,6 +372,15 @@ class SnapshotMergeCliTest {
         assertContains(partialSnapshot.limitations.single { it.startsWith("aggregate-member-sources-missing:") }, ":lib:jvm")
         assertEquals("Outer.java", paths(partialSnapshot).getValue(NodeId("class:lib/Outer")))
         assertEquals("app/src/app/Client.java", paths(partialSnapshot).getValue(NodeId("method:app/Client#load()V")))
+        // 소스가 없는 lib의 정점에 app의 같은 package·같은 이름 파일을 붙이지 않는다. 구성원 순서를 바꿔도 같다.
+        listOf(partialSnapshot, merge(libFirst = true).also { assertEquals(0, it.first, it.second) }.let { QuerySnapshotCodec.parse(it.stdout) }).forEach { result ->
+            val libNames = paths(result).filterKeys { "shared/LibNames" in it.value }
+            assertTrue(libNames.size >= 2 && NodeId("class:shared/LibNames") in libNames, libNames.toString())
+            assertEquals(setOf("Names.java"), libNames.values.toSet(), libNames.toString())
+            val appNames = paths(result).filterKeys { "shared/AppNames" in it.value }
+            assertEquals(setOf("app/src/shared/Names.java"), appNames.values.toSet(), appNames.toString())
+            assertContains(result.limitations.single { it.startsWith("aggregate-member-sources-missing:") }, ":lib:jvm")
+        }
     }
 
     /** `core` 라이브러리와 이를 호출하는 `app` 모듈을 각자 캡처한 두 snapshot이다. */
