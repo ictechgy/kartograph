@@ -816,18 +816,26 @@ internal class RouteSourceFile(
         val before = skipWhitespaceBack(start - 1)
         if (before < 0 || before == start - 1 || !Character.isJavaIdentifierPart(masked[before])) return false
         val word = wordEndingAt(before)
-        if (word in TYPE_PREFIX_WORDS) return false
-        var name = before - word.length
-        while (name >= 0 && (Character.isJavaIdentifierPart(masked[name]) || masked[name] == '.')) name--
-        return masked.getOrNull(name) != '@'
+        return word !in TYPE_PREFIX_WORDS && !isAnnotationName(before)
     }
 
     /** [open]의 `(`가 어노테이션의 인자 목록을 여는지 본다 — 앞이 `@`로 시작하는 이름이다(`@Tag(`, `@pkg.Tag (`, `@Tag /* 주석 */ (`). */
-    private fun isAnnotationArguments(open: Int): Boolean {
-        val end = skipWhitespaceBack(open - 1)
-        var name = end
-        while (name >= 0 && (Character.isJavaIdentifierPart(masked[name]) || masked[name] == '.')) name--
-        return name < end && masked.getOrNull(name) == '@'
+    private fun isAnnotationArguments(open: Int): Boolean = isAnnotationName(skipWhitespaceBack(open - 1))
+
+    /**
+     * [end]에서 끝나는 이름이 `@`로 시작하는 어노테이션 이름인지 본다. 한정한 이름은 점 양쪽에 공백이나 주석을 둘 수 있다(`@app. Tag`,
+     * `@app .Tag`, `@app. /* 주석 */ Tag`). 점 없이 이어진 이름은 다른 낱말이다(`scale out`).
+     */
+    private fun isAnnotationName(end: Int): Boolean {
+        var index = end
+        while (index >= 0 && Character.isJavaIdentifierPart(masked[index])) {
+            index -= wordEndingAt(index).length
+            if (masked.getOrNull(index) == '@') return true
+            index = skipWhitespaceBack(index)
+            if (masked.getOrNull(index) != '.') return false
+            index = skipWhitespaceBack(index - 1)
+        }
+        return false
     }
 
     /** [from]에서 거꾸로 공백(주석은 [masked]에서 공백이다)을 건너뛴 첫 위치다. 처음까지 공백이면 -1이다. */
@@ -1087,15 +1095,40 @@ internal class RouteSourceFile(
         val open = functionParameterListOpen(match.range.last + 1) ?: return null
         // `fun interface`처럼 함수 머리가 아닌 `fun`은 이름과 `(` 사이 모양으로 걸러낸다.
         val header = masked.substring(match.range.last + 1, open)
-        if (!FUN_HEADER.matches(header)) return null
+        if (!FUN_HEADER.matches(headerShape(header))) return null
         val name = FUN_NAME_TAIL.find(header.trimEnd())?.value ?: return null
         val close = parameterEnd(open).takeIf { it > open } ?: return null
         val parameters = callArguments(this, open, close).mapNotNull(::kotlinParameter)
         val (bodyStart, end) = kotlinBody(close + 1, local)
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
+        // 수신 타입이 함수 타입인 확장 함수(`fun (() -> String).invoke(…)`)는 읽지 않는다 — 함수 타입이 아닌 값을 받지 않는다.
+        if (isExtension && isFunctionType(receiver.removeSuffix(".").trim().let { it.substring(typeParametersEnd(it)) })) return null
         val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null
         return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension, receiverType?.first, receiverType?.second.orEmpty())
+    }
+
+    /**
+     * 함수 머리에서 수신 타입의 꺾쇠와 괄호 안을 비운 모양이다(` Map<String, () -> String>.invoke` → ` Map<>.invoke`). 그 안은 타입
+     * 표기라 화살표, 탭, 줄바꿈, 매개변수 이름이 올 수 있어 [FUN_HEADER]로 보지 않는다. 맨 앞의 타입 매개변수 목록은 그대로 둔다.
+     */
+    private fun headerShape(header: String): String {
+        val start = typeParametersEnd(header)
+        val shape = StringBuilder(header.substring(0, start))
+        var depth = 0
+        for (index in start until header.length) {
+            val character = header[index]
+            if (character == ')' || character == '>' && header.getOrNull(index - 1) != '-') depth--
+            if (depth <= 0) shape.append(character)
+            if (character == '<' || character == '(') depth++
+        }
+        return shape.toString()
+    }
+
+    /** [header]가 타입 매개변수 목록(`<T>`)으로 시작하면 그 목록 바로 뒤의 위치다. 아니면 0이다. */
+    private fun typeParametersEnd(header: String): Int {
+        val open = header.indexOfFirst { !it.isWhitespace() }
+        return if (open >= 0 && header[open] == '<') angleEnd(header, open) + 1 else 0
     }
 
     /**
@@ -1338,9 +1371,10 @@ internal class RouteSourceFile(
 
         /**
          * `fun`과 매개변수 목록 사이의 머리다: (타입 매개변수) (수신 타입`.`) 이름. 수신 타입의 타입 인자는 별표(`Comparable<*>`)도 되고,
-         * 수신 타입이나 그 타입 인자는 괄호로 묶을 수 있다(`(String).invoke`, `List<(String)>.invoke`). 함수 타입은 받지 않는다.
+         * 수신 타입이나 그 타입 인자는 괄호로 묶을 수 있다(`(String).invoke`, `List<(String)>.invoke`). 수신 타입의 꺾쇠와 괄호 안은 비운
+         * 모양([headerShape])으로 본다.
          */
-        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:(?:$NAME_HEAD|\\()(?:$NAME_PART|[.<>?,*() ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
+        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:(?:$NAME_HEAD|\\()(?:$NAME_PART|[.<>?,*()\\s])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
         val FUN_NAME_TAIL = Regex("$NAME_HEAD$NAME_PART*$")
         val LINE_CONTINUATION_WORD = Regex("(?:else|as|catch|finally)\\b")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")
@@ -1539,6 +1573,12 @@ internal fun withoutTypeParentheses(text: String): String {
     }
     return type
 }
+
+/**
+ * 타입 표기 [text]가 함수 타입인지 본다(`(Int) -> String`, `Site.() -> Unit`, `((Int) -> String)?`). 타입 인자에만 함수 타입이 있는
+ * 표기는 아니다(`(Map<Int, () -> String>)`).
+ */
+internal fun isFunctionType(text: String): Boolean = withoutTypeParentheses(text).let { it.startsWith('(') || hasOuterArrow(it) }
 
 /** [type]의 꺾쇠와 괄호 밖에 화살표(`->`)가 있는지 본다. 있으면 [type] 자신이 함수 타입이다. */
 private fun hasOuterArrow(type: String): Boolean {

@@ -308,7 +308,8 @@ class RetrofitBaseUrlTest {
     @Test
     fun `type arguments over several lines, after a space or holding a function type end a local function`() {
         val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi") +
-            listOf("GroupApi", "ReceiverApi", "SpacedApi", "CommentedApi", "TextApi")
+            listOf("GroupApi", "ReceiverApi", "SpacedApi", "CommentedApi", "TextApi") +
+            listOf("DotSpaceApi", "SpaceDotApi", "DotCommentApi", "DotLineApi", "DotArgumentsApi")
         names.forEach { name ->
             write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
         }
@@ -425,6 +426,42 @@ class RetrofitBaseUrlTest {
                 return Retrofit.Builder().baseUrl("https://second.text.example/").build()
             }
             fun textApi(flag: Boolean, value: Any) = textProvider(flag, value).create(TextApi::class.java)
+
+            fun dotSpaceProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotspace.example/").build()
+                fun helper() = value as List<@dev.example.di. Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotspace.example/").build()
+            }
+            fun dotSpaceApi(flag: Boolean, value: Any) = dotSpaceProvider(flag, value).create(DotSpaceApi::class.java)
+
+            fun spaceDotProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.spacedot.example/").build()
+                fun helper() = value as List<@dev.example.di .Tag String>
+                return Retrofit.Builder().baseUrl("https://second.spacedot.example/").build()
+            }
+            fun spaceDotApi(flag: Boolean, value: Any) = spaceDotProvider(flag, value).create(SpaceDotApi::class.java)
+
+            fun dotCommentProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotcomment.example/").build()
+                fun helper() = value as List<@dev.example.di. /* keep */ Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotcomment.example/").build()
+            }
+            fun dotCommentApi(flag: Boolean, value: Any) = dotCommentProvider(flag, value).create(DotCommentApi::class.java)
+
+            fun dotLineProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotline.example/").build()
+                fun helper() = value as List<@dev.example.di.
+                    Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotline.example/").build()
+            }
+            fun dotLineApi(flag: Boolean, value: Any) = dotLineProvider(flag, value).create(DotLineApi::class.java)
+
+            fun dotArgumentsProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotarguments.example/").build()
+                fun helper() = value as List<@dev.example.di. Rank(1) String>
+                return Retrofit.Builder().baseUrl("https://second.dotarguments.example/").build()
+            }
+            fun dotArgumentsApi(flag: Boolean, value: Any) = dotArgumentsProvider(flag, value).create(DotArgumentsApi::class.java)
             """,
         )
         val document = scan()
@@ -444,6 +481,10 @@ class RetrofitBaseUrlTest {
         assertEquals(listOf("root call.example /status"), hosts("call"))
         // 타입 하나를 묶은 괄호와, 이름 뒤에 공백이나 주석을 둔 어노테이션의 인자도 타입 인자 안의 표기다.
         listOf("group", "receiver", "spaced", "commented", "text").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
+        // 한정한 어노테이션 이름의 점 양쪽에 공백, 주석, 줄바꿈이 있어도(`@dev.example.di. Tag`) 어노테이션이다. 중위 호출이 아니다.
+        listOf("dotspace", "spacedot", "dotcomment", "dotline", "dotarguments").forEach { name ->
             assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
         }
         assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())

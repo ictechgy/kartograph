@@ -291,7 +291,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
      * `Function1.invoke`를 래퍼 호출로 낸다.
      */
     fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, call: InvokeCall): Boolean {
-        member.type?.let { type -> return "->" in type || declarations.mayBeInvocable(file, type, member.offset, call) }
+        member.type?.let { type -> return isFunctionType(type) || declarations.mayBeInvocable(file, type, member.offset, call) }
         val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
         val typeName = kotlinLiteralTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
         return declarations.mayBeInvocable(file, typeName, member.offset, call)
