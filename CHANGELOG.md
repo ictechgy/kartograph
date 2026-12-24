@@ -198,6 +198,9 @@
   CLI 출력, semantic 전체 graph 바이트와 raw payload는 다시 두 arm의 완전 동일 비교만으로 판정한다. #223 검토 중 78153c3 대비 차이를
   arm별 고정값으로만 허용하던 임시 구조 delta(`contractDelta`, `structural-delta-unpinned`·`structural-delta-stale`)와 그 테스트는
   33f8ce1·78153c3 이동 때와 같이 제거했다. 검증 전용이며 제품 동작은 바뀌지 않는다.
+- 고정 입력 index-cost 진단이 위 한계 문구 변경(`graph` stderr, `dead` stdout)만 규칙으로 허용한다. 그 문구를 걷어 낸 바이트가 baseline과
+  같고 원인별 집계의 합이 맞아야 통과하며, profile 계수·semantic graph·raw payload는 계속 완전 동일 비교다. baseline을 이 변경의 병합
+  commit으로 옮길 때 제거한다. 검증 전용이며 제품 동작은 바뀌지 않는다.
 - 0.26.0 CHANGELOG 절의 하위 제목을 Keep a Changelog 형식으로 정리했다(중복 `### Added` 병합, 제목 없던 항목을 `### Changed`로).
   README의 MCP 도구 목록에 `change_impact`를 더했다.
 - test 전용 도달 판정 정책을 analysis의 `TestOnlyReachability`로 옮겼다(cli는 입력 조립만, 동작 동일).

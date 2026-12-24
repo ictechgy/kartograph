@@ -855,6 +855,51 @@ def successful_pair(left, right):
     return left["exit"] == 0 and right["exit"] == 0 and equivalent(left, right)
 
 
+# 그래프 한계 안내를 고친 변경은 고정 baseline c7c1049 대비 아래 문구만 의도적으로 바꾼다. `graph` stderr에는
+# dispatch-candidates-included 한 줄이 늘고 over-limit 줄에 옵션 안내가 붙으며, `dead` stdout의 unavailable-source-paths에는
+# 원인별 집계가 들어간다. 후보 출력에서 이 문구만 정확히 한 번씩 걷어 낸 바이트가 baseline과 같아야 하고, 집계의 합은
+# 전체 수와 같아야 한다. 이전 구조 delta와 달리 해시를 고정하지 않으므로 입력 class가 바뀌어도 낡지 않는다. profile 계수,
+# semantic graph, raw payload는 계속 완전 동일 비교다. BASELINE을 이 변경의 병합 commit으로 옮기면 비활성화되며, 그때 이 절과
+# 테스트를 함께 지운다.
+LIMITATION_DELTA_BASELINE = "c7c10492e956b43806e1835f3cca462fd88ef254"
+LIMITATION_DELTA_BYTES = 64 * 1024
+_GRAPH_LIMITATION_DELTA = ("stderr", (
+    (re.compile(rb"^limitation: dispatch-candidates-included: [1-9][0-9]* edge\(s\) are possible dispatch targets, not observed "
+                rb"calls \(kind dispatchCandidate in NDJSON/CSV, origin dispatchModel in JSON\); omit them with "
+                rb"--exclude-origin dispatchModel, or excludeOrigins in Gradle\n", re.MULTILINE), b""),
+    (re.compile(rb"(?<=all candidates for those calls were omitted) \(raise --dispatch-candidate-limit, or "
+                rb"dispatchCandidateLimit in Gradle, to include them\)(?=\n)"), b""),
+))
+_DEAD_LIMITATION_DELTA = ("stdout", (
+    (re.compile(rb"(unavailable-source-paths: (?P<total>[0-9]+) located node\(s\) have no package-compatible source file) "
+                rb"\((?P<synthesized>[0-9]+) marked compiler-generated, (?P<other>[0-9]+) with a same-named source file only in "
+                rb"another package, (?P<absent>[0-9]+) with no source file of that name\)"), rb"\1"),
+))
+LIMITATION_DELTAS = {"graph": _GRAPH_LIMITATION_DELTA, "dead": _DEAD_LIMITATION_DELTA, "dead_private": _DEAD_LIMITATION_DELTA}
+
+
+def accepted_limitation_delta(command, left, right):
+    """두 arm의 차이가 의도한 한계 문구뿐일 때만 참이다."""
+    if (BASELINE != LIMITATION_DELTA_BASELINE or command not in LIMITATION_DELTAS
+            or left["exit"] != 0 or right["exit"] != 0):
+        return False
+    stream, rules = LIMITATION_DELTAS[command]
+    other = "stdout" if stream == "stderr" else "stderr"
+    if (not output_equal(left[other], right[other])
+            or max(len(left[stream]), len(right[stream])) > LIMITATION_DELTA_BYTES):
+        return False
+    candidate = b"".join(output_chunks(right[stream]))
+    for pattern, replacement in rules:
+        matches = list(pattern.finditer(candidate))
+        if len(matches) != 1:
+            return False
+        counts = {key: int(value) for key, value in matches[0].groupdict().items()}
+        if counts and counts.pop("total") != sum(counts.values()):
+            return False
+        candidate = pattern.sub(replacement, candidate)
+    return candidate == b"".join(output_chunks(left[stream]))
+
+
 def source_identity(repo, ref, env):
     result = successful(["git", "rev-parse", "--verify", ref + "^{commit}"], repo, env)
     commit = result["stdout"].decode("ascii").strip()
@@ -1142,12 +1187,14 @@ def paired_cli(commands, project, env, located_nodes, report, raw):
                 report["cliLoad"].append({"command": name, "sample": sample, "arm": arm,
                                           "before": before, "after": after})
             left, right = results["baseline"], results["candidate"]
-            accepted = successful_pair(left, right)
+            exact = successful_pair(left, right)
+            limitation_delta = not exact and accepted_limitation_delta(name, left, right)
+            accepted = exact or limitation_delta
             all_accepted = all_accepted and accepted
             report["cli"].append({"command": name, "sample": sample, "order": list(order),
                                   "exactEqual": equivalent(left, right),
-                                  "expectedContractDelta": False, "contractAccepted": accepted,
-                                  "comparisonScope": "exact-byte-comparison",
+                                  "expectedContractDelta": limitation_delta, "contractAccepted": accepted,
+                                  "comparisonScope": "limitation-text-delta" if limitation_delta else "exact-byte-comparison",
                                   "raw": retained, **{arm: summary(result) for arm, result in results.items()}})
     report["cliTiming"] = {
         "scope": "three-paired-fresh-processes-per-command; no-performance-pass-or-budget-change",

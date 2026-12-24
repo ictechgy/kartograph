@@ -315,6 +315,46 @@ class IndexCostTest(unittest.TestCase):
             self.assertTrue(all(not row["contractAccepted"] and not row["expectedContractDelta"]
                                 for row in report["cli"] if row["command"] in ("dead", "dead_private")))
 
+    def test_only_the_intended_limitation_text_may_differ_from_the_baseline(self):
+        included = (b"limitation: dispatch-candidates-included: 7 edge(s) are possible dispatch targets, not observed calls "
+                    b"(kind dispatchCandidate in NDJSON/CSV, origin dispatchModel in JSON); omit them with "
+                    b"--exclude-origin dispatchModel, or excludeOrigins in Gradle\n")
+        over = (b"limitation: dispatch-candidates-over-limit: 3 call site(s) exceeded 256 distinct targets; "
+                b"all candidates for those calls were omitted")
+        advice = b" (raise --dispatch-candidate-limit, or dispatchCandidateLimit in Gradle, to include them)"
+        path = b"limitation\tEXTERNAL_RETENTIONS\tunavailable-source-paths: 9 located node(s) have no package-compatible source file"
+        parts = b" (4 marked compiler-generated, 2 with a same-named source file only in another package, 3 with no source file of that name)"
+        tail = b"; generated, external or omitted sources may be absent\nlimitation\tOTHER\tx\n"
+
+        def result(stdout=b"", stderr=b"", code=0):
+            return {"exit": code, "stdout": stdout, "stderr": stderr}
+
+        graph = result(b"digraph {}\n", over + b"\n")
+        dead = result(b"No findings\n" + path + tail)
+        self.assertTrue(probe.accepted_limitation_delta("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n")))
+        for command in ("dead", "dead_private"):
+            self.assertTrue(probe.accepted_limitation_delta(command, dead, result(b"No findings\n" + path + parts + tail)))
+        rejected = [
+            ("graph", graph, result(b"digraph { x }\n", included + over + advice + b"\n")),
+            ("graph", graph, result(b"digraph {}\n", included + included + over + advice + b"\n")),
+            ("graph", graph, result(b"digraph {}\n", included + over + advice + b"\nextra\n")),
+            ("graph", graph, result(b"digraph {}\n", included.replace(b"7", b"0") + over + advice + b"\n")),
+            ("graph", graph, result(b"digraph {}\n", over + advice + b"\n")),
+            ("graph", graph, result(b"digraph {}\n", included + over.replace(b"3", b"4") + advice + b"\n")),
+            ("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n", 2)),
+            # 세 원인의 합이 전체와 다르면 집계가 틀린 것이다.
+            ("dead", dead, result(b"No findings\n" + path + parts.replace(b"(4", b"(5") + tail)),
+            ("dead", dead, result(b"finding\n" + path + parts + tail)),
+            ("dead", dead, result(b"No findings\n" + path + parts + tail, b"warning\n")),
+            ("metrics", dead, result(b"No findings\n" + path + parts + tail)),
+        ]
+        for index, (command, left, right) in enumerate(rejected):
+            with self.subTest(index=index):
+                self.assertFalse(probe.accepted_limitation_delta(command, left, right))
+        # baseline이 옮겨지면 예외는 저절로 꺼진다.
+        with mock.patch.object(probe, "BASELINE", "0" * 40):
+            self.assertFalse(probe.accepted_limitation_delta("graph", graph, result(b"digraph {}\n", included + over + advice + b"\n")))
+
     def test_alternation_is_three_samples_per_profile_and_arm(self):
         rows = probe.schedule()
         self.assertEqual(18, len(rows))
