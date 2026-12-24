@@ -46,7 +46,8 @@
   `MutableList<List<Number>>`의 확장 함수는 `MutableList<List<Int>>` 값을 받지 않고, `MutableList<Comparable<Number>>`의 확장 함수는
   `MutableList<Comparable<Int>>` 값을 받지 않는다. 타입 표기를 묶은 괄호(`List<(Int)>`, `(List<Int>)?`)는 값의 타입과 확장 함수의 수신
   타입(`fun (String).invoke(…)`, `fun List<(String)>.invoke(…)`) 어느 쪽에서든 벗기고 읽고, 묶은 타입의 타입 인자가 함수
-  타입이어도(`(Map<Int, () -> String>)`) 같다. 이 비교는 Kotlin 표준 타입의 타입 인자가
+  타입이어도(`(Map<Int, () -> String>)`) 같다 — 매개변수든 속성이든, 수신 타입의 타입 인자든
+  (`fun Map<String, () -> String>.invoke(…)`, 그 안의 탭과 줄바꿈 포함) 같다. 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
@@ -57,7 +58,8 @@
   함수, 메서드 몸체의 `fn.invoke()` 호출은 값을 부를 수 있게 하지 않는다. 인자 수를 셀 때 타입 인자의 쉼표
   (`mapOf<String, Int>(…)`, `options: Map<String, Int>`)는 인자를 가르지 않는다. 함수 호출과 견주는 `a < min(), b > 2`는 타입 인자가
   아니라 인자 둘이고, 곱셈(`a < (b * scale), b > 2`)이나 멤버 호출 `out`(`a < scale.out(), b > 2`), 중위 호출(`a < scale out b, b > 2`,
-  `a < scale shl b, b > 2`)이 있어도 같다. 타입 하나를 묶은
+  `a < scale shl b, b > 2`)이 있어도 같다. 한정한 타입 어노테이션 이름은 점 양쪽에 공백이나 주석을 두어도(`@app. Tag Int`)
+  어노테이션이다. 타입 하나를 묶은
   괄호(`mapOf<String, (Int)>(…)`)와 한 자리를 혼자 차지한 별표(`Map<String, *>`)는 타입 인자다. 색인에 없는 타입은 Kotlin 표준 타입만 부를 수 없다고
   본다. 래퍼와 같은 패키지의 함수 안에 쓴 같은 이름의 지역 타입은 래퍼 타입이 아니다. 별표 타입 인자를 가진 수신 타입의 확장
   함수(`fun Comparable<*>.name()`)도 함수로 읽는다.
@@ -73,7 +75,7 @@
   (`fun prefix() = "request"`)는 자기 문장에서 끝나므로 그 뒤 바깥 함수의 `return`은 그대로 반환 값이고(식이 후위 `!!`·`++`, 타입
   인자를 닫는 `>`, nullable 표기 `?`로 끝나도 같다. 타입 인자는 여러 줄에 걸치거나 이름과 `<` 사이에 공백이 있거나 함수 타입을
   품어도 읽고, 그 함수 타입의 매개변수에 이름이 있어도(`List<(id: Int) -> String>`), 타입 어노테이션에 인자가 있어도
-  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
+  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)`, 한정한 이름의 점 뒤에 공백을 둔 `@app. Tag` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
   함수(`fun 임시(): Retrofit { … }`)도 함수로 읽는다.
 - `query`·`snapshot`의 `--baseline`을 `dead`와 같은 64 MiB 상한으로 읽고, 초과를 `baseline file exceeds the 64 MiB limit`로 알린다.
   저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. `query`·`mcp`뿐 아니라 `reach`·
