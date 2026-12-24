@@ -11,21 +11,27 @@
 - git을 부르는 모든 경로(`dead --since`, snapshot `revision` 자동 조사, `impact --git-base`, MCP `change_impact`)가 자식 git의 표준
   입력을 null 장치에 묶고 물려받은 `GIT_*` 환경 변수를 지운다. 저장소 config의 `include.path=/dev/stdin` 한 줄로 명령이 끝나지
   않았고, `GIT_DIR`을 정한 셸에서는 `--project`가 아닌 저장소를 조사했다. 설정 조회(30초·4 MiB), 변경 파일 조회(300초·64 MiB),
-  revision 조사(60초)에 기한과 출력 상한을 두고, 넘으면 자식을 강제 종료한 뒤 일부 결과 없이 실패한다. `GIT_CONFIG_GLOBAL`·
+  revision 조사(60초, 흘려 읽는 index 목록 256 MiB·status 64 MiB)에 기한과 출력 상한을 두고, 넘으면 자식을 강제 종료한 뒤 일부
+  결과 없이 실패한다. revision 조사는 그때 revision을 싣지 않는다. `GIT_CONFIG_GLOBAL`·
   `GIT_CONFIG_COUNT`처럼 환경 변수로만 준 git 설정(예: `safe.directory`)은 이제 적용되지 않으므로 설정 파일에 둔다.
 - `snapshot merge`가 도달성에 달린 보존 근거(범위가 열린 private 인라인 상수, `--include-private-members`의 외부 진입 member)를
   합친 그래프에서 다시 넓힌다. 진입점이 다른 모듈에 있으면 한 번에 캡처할 때 `retained`인 선언이 병합본에서는 `unreachable`로 나왔다.
+  외부 진입 member 근거는 구성원 것을 옮기지 않고 합친 그래프에서 다시 계산하므로, 같은 정점에 경로 표기만 다른 근거가 둘 남지 않는다.
 - `snapshot merge --include-paths`가 수동 `--source-root` 캡처의 project 기준 경로와 `routes`의 경로 기반 USR을 유지한다.
-  compiler witness가 없는 구성원은 capture가 지문을 남긴 소스 루트에서 소스를 읽고, 구성원이 확정한 경로로 같은 이름의 파일을
-  가른다. 자동 캡처는 지금처럼 witness 소스만 읽고 수동 구성원의 `aggregate-member-unverified:`도 그대로다. 소스 입력이 없는
-  구성원은 `aggregate-member-sources-missing:`으로 알린다.
+  compiler witness가 없는 구성원은 capture가 지문을 남긴 소스 루트에서 소스를 읽는다. 정점의 파일은 그 class를 내놓은 구성원(같은
+  class가 여럿이면 앞선 구성원)의 소스 안에서만 찾으므로, 모듈마다 같은 package·같은 이름의 파일이 있어도 각자의 파일로 확정한다.
+  자동 캡처는 지금처럼 witness 소스만 읽고 수동 구성원의 `aggregate-member-unverified:`도 그대로다. 소스 입력이 없는 구성원은
+  `aggregate-member-sources-missing:`으로 알리고, 그 구성원의 정점에 다른 모듈의 파일을 붙이지 않는다.
 - `routes --role client`가 암시적 수신자의 속성을 먼 상수로 확정하지 않는다. `fun Site.load() { URL(API) }`, `with(site) { … }`,
   `site.run { … }`에서 수신 타입이 그 이름의 속성을 주거나 타입을 모르면 dynamic이다. 이름의 대소문자로 가르지 않으며, 수신 타입과
   그 상위 타입에 이름이 없다고 증명한 때만 import한 상수나 같은 파일의 최상위 상수를 고른다. 그래서 확정되던 일부 사실이 dynamic으로
-  바뀔 수 있다(HTTP 라이브러리 빌더와, 대문자 이름에 한해 Kotlin 기본 타입의 수신 객체는 그대로 확정한다).
+  바뀔 수 있다(HTTP 라이브러리 빌더와, 대문자 이름에 한해 Kotlin 기본 타입의 수신 객체는 그대로 확정한다). Java 수신 타입이 직접
+  선언한 `getRoot()`도 속성 `root`로 본다.
 - `http-wrappers` 호출 판정이 호출 위치에서 보이는 가장 가까운 선언 하나의 타입만 본다. 같은 파일의 다른 함수가 같은 이름의 변수를
-  래퍼 타입으로 선언했다는 이유로 `client.send(…)`를 래퍼 호출로 내지 않는다. 지역 이름·매개변수·지역 함수·감싸는 타입의 멤버나
-  중첩 타입이 최상위 래퍼 이름, 생성자 이름, 동반 객체 한정자를 가리면 래퍼 호출이 아니다.
+  래퍼 타입으로 선언했다는 이유로 `client.send(…)`를 래퍼 호출로 내지 않는다. 지역 이름·매개변수·지역 함수·감싸는 타입의 멤버
+  함수와 속성(주 생성자의 `val`·`var` 포함)·중첩 타입이 최상위 래퍼 이름, 생성자 이름, 동반 객체 한정자를 가리면 래퍼 호출이
+  아니다. 수신자의 타입 이름은 선언 위치에서 풀어, 거기서 더 가까운 같은 이름의 중첩 타입이면 래퍼 소유 타입으로 보지 않는다.
+  가림은 호출 위치에서 보이는 선언만 센다. 다른 람다의 매개변수나 이미 닫힌 블록의 지역 클래스는 그 밖의 래퍼 호출을 지우지 않는다.
 - ASCII 밖 이름의 문자열 보간(`"…/items/$식별자"`) 하나로 `routes --role client` 전체가 종료 코드 2로 끝나던 문제를 고친다. 보간
   이름의 시작과 끝을 같은 Kotlin 식별자 규칙으로 읽고, 풀지 못하는 이름은 동적 값 하나로 둔다.
 - 호출의 닫는 괄호와 인자 경계를 문자열을 가린 뷰에서 센다. 보간 안의 따옴표·괄호(`"/users/${id.replace(")", "")}"`,
@@ -34,10 +40,13 @@
 - Java 메서드 머리의 `public @NonNull Response intercept(…)`, `@dagger.Provides Retrofit provide()`, `<T> T create(Class<T> c)`를
   읽는다. Java OkHttp 인터셉터를 함수로 읽지 못해 URL 재작성과 client의 결합을 증명하지 못했다.
 - provider 안에 쓴 `object : Interceptor`·지역 함수·지역 클래스·익명 함수·Java 람다 블록의 `return`을 provider의 반환 값으로 읽지
-  않는다. Retrofit 서비스의 모든 엔드포인트에 base를 모르는 변종과 `unresolved-base-url:`이 붙던 문제다.
+  않는다. Retrofit 서비스의 모든 엔드포인트에 base를 모르는 변종과 `unresolved-base-url:`이 붙던 문제다. 식 본문 지역 함수
+  (`fun prefix() = "request"`)는 자기 문장에서 끝나므로 그 뒤 바깥 함수의 `return`은 그대로 반환 값이고, 한글 같은 ASCII 밖 이름의
+  함수(`fun 임시(): Retrofit { … }`)도 함수로 읽는다.
 - `query`·`snapshot`의 `--baseline`을 `dead`와 같은 64 MiB 상한으로 읽고, 초과를 `baseline file exceeds the 64 MiB limit`로 알린다.
-  저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. 링크를 따라가지 않는 읽기는
-  종류·크기 확인도 링크를 따라가지 않는다.
+  저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. `query`·`mcp`뿐 아니라 `reach`·
+  `impact`·`verify-snapshot`·`snapshot merge`도 같은 안내를 낸다. 링크를 따라가지 않는 읽기는 종류·크기 확인도 링크를
+  따라가지 않는다.
 - 고정 입력 index-cost 진단의 baseline을 #239 병합 commit 93716ea로 옮기고, 그 PR의 한계 문구만 허용하던 임시 규칙
   (`accepted_limitation_delta`)을 지웠다. CLI 출력은 다시 두 arm의 완전 동일 비교다.
 - `routes --role client`가 다른 파일에 선언한 문자열 상수(`@GET(UrlConstants.USERS)`)를 스캔한 소스에서 푼다. 전에는 같은 파일의
