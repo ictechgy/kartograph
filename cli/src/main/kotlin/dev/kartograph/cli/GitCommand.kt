@@ -128,6 +128,27 @@ internal object GitCommand {
     }
 
     /**
+     * 표준 출력을 담지 않고 흘려 읽는 [run]의 읽기 함수다. [read]가 읽은 누적 바이트가 [limit]을 넘는 순간
+     * [GitOutputLimitException]을 던져 git을 끝내게 한다. 정확히 [limit] 바이트인 출력은 받는다. 메모리를 쓰지 않는 읽기에도 상한을
+     * 두는 까닭은, 신뢰하지 않는 저장소가 끝없는 출력을 만들 때 기한이 될 때까지 읽지 않기 위해서다.
+     */
+    fun <T> streamed(limit: Int, read: (InputStream) -> T): (InputStream) -> T = { input -> read(CappedInputStream(input, limit)) }
+
+    /** 읽은 바이트를 세다가 [limit]을 넘으면 [GitOutputLimitException]을 던지는 스트림이다. 닫기는 [source]를 연 쪽이 한다. */
+    private class CappedInputStream(private val source: InputStream, private val limit: Int) : InputStream() {
+        private var consumed = 0L
+
+        override fun read(): Int = source.read().also { if (it >= 0) count(1) }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int = source.read(buffer, offset, length).also { if (it > 0) count(it) }
+
+        private fun count(bytes: Int) {
+            consumed += bytes
+            if (consumed > limit) throw GitOutputLimitException(limit)
+        }
+    }
+
+    /**
      * 자식 git에 넘길 환경이다. 물려받은 `GIT_*`를 모두 지우고 [TRANSPORT_ISOLATION]만 둔다. Windows의 환경 이름은
      * 대소문자를 가리지 않으므로 접두사도 가리지 않고 지운다. `PATH`·`HOME`·로캘 같은 나머지는 그대로다(사용자·시스템 설정은 따른다).
      */

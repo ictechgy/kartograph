@@ -1,5 +1,6 @@
 package dev.kartograph.cli
 
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -256,6 +257,67 @@ class GitCommandTest {
         // 정확히 상한인 출력은 받는다.
         assertEquals(4, GitCommand.bounded(4)("abcd".byteInputStream()).size)
         assertFailsWith<GitOutputLimitException> { GitCommand.bounded(3)("abcd".byteInputStream()) }
+    }
+
+    @Test
+    fun `a streamed read counts every byte and stops one byte past its limit`() {
+        fun drain(limit: Int, text: String): Long = GitCommand.streamed(limit) { it.transferTo(OutputStream.nullOutputStream()) }(text.byteInputStream())
+
+        // 정확히 상한인 출력은 받는다. 한 바이트라도 넘으면 담지 않는 읽기도 멈춘다.
+        assertEquals(4, drain(4, "abcd"))
+        assertEquals(0, drain(0, ""))
+        assertEquals(3, assertFailsWith<GitOutputLimitException> { drain(3, "abcd") }.limit)
+        assertFailsWith<GitOutputLimitException> { GitCommand.streamed(3) { input -> generateSequence { input.read().takeIf { it >= 0 } }.count() }("abcd".byteInputStream()) }
+        assertEquals(4, GitCommand.streamed(4) { input -> generateSequence { input.read().takeIf { it >= 0 } }.count() }("abcd".byteInputStream()))
+
+        // index 목록도 같다. gitlink를 이미 찾았어도 상한을 넘으면 결과가 아니다.
+        val listing = "160000 bbbb 0\tvendor/lib\u0000100644 aaaa 0\tsrc/A.kt\u0000"
+        assertTrue(GitCommand.streamed(listing.length, GitRevision::hasGitlink)(listing.byteInputStream()))
+        assertFailsWith<GitOutputLimitException> { GitCommand.streamed(listing.length - 1, GitRevision::hasGitlink)(listing.byteInputStream()) }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS, disabledReason = "the fake git is a POSIX shell script")
+    fun `revision inspection stops a git that floods the index listing or the status and reports no revision`(@TempDir root: Path) {
+        val log = root.resolve("calls.txt")
+        val head = "0123456789abcdef0123456789abcdef01234567"
+        // 설정 조회와 HEAD는 정상이고 한 단계만 다르게 답하는 가짜 git이다. exec라 강제 종료가 쓰는 프로세스 자체에 닿는다.
+        fun git(name: String, index: String, status: String): Path {
+            val path = root.resolve(name)
+            Files.writeString(path, "#!/bin/sh\nprintf '%s\\n' \"\$\$\" >> '$log'\ncase \" \$* \" in\n" +
+                "*\" config \"*) exit 0 ;;\n*\" rev-parse \"*) echo $head; exit 0 ;;\n" +
+                "*\" ls-files \"*) $index ;;\n*\" status \"*) $status ;;\nesac\nexit 0\n")
+            check(path.toFile().setExecutable(true)) { "cannot mark the fake git executable" }
+            return path
+        }
+        fun assertLastGitKilled() {
+            val pid = Files.readAllLines(log).last().toLong()
+            assertTrue(ProcessHandle.of(pid).map { handle -> handle.onExit().get(10, TimeUnit.SECONDS); !handle.isAlive }.orElse(true),
+                "the flooding git was killed")
+        }
+        // 레코드 하나는 19바이트다: `100644 aaaa 0<TAB>A.kt<NUL>`.
+        val record = "printf '100644 aaaa 0\\tA.kt\\0'"
+        val quiet = git("quiet-git", record, "exit 0")
+
+        within(30) {
+            // 정확히 상한인 목록은 읽고, 한 바이트 모자란 상한에서는 revision을 모른다.
+            assertEquals(GitRevision.Inspection(head, null), GitRevision.inspect(root, quiet.toString(), indexLimit = 19, statusLimit = 0))
+            assertEquals(GitRevision.Inspection(null, null), GitRevision.inspect(root, quiet.toString(), indexLimit = 18, statusLimit = 0))
+            // 변경이 한 바이트라도 있으면 상한 안이든 밖이든 revision을 싣지 않는다.
+            val dirty = git("dirty-git", record, "printf ' M A.kt\\0'")
+            assertEquals(GitRevision.Inspection(null, null), GitRevision.inspect(root, dirty.toString(), indexLimit = 19, statusLimit = 8))
+            assertEquals(GitRevision.Inspection(null, null), GitRevision.inspect(root, dirty.toString(), indexLimit = 19, statusLimit = 7))
+        }
+        // 끝없이 쓰는 git은 기한(60초)까지 읽지 않고 상한에서 끝낸다.
+        listOf(git("index-flood", "exec yes '100644 aaaa 0'", "exit 0"), git("status-flood", record, "exec yes ' M A.kt'")).forEach { flooding ->
+            within(30) {
+                assertEquals(GitRevision.Inspection(null, null), GitRevision.inspect(root, flooding.toString(), indexLimit = 4096, statusLimit = 4096))
+            }
+            assertLastGitKilled()
+        }
+        // 기본 상한에서도 기한을 기다리지 않는다.
+        within(45) { assertEquals(GitRevision.Inspection(null, null), GitRevision.inspect(root, root.resolve("status-flood").toString())) }
+        assertLastGitKilled()
     }
 
     @Test
