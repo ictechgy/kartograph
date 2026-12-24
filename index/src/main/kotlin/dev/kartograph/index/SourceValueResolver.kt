@@ -85,7 +85,7 @@ internal abstract class SourceValueResolver<T>(files: List<RouteSourceFile>, val
         val sources = mutableListOf<IntRange>()
         property.initializer?.takeUnless { scopes.isNullLiteral(file, it) }?.let(sources::add)
         property.lazyBody?.let { scopes.lastStatement(file, it) }?.let(sources::add)
-        property.getterBody?.let { body -> sources += if (file.masked.substring(body).contains(RETURN)) scopes.returnRanges(file, body) else listOf(body) }
+        property.getterBody?.let { body -> sources += if (scopes.hasReturn(file, body)) scopes.returnRanges(file, body) else listOf(body) }
         if (property.mutable || sources.isEmpty() && property.lazyBody == null && property.getterBody == null) sources += scopes.assignments(file, property)
         if (sources.isEmpty()) {
             return if (INJECT.containsMatchIn(property.annotations)) injected(declarations.qualifiers(property.annotations), budget) else unknown(ref)
@@ -167,7 +167,6 @@ internal abstract class SourceValueResolver<T>(files: List<RouteSourceFile>, val
         const val MAX_DEPTH = 16
         val PROVIDES = Regex("@(?:dagger\\.)?Provides\\b")
         val INJECT = Regex("@(?:javax\\.inject\\.|jakarta\\.inject\\.)?Inject\\b")
-        val RETURN = Regex("\\breturn\\b(?!@)")
         val KOIN_DEFINITION = Regex("(?<![\\w.])(single|factory|scoped)\\s*(?:<\\s*([\\w.]+)\\s*>)?\\s*(\\((?:[^()]|\\([^()]*\\))*\\))?\\s*\\{")
         val KOIN_NAMED = Regex("\\bnamed\\s*\\(\\s*(\"(?:[^\"\\\\]|\\\\.)*\")\\s*\\)")
     }

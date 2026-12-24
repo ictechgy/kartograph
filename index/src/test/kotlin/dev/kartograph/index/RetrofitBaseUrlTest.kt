@@ -47,6 +47,112 @@ class RetrofitBaseUrlTest {
     """
 
     @Test
+    fun `returns of nested declarations inside a provider are not the provider's value`() {
+        listOf("ObjectApi", "LocalApi", "ClassApi", "AnonymousApi", "GetterApi", "InlineApi", "JavaApi").forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/NetworkModule.kt",
+            """
+            package dev.example.di
+
+            import dagger.Module
+            import dagger.Provides
+            import dev.example.api.*
+            import okhttp3.Interceptor
+            import okhttp3.OkHttpClient
+            import okhttp3.Response
+            import retrofit2.Retrofit
+
+            @Module
+            class NetworkModule {
+                @Provides
+                fun provideRetrofit(): Retrofit {
+                    val authInterceptor = object : Interceptor {
+                        override fun intercept(chain: Interceptor.Chain): Response {
+                            return chain.proceed(chain.request())
+                        }
+                    }
+                    return Retrofit.Builder().baseUrl("https://object.example.com/").client(OkHttpClient.Builder().addInterceptor(authInterceptor).build()).build()
+                }
+
+                @Provides fun objectApi(retrofit: Retrofit): ObjectApi = retrofit.create(ObjectApi::class.java)
+            }
+
+            fun localFunction(): Retrofit {
+                fun fallback(): Retrofit { return make() }
+                return Retrofit.Builder().baseUrl("https://local.example.com/").build()
+            }
+            fun localApi(): LocalApi = localFunction().create(LocalApi::class.java)
+
+            fun localClass(): Retrofit {
+                class Holder { fun other(): Retrofit { return make() }; val lazyOne: Retrofit get() { return make() } }
+                return Retrofit.Builder().baseUrl("https://class.example.com/").build()
+            }
+            fun classApi(): ClassApi = localClass().create(ClassApi::class.java)
+
+            fun anonymousFunction(): Retrofit {
+                val other = fun(): Retrofit { return make() }
+                return Retrofit.Builder().baseUrl("https://anonymous.example.com/").build()
+            }
+            fun anonymousApi(): AnonymousApi = anonymousFunction().create(AnonymousApi::class.java)
+
+            class Getters {
+                val retrofit: Retrofit
+                    get() = Retrofit.Builder().baseUrl("https://getter.example.com/").client(
+                        OkHttpClient.Builder().addInterceptor(object : Interceptor {
+                            override fun intercept(chain: Interceptor.Chain): Response { return chain.proceed(chain.request()) }
+                        }).build(),
+                    ).build()
+                fun getterApi(): GetterApi = retrofit.create(GetterApi::class.java)
+            }
+
+            fun inlineLambda(regions: List<String>): Retrofit {
+                regions.forEach { region -> if (region == "eu") return Retrofit.Builder().baseUrl("https://eu.example.com/").build() }
+                return Retrofit.Builder().baseUrl("https://inline.example.com/").build()
+            }
+            fun inlineApi(regions: List<String>): InlineApi = inlineLambda(regions).create(InlineApi::class.java)
+            """,
+        )
+        write(
+            "src/main/java/dev/example/di/JavaFactory.java",
+            """
+            package dev.example.di;
+
+            import dev.example.api.JavaApi;
+            import okhttp3.Interceptor;
+            import okhttp3.OkHttpClient;
+            import okhttp3.Response;
+            import retrofit2.Retrofit;
+
+            public final class JavaFactory {
+                static Retrofit retrofit() {
+                    Interceptor first = new Interceptor() {
+                        @Override public Response intercept(Chain chain) throws java.io.IOException { return chain.proceed(chain.request()); }
+                    };
+                    Interceptor second = chain -> { return chain.proceed(chain.request()); };
+                    return new Retrofit.Builder().baseUrl("https://java.example.com/").client(new OkHttpClient.Builder().addInterceptor(first).addInterceptor(second).build()).build();
+                }
+
+                static JavaApi javaApi() { return retrofit().create(JavaApi.class); }
+            }
+            """,
+        )
+        val document = scan()
+        val hosts = listOf("object", "local", "class", "anonymous", "getter", "java").associateWith { name -> document.of(name).map { it.summary().substringBeforeLast(' ') } }
+        assertEquals(
+            listOf("object", "local", "class", "anonymous", "getter", "java").associateWith { listOf("root $it.example.com /status") },
+            hosts,
+        )
+        // 인라인 람다의 레이블 없는 return은 바깥 함수의 반환이다. 두 값이 모두 남는다.
+        assertEquals(
+            listOf("root eu.example.com /status", "root inline.example.com /status"),
+            document.of("inline").map { it.summary().substringBeforeLast(' ') }.sorted(),
+        )
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
     fun `an inline builder resolves relative, rooted, climbing and absolute paths against a literal base`() {
         write(
             "src/main/kotlin/dev/example/api/UsersApi.kt",

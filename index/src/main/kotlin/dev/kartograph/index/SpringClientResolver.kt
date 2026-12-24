@@ -229,7 +229,7 @@ internal class SpringClientResolver(
         val sources = mutableListOf<IntRange>()
         property.initializer?.takeUnless { scopes.isNullLiteral(file, it) }?.let(sources::add)
         property.lazyBody?.let { scopes.lastStatement(file, it) }?.let(sources::add)
-        property.getterBody?.let { body -> sources += if (RETURN.containsMatchIn(file.masked.substring(body))) scopes.returnRanges(file, body) else listOf(body) }
+        property.getterBody?.let { body -> sources += if (scopes.hasReturn(file, body)) scopes.returnRanges(file, body) else listOf(body) }
         if (property.mutable || sources.isEmpty() && property.lazyBody == null && property.getterBody == null) sources += scopes.assignments(file, property)
         val declaredKind = property.typeName?.let { typeKind(file, rawPropertyType(file, property) ?: it) }
         if (sources.isEmpty()) {
@@ -475,7 +475,6 @@ internal class SpringClientResolver(
         val PRIMARY = Regex("@(?:org\\.springframework\\.context\\.annotation\\.)?Primary\\b")
         val INJECTED = Regex("@(?:[\\w.]+\\.)?(?:Autowired|Inject|Resource)\\b")
         val CUSTOMIZER = Regex("\\b(?:RestClientCustomizer|WebClientCustomizer|RestTemplateCustomizer)\\b")
-        val RETURN = Regex("\\breturn\\b(?!@)")
         val REFERENCE = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")
         val WHITESPACE = Regex("\\s+")
         val URI_WRAPPER = Regex("(?:new\\s+)?(?:java\\s*\\.\\s*net\\s*\\.\\s*)?URI\\s*(?:\\.\\s*create\\s*)?(\\().*", RegexOption.DOT_MATCHES_ALL)

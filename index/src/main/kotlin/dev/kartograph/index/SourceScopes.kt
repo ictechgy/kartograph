@@ -71,12 +71,25 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
     fun isNullLiteral(file: RouteSourceFile, range: IntRange): Boolean = file.masked.substring(range).trim() == "null"
 
-    /** 범위 안의 `return 식` 식 범위다. 레이블 반환(`return@x`)과 `return null`은 뺀다. */
-    fun returnRanges(file: RouteSourceFile, body: IntRange): List<IntRange> =
-        RETURN.findAll(file.masked.substring(0, (body.last + 1).coerceAtMost(file.masked.length)), body.first).mapNotNull { match ->
-            val start = match.range.last + 1
-            (start until file.statementEnd(start)).takeUnless { isNullLiteral(file, it) || file.masked.substring(it).isBlank() }
-        }.toList()
+    /**
+     * 범위 안에서 그 범위를 가진 함수가 돌려주는 `return 식`의 식 범위다. 레이블 반환(`return@x`)과 `return null`은 뺀다. 중첩 선언
+     * (지역 함수, 익명 객체·지역 클래스의 메서드, 익명 함수, Java 람다 블록) 안의 `return`은 그 선언의 반환이라 뺀다
+     * ([RouteSourceFile.nestedDeclarationBodies]). provider 안에 쓴 `object : Interceptor`의 `return chain.proceed(…)`를 provider의
+     * 값으로 읽으면 풀지 못한 값이 하나 더 생겨 base를 모르는 결합이 된다.
+     */
+    fun returnRanges(file: RouteSourceFile, body: IntRange): List<IntRange> = ownReturns(file, body).mapNotNull { match ->
+        val start = match.range.last + 1
+        (start until file.statementEnd(start)).takeUnless { isNullLiteral(file, it) || file.masked.substring(it).isBlank() }
+    }.toList()
+
+    /** 범위를 가진 선언 자신의 `return`이 있는지 본다. 중첩 선언의 `return`만 있으면 거짓이다. */
+    fun hasReturn(file: RouteSourceFile, body: IntRange): Boolean = ownReturns(file, body).any()
+
+    private fun ownReturns(file: RouteSourceFile, body: IntRange): Sequence<MatchResult> {
+        val nested = file.nestedDeclarationBodies(body)
+        return RETURN.findAll(file.masked.substring(0, (body.last + 1).coerceAtMost(file.masked.length)), body.first)
+            .filter { match -> nested.none { match.range.first in it } }
+    }
 
     /** 블록(람다 본문) 안 마지막 문장의 범위다. */
     fun lastStatement(file: RouteSourceFile, body: IntRange): IntRange? {

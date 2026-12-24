@@ -106,6 +106,35 @@ internal class RouteSourceFile(
     /** 이름을 묶는 Kotlin 머리들이다. [bindings]가 범위마다 나눠 쓴다. */
     private val headBindings: List<HeadBinding> by lazy { if (isJava) emptyList() else collectHeadBindings() }
 
+    /**
+     * [body] 범위 안에 통째로 든 중첩 선언의 몸체 범위들이다 — 지역 함수, 익명 타입·지역 타입(그 메서드와 초기화 블록 포함), Kotlin 익명
+     * 함수(`fun(x): T { … }`), Java 람다의 블록 몸체다. 그 안의 `return`은 [body]를 가진 함수의 반환이 아니다.
+     *
+     * Kotlin 람다는 넣지 않는다. 람다 안의 레이블 없는 `return`은 인라인 람다에서만 쓸 수 있고 바깥 함수에서 나간다. Java `switch`의
+     * `case X -> { … }`도 람다가 아니라 넣지 않는다.
+     */
+    fun nestedDeclarationBodies(body: IntRange): List<IntRange> {
+        val end = body.last + 1
+        val nested = mutableListOf<IntRange>()
+        functions.filter { it.bodyStart >= 0 && it.start >= body.first && it.end <= end }.mapTo(nested) { it.bodyStart..it.end }
+        (types + anonymousTypes).filter { it.bodyStart >= body.first && it.bodyEnd <= end }.mapTo(nested) { it.bodyStart..it.bodyEnd }
+        if (isJava) {
+            JAVA_LAMBDA_BLOCK.findAll(masked, body.first.coerceIn(0, masked.length)).takeWhile { it.range.last <= body.last }.forEach { match ->
+                var statement = match.range.first
+                while (statement > 0 && masked[statement - 1] !in ";{}") statement--
+                if (SWITCH_ARM.containsMatchIn(masked.substring(statement, match.range.first))) return@forEach
+                braceEnd(match.range.last).takeIf { it > match.range.last }?.let { nested += match.range.last..it }
+            }
+        } else {
+            ANONYMOUS_FUN.findAll(masked, body.first.coerceIn(0, masked.length)).takeWhile { it.range.last <= body.last }.forEach { match ->
+                val close = balancedEnd(this, match.range.last).takeIf { it > 0 } ?: return@forEach
+                val (start, finish) = kotlinBody(close + 1)
+                if (masked.getOrNull(start) == '{' && finish > start) nested += start..finish
+            }
+        }
+        return nested
+    }
+
     /** 타입 시작 위치 → 그 타입의 동반 객체다. */
     val companions: Map<Int, RouteTypeDecl> by lazy {
         types.filter { it.companion }.mapNotNull { companion -> enclosingTypes(companion.start).lastOrNull()?.let { it.start to companion } }.toMap()
@@ -1038,6 +1067,11 @@ internal class RouteSourceFile(
         val TYPE_ALIAS = Regex("\\btypealias\\s+([A-Za-z_]\\w*)")
         val PROPERTY_HEAD: java.util.regex.Pattern = Regex("\\b(?:val|var)\\s+($DECLARED_NAME)").toPattern()
         val ANONYMOUS_OBJECT = Regex("\\bobject\\s*(?=[:{])")
+
+        /** 이름 없는 Kotlin 함수(`fun(x: Int): Int`, `fun Int.(x: Int)`)의 매개변수 괄호까지다. */
+        val ANONYMOUS_FUN = Regex("\\bfun\\s*(?:[A-Za-z_][\\w.<>?, ]*\\.\\s*)?\\(")
+        val JAVA_LAMBDA_BLOCK = Regex("->\\s*\\{")
+        val SWITCH_ARM = Regex("^\\s*(?:case|default)\\b")
         val JAVA_CONSTRUCTION = Regex("\\bnew\\s+[A-Za-z_][\\w.]*\\s*(?:<[^;(){}]*>\\s*)?\\(")
         const val JAVA_MEMBER_CONTINUES = ",;)."
         val DECLARATION_START = Regex(
