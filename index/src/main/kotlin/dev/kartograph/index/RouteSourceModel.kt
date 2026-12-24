@@ -220,6 +220,14 @@ internal class RouteSourceFile(
         localDeclaration(name, offset) != null || localScopes(offset).any { binds(it, name) } ||
             types.any { offset in it.start..it.headerEnd && primaryConstructorMayDeclare(this, it, name) }
 
+    /**
+     * [offset]에서 식별자 [name]이 지역 이름이나 매개변수로 묶여 있는지 본다. [isShadowed]와 달리 묶인 범위를 따진다 — [offset]보다 앞서
+     * 묶었고 그 블록이 [offset]까지 열려 있는 이름만 센다([localBinding]). 같은 함수의 다른 람다가 쓴 매개변수 이름이나 뒤에 선언한 지역
+     * 이름은 여기서 보이지 않는다. 호출 대상을 고를 때 쓴다: 넓게 잡으면 실제 호출을 지운다.
+     */
+    fun isBoundAt(name: String, offset: Int): Boolean =
+        localBinding(name, offset) != null || types.any { offset in it.start..it.headerEnd && primaryConstructorMayDeclare(this, it, name) }
+
     /** [scope]가 [name]을 매개변수나 [bindings]로 묶는지 본다. */
     fun binds(scope: RouteFunctionDecl, name: String): Boolean = scope.parameters.any { it.name == name } || name in bindings(scope)
 

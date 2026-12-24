@@ -424,7 +424,8 @@ private class RouteFileScan(
 
     /**
      * 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. 호출 위치에서 더 가까운 선언(지역 이름, 매개변수, 지역 함수,
-     * 감싸는 타입의 멤버)이 호출 이름이나 한정자의 첫 이름을 가리면 래퍼 호출이 아니다.
+     * 감싸는 타입의 멤버 함수와 속성, 중첩 타입)이 호출 이름이나 한정자의 첫 이름을 가리면 래퍼 호출이 아니다. 가림은 호출 위치에서 보이는
+     * 선언만 센다 — 같은 함수의 다른 블록에서 묶은 이름은 그 블록 밖의 호출을 가리지 않는다.
      */
     private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
         val decl = wrapper.declaration
@@ -434,12 +435,12 @@ private class RouteFileScan(
             // 별칭 import로 찾은 이름은 그 import가 곧 가시성 근거다.
             !wrapper.isMember -> (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper)) && !calleeShadowed(alias, offset)) ||
                 (qualifier == "${wrapper.ownerPackage}." && alias == decl.name && !headShadowed(qualifier, offset))
-            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset) && (qualifier.isNotEmpty() || !file.isShadowed(alias, offset))
+            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset) && (qualifier.isNotEmpty() || !file.isBoundAt(alias, offset))
             else -> {
                 val receiver = qualifier.removeSuffix(".")
-                val named = receiver == wrapper.callQualifier && (file.visibleNameOf(owner.removeSuffix(".Companion")) != null || insideOwner(owner, offset)) ||
-                    receiver == owner.removeSuffix(".Companion")
-                named && !headShadowed(qualifier, offset) || receiverTyped(receiver, wrapper, offset)
+                val ownerType = owner.removeSuffix(".Companion")
+                val named = receiver == wrapper.callQualifier && (file.visibleNameOf(ownerType) != null || insideOwner(owner, offset)) || receiver == ownerType
+                named && !headShadowed(qualifier, offset, ownerType) || receiverTyped(receiver, wrapper, offset)
             }
         }
     }
@@ -454,10 +455,11 @@ private class RouteFileScan(
 
     /**
      * 한정자 없는 호출 이름 [name]을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
-     * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수다. 멤버는 import한 함수와 최상위 함수보다 먼저다.
+     * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수와 속성(`class Holder(val call: (String) -> String)`의 `call(…)`은
+     * `Function1.invoke`다)이다. 멤버는 import한 함수와 최상위 함수보다 먼저다. Java에서는 필드가 메서드 이름을 가리지 않는다.
      */
     private fun calleeShadowed(name: String, offset: Int): Boolean {
-        if (file.isShadowed(name, offset)) return true
+        if (file.isBoundAt(name, offset) || !file.isJava && scopes.declaredByEnclosingType(file, name, offset)) return true
         val scopeTypes = file.memberScopeTypes(offset).flatMap { listOfNotNull(it, file.companions[it.start]) }
         return file.functions.any { function ->
             if (function.name != name) return@any false
@@ -472,21 +474,27 @@ private class RouteFileScan(
         }
     }
 
-    /** 한정자의 첫 이름(`Api.`의 `Api`, `dev.example.`의 `dev`)이 [offset]에서 지역 이름이나 매개변수인지 본다. */
-    private fun headShadowed(qualifier: String, offset: Int): Boolean =
-        IDENTIFIER.find(qualifier)?.value?.let { file.isShadowed(it, offset) } == true
+    /**
+     * 한정자의 첫 이름(`Api.`의 `Api`, `dev.example.`의 `dev`)을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수, 감싸는
+     * 타입의 속성과 주 생성자 속성(`class Holder(val Api: Other)`의 `Api.create(…)`는 `Other.create`다), 그리고 [owner]를 주면 그 타입이
+     * 아닌 같은 이름의 중첩·지역 타입이다.
+     */
+    private fun headShadowed(qualifier: String, offset: Int, owner: String? = null): Boolean {
+        val head = IDENTIFIER.find(qualifier)?.value ?: return false
+        return file.isBoundAt(head, offset) || scopes.declaredByEnclosingType(file, head, offset) || owner != null && typeShadowed(head, owner, offset)
+    }
 
     /**
-     * [offset]에서 이름 [name]이 [owner]가 아닌 더 가까운 타입(감싸는 타입의 중첩 타입, 감싸는 함수 안에 쓴 타입)을 가리키는지 본다.
+     * [offset]에서 이름 [name]이 [owner]가 아닌 더 가까운 타입을 가리키는지 본다 — 감싸는 타입의 중첩 타입이거나, 함수·블록 안에 쓴 지역
+     * 타입이다. 지역 타입은 선언 뒤에서, 선언한 블록이 닫히기 전까지만 보인다.
      */
     private fun typeShadowed(name: String, owner: String, offset: Int): Boolean {
-        val chain = file.enclosingTypes(offset)
+        val chain = file.memberScopeTypes(offset)
         return file.types.any { type ->
             if (type.name != name || typeFqn(file, type) == owner) return@any false
+            if (type !in file.addressableTypes) return@any type.start < offset && file.inScope(type.start, offset)
             val parent = file.enclosingTypes(type.start).lastOrNull()
-            val function = file.functions.filter { it.start < type.start && maxOf(type.bodyEnd, type.headerEnd) <= it.end }.maxByOrNull { it.start }
-            if (function != null && (parent == null || parent.start < function.start)) offset in function.start..function.end
-            else parent != null && parent in chain
+            parent != null && parent in chain
         }
     }
 
@@ -506,13 +514,14 @@ private class RouteFileScan(
 
     /**
      * 수신자 이름 [receiver]를 [offset]에서 묶은 가장 가까운 선언(지역 선언, 매개변수, 감싸는 타입의 속성·주 생성자 매개변수, 최상위
-     * 속성)의 타입이 래퍼의 소유 타입인지 본다. 같은 파일의 다른 함수가 같은 이름을 소유 타입으로 선언한 것은 근거가 아니다.
+     * 속성)의 타입이 래퍼의 소유 타입인지 본다. 같은 파일의 다른 함수가 같은 이름을 소유 타입으로 선언한 것은 근거가 아니다. 타입 이름은
+     * 선언 위치에서 푼다 — 거기서 같은 이름의 중첩 타입이 더 가까우면(`Nested` 안의 `class Api`) 소유 타입이 아니다.
      */
     private fun receiverTyped(receiver: String, wrapper: ResolvedWrapper, offset: Int): Boolean {
         if (!IDENTIFIER.matches(receiver)) return false
         val owner = wrapper.declaration.owner
-        val declared = (scopes.nearestType(file, receiver, offset) as? NearestType.Known)?.name ?: return false
-        return declared == owner || declared == file.visibleNameOf(owner)
+        val declared = scopes.nearestType(file, receiver, offset) as? NearestType.Known ?: return false
+        return declared.name == owner || declared.name == file.visibleNameOf(owner) && !typeShadowed(declared.name, owner, declared.offset)
     }
 
     /** `fun name(`·`class Name(`·`@Name(`·상위 타입 목록(`: Name(`)은 호출이 아니다. */

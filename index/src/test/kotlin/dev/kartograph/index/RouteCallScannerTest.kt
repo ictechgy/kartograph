@@ -414,6 +414,108 @@ class RouteCallScannerTest {
         )
     }
 
+    private fun shadowingWrappers(): List<HttpWrapperDeclaration> {
+        write(
+            "src/main/kotlin/dev/example/net/Http.kt",
+            """
+            package dev.example.net
+            fun call(path: String, method: String = "GET"): String = path
+            class Api { fun get(path: String): String = path; companion object { fun create(path: String): String = path } }
+            class Endpoint(val verb: String, val path: String)
+            """,
+        )
+        val call = HttpWrapperDeclaration(
+            language = "kotlin", kind = "function", owner = "dev.example.net.HttpKt", name = "call",
+            methodArg = HttpWrapperArgument(1, "method"), pathArg = HttpWrapperArgument(0, "path"), defaultMethod = "GET",
+            methodEnum = emptyMap(), pathAnchor = "root", service = null,
+        )
+        val get = sendWrapper(owner = "dev.example.net.Api", name = "get").copy(methodArg = null)
+        val create = sendWrapper(owner = "dev.example.net.Api.Companion", name = "create").copy(methodArg = null)
+        return listOf(call, get, create, endpointWrapper().copy(methodEnum = emptyMap()))
+    }
+
+    @Test
+    fun `a property or nested type named like a wrapper is not the wrapper`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            import dev.example.net.call
+            class Other { fun create(path: String) = path }
+            class Holder(val Api: Other, val call: (String) -> String) {
+                fun companion() = Api.create("/shadowed-companion")
+                fun function() = call("/shadowed-function")
+            }
+            class Body {
+                val Api = Other()
+                val call: (String) -> String = { it }
+                fun companion() = Api.create("/shadowed-body-companion")
+                fun function() = call("/shadowed-body-function")
+            }
+            class Nested {
+                class Api { fun get(path: String) = path; companion object { fun create(path: String) = path } }
+                fun receiver(c: Api) = c.get("/shadowed-receiver")
+                fun companion() = Api.create("/shadowed-nested-companion")
+            }
+            class Constructed(val c: Api) { class Api { fun get(path: String) = path }; fun use() = c.get("/shadowed-constructor-receiver") }
+            class Plain(call: (String) -> String) { val first = call("/shadowed-initializer"); fun use() = call("/real-constructor-only") }
+            fun realCompanion() = Api.create("/real-companion")
+            fun realFunction() = call("/real-function")
+            fun realReceiver(c: Api) = c.get("/real-receiver")
+            class RealHolder(val c: Api) { fun use() = c.get("/real-property-receiver") }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 가려진 호출의 실제 대상은 `Other.create`, `Function1.invoke`, `Nested.Api.get`, `Nested.Api.Companion.create`다.
+        assertEquals(
+            listOf("/real-companion", "/real-constructor-only", "/real-function", "/real-property-receiver", "/real-receiver"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a name bound inside a lambda or block does not hide wrapper calls outside it`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            import dev.example.net.Endpoint
+            import dev.example.net.call
+            class Other { fun create(path: String) = path }
+            fun lambda(xs: List<(String) -> String>) {
+                call("/before-lambda")
+                xs.forEach { call -> call("/lambda") }
+                call("/after-lambda")
+            }
+            fun block() {
+                run {
+                    class Endpoint(val verb: String, val path: String)
+                    Endpoint("GET", "/shadowed")
+                }
+                Endpoint("GET", "/after-block")
+            }
+            fun beforeType() { Endpoint("GET", "/before-type"); class Endpoint(val verb: String, val path: String) }
+            fun qualifier(all: List<Other>) {
+                Api.create("/before-qualifier")
+                all.forEach { Api -> Api.create("/qualifier-lambda") }
+                Api.create("/after-qualifier")
+            }
+            fun later() { call("/before-value"); val call = { path: String -> path }; call("/after-value") }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf("/after-block", "/after-lambda", "/after-qualifier", "/before-lambda", "/before-qualifier", "/before-type", "/before-value"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
     @Test
     fun `an interpolated name outside ASCII is one dynamic value and does not stop the scan`() {
         val d = "$"

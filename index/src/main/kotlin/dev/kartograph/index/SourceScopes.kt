@@ -134,10 +134,10 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                     val annotated = LOCAL_TYPE.find(head)?.groupValues?.get(1)
                     val initializer = file.masked.substring(local.initializerOffset,
                         (local.initializerOffset + local.initializer.length).coerceAtMost(file.masked.length))
-                    return typed(annotated?.let(::plainTypeName) ?: constructedTypeName(initializer).takeIf { annotated == null })
+                    return typed(annotated?.let(::plainTypeName) ?: constructedTypeName(initializer).takeIf { annotated == null }, local.offset)
                 }
                 val scope = binding.parameterOf ?: return NearestType.Unknown
-                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName))
+                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start)
             }
             if (file.declaredByLocalType(name, offset)) return NearestType.Unknown
         }
@@ -153,10 +153,11 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                 val property = found.singleOrNull() ?: return NearestType.Unknown
                 return typed(if (property.typeName != null) declaredTypeName(file, property)
                     else property.initializer?.let { constructedTypeName(file.masked.substring(it.first, (it.last + 1).coerceAtMost(file.masked.length))) }
-                        ?.takeIf { property.getterBody == null && property.lazyBody == null })
+                        ?.takeIf { property.getterBody == null && property.lazyBody == null }, property.start)
             }
             val owner = owners.lastOrNull() ?: continue
-            primaryConstructorParameter(file, owner, name)?.let { return typed(plainTypeName(it.second.rawType)) }
+            // 주 생성자의 타입 표기는 그 타입의 중첩 타입도 본다.
+            primaryConstructorParameter(file, owner, name)?.let { return typed(plainTypeName(it.second.rawType), owner.start + 1) }
             if (primaryConstructorMayDeclare(file, owner, name)) return NearestType.Unknown
         }
         return NearestType.Undeclared
@@ -175,7 +176,22 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         return plainTypeName(pattern.find(file.masked.substring(property.start, end))?.groupValues?.get(1) ?: property.typeName ?: return null)
     }
 
-    private fun typed(name: String?): NearestType = name?.let(NearestType::Known) ?: NearestType.Unknown
+    private fun typed(name: String?, offset: Int): NearestType = name?.let { NearestType.Known(it, offset) } ?: NearestType.Unknown
+
+    /**
+     * [offset]을 감싸는 타입(익명 타입 포함)이나 그 동반 객체가 [name] 속성·필드를 직접 선언하는지 본다. Kotlin은 주 생성자의 `val`·`var`
+     * 매개변수도 속성이고, 속성이 아닌 주 생성자 매개변수는 그 타입의 초기식과 초기화 블록에서만 보인다. 멤버는 import한 선언과 최상위
+     * 선언보다 가깝다. 물려받은 속성은 보지 않는다.
+     */
+    fun declaredByEnclosingType(file: RouteSourceFile, name: String, offset: Int): Boolean {
+        val scope = file.memberScopeTypes(offset)
+        if (file.isJava) return declarations.properties(file).any { property -> property.name == name && scope.any { it === property.containers.lastOrNull() } }
+        val innermost = scope.firstOrNull()
+        return scope.any { type ->
+            listOfNotNull(type, file.companions[type.start]).any { file.declaresProperty(it, name) } || primaryConstructorDeclaresProperty(file, type, name) ||
+                type === innermost && file.enclosingFunction(offset)?.let { it.start < type.start } != false && primaryConstructorMayDeclare(file, type, name)
+        }
+    }
 
     /**
      * Java 함수 안에서 [offset] 앞에 보이는 [name]의 지역 선언(`Type name`, `var name = new Type(…)`)이나 매개변수의 타입이다. 지역
@@ -187,12 +203,12 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         val use = offset.coerceAtMost(file.masked.length)
         val declaration = Regex("\\b(?!(?:return|throw|else|new|case|instanceof)\\b)([A-Za-z_][\\w.]*)(?:<[^;=()]*>)?(?:\\s*\\[\\s*])*\\s+${Regex.escape(name)}\\s*([;=,):])")
         declaration.findAll(file.masked.substring(0, use), bodyStart).lastOrNull { file.inScope(it.range.first, offset) }?.let { match ->
-            if (match.groupValues[1] != "var") return typed(plainTypeName(match.groupValues[1]))
+            if (match.groupValues[1] != "var") return typed(plainTypeName(match.groupValues[1]), match.range.first)
             if (match.groupValues[2] != "=") return NearestType.Unknown
             val start = match.range.last + 1
-            return typed(constructedTypeName(file.masked.substring(start, file.statementEnd(start).coerceIn(start, file.masked.length))))
+            return typed(constructedTypeName(file.masked.substring(start, file.statementEnd(start).coerceIn(start, file.masked.length))), match.range.first)
         }
-        functionParameters(file, function).firstOrNull { it.name == name }?.let { return typed(plainTypeName(it.rawType)) }
+        functionParameters(file, function).firstOrNull { it.name == name }?.let { return typed(plainTypeName(it.rawType), function.start) }
         return null
     }
 
@@ -263,8 +279,12 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
 /** 이름 하나의 가장 가까운 선언이 적은 타입이다([SourceScopes.nearestType]). */
 internal sealed interface NearestType {
-    /** 선언에 적힌 타입 이름이다(제네릭 인자·`?` 제외, 한정은 보존). */
-    data class Known(val name: String) : NearestType
+    /**
+     * 선언에 적힌 타입 이름이다(제네릭 인자·`?` 제외, 한정은 보존).
+     *
+     * @property offset 그 이름을 쓴 선언의 위치다. 타입 이름은 사용 위치가 아니라 여기서 푼다
+     */
+    data class Known(val name: String, val offset: Int) : NearestType
 
     /** 가장 가까운 선언은 있지만 타입을 읽지 못했다. 같은 이름의 다른 선언으로 넘어가면 안 된다. */
     data object Unknown : NearestType
@@ -302,6 +322,16 @@ internal fun primaryConstructorMayDeclare(file: RouteSourceFile, type: RouteType
         kotlinSourceParameter(text)?.let { it.name == name } ?: Regex("\\b${Regex.escape(name)}\\b").containsMatchIn(text)
     }
 }
+
+/** Kotlin [type]의 주 생성자가 [name]을 `val`·`var` 속성으로 선언하는지 본다. 읽지 못한 매개변수는 원문에 이름이 있으면 선언했다고 본다. */
+internal fun primaryConstructorDeclaresProperty(file: RouteSourceFile, type: RouteTypeDecl, name: String): Boolean {
+    val (open, close) = primaryConstructorRange(file, type) ?: return false
+    return callArguments(file.masked, open, close).any { text ->
+        PROPERTY_PARAMETER.containsMatchIn(text) && (kotlinSourceParameter(text)?.let { it.name == name } ?: Regex("\\b${Regex.escape(name)}\\b").containsMatchIn(text))
+    }
+}
+
+private val PROPERTY_PARAMETER = Regex("\\b(?:val|var)\\s")
 
 private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl): Pair<Int, Int>? {
     if (file.isJava) return null
