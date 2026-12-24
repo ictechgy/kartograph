@@ -161,7 +161,7 @@ internal class RetrofitInstanceResolver(
             val pieces = parts.map { part ->
                 when (part) {
                     is UrlPart.Literal -> part.text
-                    is UrlPart.Value -> part.expression.takeIf(REFERENCE::matches)?.let { referenceValues(file, it, offset, budget) }?.singleOrNull() ?: return null
+                    is UrlPart.Value -> part.expression.takeIf(REFERENCE::matches)?.let { referenceValues(file, it, part.offset ?: offset, budget) }?.singleOrNull() ?: return null
                     is UrlPart.QueryTail -> return null
                 }
             }

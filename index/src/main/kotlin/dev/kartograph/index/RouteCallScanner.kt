@@ -845,8 +845,9 @@ private class RouteFileScan(
         if (!composed.dynamic || parts.any { it is UrlPart.Literal && '/' in it.text }) return false
         val function = file.enclosingFunction(offset) ?: return false
         val parameters = function.parameters.associateBy { it.name }
-        val referenced = parts.filterIsInstance<UrlPart.Value>().mapNotNull { LEADING_IDENTIFIER.find(it.expression)?.value }
-            .mapNotNull(parameters::get)
+        // 바깥 함수나 상수의 초기식에서 온 이름은 이 함수의 매개변수가 아니다.
+        val referenced = parts.filterIsInstance<UrlPart.Value>()
+            .mapNotNull { part -> LEADING_IDENTIFIER.find(part.expression)?.value?.let(parameters::get)?.takeIf { file.enclosingFunction(part.offset ?: offset) === function } }
         if (referenced.isEmpty()) return false
         if (!coveredSink(function, referenced, offset)) stats.undeclaredSinks++
         return true

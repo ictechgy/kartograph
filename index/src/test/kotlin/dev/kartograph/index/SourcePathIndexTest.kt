@@ -146,6 +146,20 @@ class SourcePathIndexTest {
     }
 
     @Test
+    fun `spaces inside a backticked package segment are part of its name`(@TempDir root: Path) {
+        // 수정 전에는 app.`a b`를 app.ab로 읽어, 다른 package의 정점에 이 파일의 경로를 붙이고 실제 정점과는 맞지 않았다.
+        root.resolve("src/main/kotlin/Source.kt").also { it.parent.createDirectories(); it.writeText("package app . `a b`\nclass Source") }
+        val spaced = node("class:app/a b/Source", "Source", "Source.kt")
+        val joined = node("class:app/ab/Source", "Source", "Source.kt")
+        val matched = SourcePathIndex.resolve(CodeGraph(listOf(spaced), emptyList()), root)
+        assertEquals(mapOf(spaced.id to "src/main/kotlin/Source.kt"), matched.byNodeId)
+        assertEquals(emptyList(), matched.limitations)
+        val unrelated = SourcePathIndex.resolve(CodeGraph(listOf(joined), emptyList()), root)
+        assertEquals(emptyMap(), unrelated.byNodeId)
+        assertTrue(unrelated.limitations.any { "1 with a same-named source file whose package could not be matched" in it }, unrelated.limitations.toString())
+    }
+
+    @Test
     fun `project root alias and internal file links stay inside the root`(@TempDir root: Path) {
         val project = root.resolve("project").createDirectories()
         write(project, "src/Local.kt")

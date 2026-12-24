@@ -152,9 +152,24 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
 /** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
 internal fun primaryConstructorParameter(file: RouteSourceFile, type: RouteTypeDecl, name: String): Pair<String, SourceParameter>? {
-    if (file.isJava) return null
-    val open = primaryConstructorOpen(file.masked, type) ?: return null
-    val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
+    val (open, close) = primaryConstructorRange(file, type) ?: return null
     val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
     return file.code.substring(type.start, open) to parameter
+}
+
+/**
+ * Kotlin [type]의 주 생성자가 [name]을 선언했을 수 있는지 본다. 읽지 못한 매개변수(모르는 어노테이션 모양 등)는 그 원문에 이름이 있으면
+ * 선언했다고 본다 — 없다고 읽으면 호출자가 다른 파일의 같은 이름 상수로 넘어간다.
+ */
+internal fun primaryConstructorMayDeclare(file: RouteSourceFile, type: RouteTypeDecl, name: String): Boolean {
+    val (open, close) = primaryConstructorRange(file, type) ?: return false
+    return callArguments(file.masked, open, close).any { text ->
+        kotlinSourceParameter(text)?.let { it.name == name } ?: Regex("\\b${Regex.escape(name)}\\b").containsMatchIn(text)
+    }
+}
+
+private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl): Pair<Int, Int>? {
+    if (file.isJava) return null
+    val open = primaryConstructorOpen(file.masked, type) ?: return null
+    return balancedEnd(file.code, open).takeIf { it > open }?.let { open to it }
 }

@@ -29,12 +29,12 @@ internal class RouteSourceFile(
 
     /** 선언된 패키지다. 없으면 빈 문자열이다. */
     val packageName: String = PACKAGE.find(masked)?.let { match ->
-        code.substring(match.groups[1]!!.range).replace(QUOTED_NAME_NOISE, "")
+        declaredPath(code.substring(match.groups[1]!!.range))
     }.orEmpty()
 
     /** import 목록이다(별칭 포함). */
     val imports: List<RouteImport> = IMPORT.findAll(masked).map { match ->
-        RouteImport(match.groupValues[1].replace(QUOTED_NAME_NOISE, ""), match.groupValues[2].replace("`", "").ifEmpty { null })
+        RouteImport(declaredPath(code.substring(match.groups[1]!!.range)), match.groups[2]?.let { declaredPath(code.substring(it.range)) })
     }.toList()
 
     /** bounded parameter scan이 완성되지 않으면 호출자는 파일 전체의 선언 위치 추측을 중단한다. */
@@ -53,8 +53,8 @@ internal class RouteSourceFile(
     /** 범위([localScopes]) 시작 위치 → 그 안의 지역 선언 색인(이름 → 위치 오름차순)이다. [localDeclaration]이 처음 볼 때 만든다. */
     private val localIndexes = HashMap<Int, Map<String, List<LocalSite>>>()
 
-    /** 범위 시작 위치 → 그 범위가 묶는 이름들이다. [bindings]가 처음 볼 때 만든다. */
-    private val localBindings = HashMap<Int, Set<String>>()
+    /** 범위 시작 위치 → 그 범위가 묶는 이름과 그 위치들이다. [bindings]가 처음 볼 때 만든다. */
+    private val localBindings = HashMap<Int, Map<String, List<Int>>>()
 
     /** 타입 선언(class·interface·object·companion, Java `enum`·`record`)이다. */
     val types: List<RouteTypeDecl> = collectTypes()
@@ -173,38 +173,82 @@ internal class RouteSourceFile(
      */
     fun isShadowed(name: String, offset: Int): Boolean =
         localDeclaration(name, offset) != null || localScopes(offset).any { binds(it, name) } ||
-            types.any { offset in it.start..it.headerEnd && primaryConstructorParameter(this, it, name) != null }
+            types.any { offset in it.start..it.headerEnd && primaryConstructorMayDeclare(this, it, name) }
 
     /** [scope]가 [name]을 매개변수나 [bindings]로 묶는지 본다. */
     fun binds(scope: RouteFunctionDecl, name: String): Boolean = scope.parameters.any { it.name == name } || name in bindings(scope)
 
     /**
-     * [scope]가 [localDeclaration]이 모르는 모양으로 묶는 이름들이다 — 람다·반복문·catch 매개변수, 구조 분해, 초기식 없는 선언, Java 지역
-     * 변수다. 묶인 범위는 따지지 않는다. 값을 모르는 이름을 같은 이름의 상수로 바꾸지 않으려는 판정이라 넓게 잡으면 dynamic이 늘 뿐이다.
-     * 범위마다 한 번 모은다.
+     * [scope]가 초기식 있는 `val`·`var`가 아닌 모양으로 묶는 이름들과 그 위치다 — 람다·반복문·catch 매개변수, 구조 분해, 초기식 없는 선언,
+     * 백틱으로 감싼 이름, 읽지 못한 함수 매개변수, Java 지역 변수다. [binds]는 묶인 범위를 따지지 않는다. 값을 모르는 이름을 같은 이름의
+     * 상수로 바꾸지 않으려는 판정이라 넓게 잡으면 dynamic이 늘 뿐이다. 범위마다 한 번 모은다.
      */
-    private fun bindings(scope: RouteFunctionDecl): Set<String> = localBindings.getOrPut(scope.start) {
+    private fun bindings(scope: RouteFunctionDecl): Map<String, List<Int>> = localBindings.getOrPut(scope.start) {
         val body = masked.substring(scope.start, (scope.end + 1).coerceIn(scope.start, masked.length))
-        (if (isJava) JAVA_BINDINGS else KOTLIN_BINDINGS).flatMapTo(HashSet()) { pattern ->
-            pattern.findAll(body).flatMap { match -> match.groupValues.drop(1).flatMap { group -> IDENTIFIER.findAll(group).map { it.value } } }
-        }
+        val header = body.take((scope.bodyStart - scope.start).coerceAtLeast(0))
+        val matches = if (isJava) JAVA_BINDINGS.flatMap { it.findAll(body) } else KOTLIN_BINDINGS.flatMap { it.findAll(body) } + KOTLIN_PARAMETER_NAME.findAll(header)
+        matches.flatMap { match -> match.groups.drop(1).filterNotNull() }
+            .flatMap { group -> IDENTIFIER.findAll(group.value).map { it.value to scope.start + group.range.first + it.range.first } }
+            .groupBy({ it.first }, { it.second })
     }
 
     /** [offset]이 확장 함수나 [receiverLambdas] 안인지 본다. 거기서는 수신 객체의 속성이 파일 밖 이름보다 가깝다. */
     fun hasImplicitReceiver(offset: Int): Boolean =
         enclosingFunctions(offset).any { it.isExtension } || receiverLambdas.any { offset in it }
 
-    /** [start]에 있는 선언과 같은 줄에서 그 앞에 쓴 수식어 원문이다. */
+    /** [start]에 있는 선언 앞에 쓴 수식어들이다. 다음 줄에 쓴 선언의 수식어도 읽고, 사이의 어노테이션은 건너뛴다. */
     fun modifiersBefore(start: Int): String {
-        var from = start
-        while (from > 0 && masked[from - 1] !in "\n;{}") from--
-        return masked.substring(from, start)
+        val modifiers = ArrayDeque<String>()
+        // Java `@interface`의 `@`는 선언 키워드의 일부다.
+        var end = if (masked.getOrNull(start - 1) == '@') start - 1 else start
+        while (true) {
+            while (end > 0 && masked[end - 1].isWhitespace()) end--
+            var from = end
+            while (from > 0 && (Character.isJavaIdentifierPart(masked[from - 1]) || masked[from - 1] == '-')) from--
+            val word = masked.substring(from, end)
+            if (word in DECLARATION_MODIFIERS && masked.getOrNull(from - 1)?.let { it in "@.:=" } != true) { modifiers.addFirst(word); end = from }
+            else end = annotationStart(end) ?: break
+        }
+        return modifiers.joinToString(" ")
+    }
+
+    /** [end]에서 끝나는 어노테이션의 `@` 위치다. 어노테이션이 아니면 null이다. */
+    private fun annotationStart(end: Int): Int? {
+        var index = end
+        fun skipSpacesBack() { while (index > 0 && masked[index - 1].isWhitespace()) index-- }
+        while (index > 0 && masked[index - 1] in ")>]") {
+            index = openingBefore(index)
+            skipSpacesBack()
+            if (masked.getOrNull(index - 1) == '@') return index - 1
+        }
+        while (index > 0 && (Character.isJavaIdentifierPart(masked[index - 1]) || masked[index - 1] in ".:`")) index--
+        return (index - 1).takeIf { index in 1 until end && masked[it] == '@' }
+    }
+
+    /** [end] 바로 앞의 닫는 괄호와 짝인 여는 괄호의 위치다. 꺾쇠는 `->`를 세지 않는다. 짝이 없으면 0이다. */
+    private fun openingBefore(end: Int): Int {
+        val angle = masked[end - 1] == '>'
+        var depth = 0
+        var index = end
+        while (index > 0) {
+            index--
+            when (masked[index]) {
+                ')', ']', '}' -> depth++
+                '(', '[', '{' -> depth--
+                '>' -> if (angle && masked.getOrNull(index - 1) != '-') depth++
+                '<' -> if (angle) depth--
+            }
+            if (depth == 0) return index
+        }
+        return 0
     }
 
     /**
-     * [offset]보다 앞서고 그 위치까지 블록이 열려 있는 `val`·`var` 선언을 안쪽 범위([localScopes])부터 찾는다. 안쪽 범위가 같은 이름을 값을
-     * 모르는 모양(매개변수 등)으로 묶으면 바깥으로 나가지 않는다.
+     * [offset]보다 앞서고 그 위치까지 블록이 열려 있는 `val`·`var` 선언을 안쪽 범위([localScopes])부터 찾는다. 같은 이름을 값을 모르는
+     * 모양(매개변수 등)으로 묶은 자리가 더 가까우면 null이다.
      * 함수 머리(매개변수 어노테이션·기본값) 안의 위치에서는 몸체의 지역 선언이 보이지 않으므로 null이다.
+     * 지역 클래스나 익명 객체에서는 같은 이름을 멤버와 바깥 함수가 모두 줄 수 있으므로, 바깥 함수의 선언을 찾았거나 찾은 것이 멤버인데 같은
+     * 이름의 지역 선언도 보이면 [RouteLocal.isVal]이 거짓이다.
      *
      * 함수마다 한 번 만든 색인([indexLocals])에서 찾는다. 예전에는 부를 때마다 이름별 정규식을 만들고 파일을 사용 위치까지
      * 복사해 함수 몸체를 다시 훑었다. 그래서 펼침 예산(1만 번)을 다 쓰는 호출 지점 하나가 예산 × 파일 크기만큼 일했다.
@@ -213,19 +257,39 @@ internal class RouteSourceFile(
      */
     fun localDeclaration(name: String, offset: Int): RouteLocal? {
         val use = offset.coerceAtMost(masked.length)
-        for (scope in localScopes(offset)) {
-            // 사용 위치 앞에서 끝나고 그 위치까지 블록이 열려 있는 마지막 선언이다([inScope]와 같은 판정).
-            val site = localIndexes.getOrPut(scope.start) { indexLocals(scope) }[name]?.lastOrNull { it.end <= use && it.scopeEnd >= use }
-            if (site != null) return site.local ?: RouteLocal(site.isVal, code.substring(site.end, statementEnd(site.end)).trim()).also { site.local = it }
+        localScopes(offset).forEachIndexed { index, scope ->
+            val site = lastSite(scope, name, use) { true }
+            if (site != null) {
+                val local = site.local ?: readLocal(site).also { site.local = it }
+                val ambiguous = local?.isVal == true && (index > 0 && memberScopeTypes(offset).any { it.start > scope.start } ||
+                    site.isMember && localScopes(offset).any { outer -> binds(outer, name) || lastSite(outer, name, use) { !isMember(it) } != null })
+                return if (ambiguous) local?.copy(isVal = false) else local
+            }
             if (binds(scope, name)) return null
         }
         return null
     }
 
+    /** [scope]의 색인에서 [use] 앞에서 끝나고 그 위치까지 블록이 열려 있는([inScope]와 같은 판정) 마지막 [name] 선언이다. */
+    private inline fun lastSite(scope: RouteFunctionDecl, name: String, use: Int, matches: (LocalSite) -> Boolean): LocalSite? =
+        localIndexes.getOrPut(scope.start) { indexLocals(scope) }[name]?.lastOrNull { it.end <= use && it.scopeEnd >= use && matches(it) }
+
+    /** 함수 안에 쓴 지역 클래스나 익명 객체의 멤버인지 본다. 색인은 함수 몸체 전체를 훑으므로 멤버도 담는다. */
+    private fun isMember(site: LocalSite): Boolean = (types + anonymousTypes).any { it.bodyEnd == site.scopeEnd }
+
+    /** [site]의 초기식을 읽는다. 초기식이 있는 `val`·`var`가 아니면 null이다. */
+    private fun readLocal(site: LocalSite): RouteLocal? {
+        if (!site.initialized) return null
+        site.isMember = isMember(site)
+        val start = skipWhitespace(site.end)
+        return RouteLocal(site.isVal, code.substring(start, statementEnd(site.end).coerceAtLeast(start)).trim(), site.start, start)
+    }
+
     /**
      * [function] 몸체의 지역 선언을 한 번 훑어 모은다. 예전에 이름마다 만들던 정규식
      * `\b(val|var)\s+NAME\b\s*(?::[^=\n]+)?=(?!=)`과 같은 선언을 고른다. 머리(`val NAME`)를 먼저 찾고 그 자리에서 꼬리를 맞춰 본다.
-     * 같은 이름의 앞 선언 범위 안에서 시작한 머리는 그 정규식의 겹치지 않는 찾기처럼 건너뛴다.
+     * 같은 이름의 앞 선언 범위 안에서 시작한 머리는 그 정규식의 겹치지 않는 찾기처럼 건너뛴다. [bindings]의 자리도 함께 넣어, 더 가까운
+     * 람다 매개변수를 지나쳐 바깥 `val`을 고르지 않게 한다.
      *
      * 함수 밖은 훑지 않는다. 경계는 투명하게 둬서 `\b`·`(?!=)`가 함수 경계 너머 문자를 원문 그대로 본다. 예전 구현은 사용
      * 위치에서 잘라 낸 끝을 입력 끝으로 봤으므로 `x ==`의 둘째 `=`에서 묻는 경우만 다르다. 해석기가 묻는 위치는 식의 시작이라
@@ -248,7 +312,12 @@ internal class RouteSourceFile(
             sites += LocalSite(name, heads.start(), tail.end(), heads.group(1) == "val")
             lastEnd[name] = tail.end()
         }
+        bindings(function).forEach { (name, offsets) -> if (name in lastEnd) offsets.mapTo(sites) { LocalSite(name, it, it + name.length, isVal = false, initialized = false) } }
+        sites.sortBy { it.start }
         closeScopes(sites, limit)
+        // 함수 안에 쓴 타입의 주 생성자 매개변수는 그 타입 안에서만 보인다.
+        val headers = types.filter { it.start in searchStart until limit }
+        sites.filterNot { it.initialized }.forEach { site -> headers.lastOrNull { site.start in it.start..it.headerEnd }?.let { site.scopeEnd = maxOf(it.bodyEnd, it.headerEnd) } }
         return sites.groupBy { it.name }
     }
 
@@ -422,15 +491,16 @@ internal class RouteSourceFile(
     }
 
     /**
-     * 멤버 하나의 지역 범위다. 이름을 묶는 자리가 없으면 null이다. Kotlin은 보조 생성자·setter의 매개변수나 첫 중괄호에서 시작한다 — 그 앞에
-     * 있는 속성 자신의 이름은 지역 이름이 아니다. Java는 [JAVA_BINDINGS]가 생성자 매개변수도 읽는다.
+     * 멤버 하나의 지역 범위다. 이름을 묶는 자리가 없으면 null이다. Kotlin은 보조 생성자·setter·백틱 이름 함수의 매개변수나 첫 중괄호에서
+     * 시작한다 — 그 앞에 있는 속성 자신의 이름은 지역 이름이 아니다. Java는 [JAVA_BINDINGS]가 생성자 매개변수도 읽는다.
      */
     private fun memberScope(member: MemberScan, end: Int): RouteFunctionDecl? {
         val lists = if (isJava) emptyList() else PARAMETERIZED_MEMBER.findAll(masked.substring(member.start, end)).map { member.start + it.range.last }.toList()
         val start = listOfNotNull(lists.firstOrNull(), member.brace.takeIf { it >= 0 }).minOrNull()?.let { if (isJava) member.start else it } ?: return null
         val parameters = lists.flatMap { open ->
-            callArguments(code, open, balancedEnd(code, open).coerceAtLeast(open + 1)).mapNotNull { text ->
-                kotlinParameter(text) ?: text.trim().takeIf(IDENTIFIER::matches)?.let { RouteParameter(it, "") }
+            callArguments(masked, open, balancedEnd(code, open).coerceAtLeast(open + 1)).flatMap { text ->
+                // setter의 매개변수에는 타입이 없을 수 있다. 읽지 못한 매개변수는 그 안의 이름을 모두 묶은 것으로 본다.
+                kotlinParameter(text)?.let(::listOf) ?: IDENTIFIER.findAll(withoutAnnotations(text)).map { RouteParameter(it.value, "") }.toList()
             }
         }
         return RouteFunctionDecl("", start, start, end, parameters)
@@ -491,9 +561,9 @@ internal class RouteSourceFile(
         while (before >= 0 && masked[before].isWhitespace()) before--
         var after = newline + 1
         while (after < masked.length && masked[after].isWhitespace()) after++
-        return masked.getOrNull(before) in setOf(':', ',') || masked.getOrNull(after) in setOf('{', ':', ',') ||
-            masked.startsWith("where", after) || PRIMARY_CONSTRUCTOR.matchAt(masked, after) != null ||
-            masked.getOrNull(after) == '@' && constructorAfterAnnotations(after)
+        return masked.getOrNull(before) in setOf(':', ',', '.') || masked.getOrNull(after) in setOf('{', ':', ',', '.', '(', '<') ||
+            HEADER_KEYWORD.matchAt(masked, after) != null || DELEGATION_END.containsMatchIn(masked.substring((before - 2).coerceAtLeast(0), before + 1)) ||
+            PRIMARY_CONSTRUCTOR.matchAt(masked, after) != null || masked.getOrNull(after) == '@' && constructorAfterAnnotations(after)
     }
 
     /** sibling annotation을 타입 header로 삼지 않고 bounded annotation chain 뒤 constructor만 확인한다. */
@@ -501,17 +571,9 @@ internal class RouteSourceFile(
         val limit = maximumParameterChars?.let { (from + it).coerceAtMost(masked.length) } ?: masked.length
         var cursor = from
         while (cursor < limit && masked[cursor] == '@') {
-            cursor++
-            if (masked.getOrNull(cursor) == '[') { parameterScanIncomplete = true; return false }
-            val nameStart = cursor
-            while (cursor < limit && (Character.isJavaIdentifierPart(masked[cursor]) || masked[cursor] in setOf('.', ':'))) cursor++
-            if (cursor == nameStart) { parameterScanIncomplete = true; return false }
-            while (cursor < limit && masked[cursor].isWhitespace()) cursor++
-            if (masked.getOrNull(cursor) == '(') {
-                val end = balancedEnd(code, cursor, limit)
-                if (end < 0) { parameterScanIncomplete = true; return false }
-                cursor = end + 1
-            }
+            val end = annotationEnd(masked, cursor, limit)
+            if (end == cursor + 1) { parameterScanIncomplete = true; return false }
+            cursor = end
             while (cursor < limit && masked[cursor].isWhitespace()) cursor++
         }
         if (cursor >= limit) { parameterScanIncomplete = true; return false }
@@ -664,10 +726,14 @@ internal class RouteSourceFile(
      *
      * @property start `val`·`var`의 위치다
      * @property end `=` 다음 위치(초기식 시작)다
+     * @property initialized 초기식 있는 `val`·`var`다. 거짓이면 [bindings]의 자리이고 [start]와 [end]가 이름의 처음과 끝이다
      */
-    private class LocalSite(val name: String, val start: Int, val end: Int, val isVal: Boolean) {
+    private class LocalSite(val name: String, val start: Int, val end: Int, val isVal: Boolean, val initialized: Boolean = true) {
         /** 선언을 감싼 블록을 닫는 `}`의 위치다. 함수 안에서 닫히지 않으면 [Int.MAX_VALUE]다. */
         var scopeEnd: Int = Int.MAX_VALUE
+
+        /** 함수 안에 쓴 타입의 멤버다. [local]과 함께 정한다. */
+        var isMember: Boolean = false
 
         /** 처음 찾았을 때 만든 결과다. 초기식의 끝은 사용 위치와 무관하므로 다시 계산하지 않는다. */
         var local: RouteLocal? = null
@@ -683,12 +749,9 @@ internal class RouteSourceFile(
     }
 
     private companion object {
-        /** 한정 이름에서 지우는 공백과 백틱이다. Kotlin은 키워드 이름을 백틱으로 감싼다. */
-        val QUOTED_NAME_NOISE = Regex("[\\s`]+")
-        private const val NAME = "(?:[A-Za-z_]\\w*|`[^`\\n]+`)"
         // 한 줄에 여러 선언을 쓴 파일(`package a; import b.C; class D …`)도 읽는다.
-        val PACKAGE = Regex("(?m)^\\s*package\\s+($NAME(?:\\s*\\.\\s*$NAME)*)\\s*(?:;|$)")
-        val IMPORT = Regex("(?m)(?:^|(?<=;))\\s*import\\s+(?:static\\s+)?($NAME(?:\\s*\\.\\s*$NAME)*(?:\\s*\\.\\s*\\*)?)(?:\\s+as\\s+($NAME))?\\s*;?")
+        val PACKAGE = Regex("(?m)^\\s*package\\s+($DECLARED_PATH)\\s*(?:;|$)")
+        val IMPORT = Regex("(?m)(?:^|(?<=;))\\s*import\\s+(?:static\\s+)?($DECLARED_PATH(?:\\s*\\.\\s*\\*)?)(?:\\s+as\\s+($DECLARED_NAME))?\\s*;?")
         val TYPE_DECL = Regex("\\b(?:(class|interface|object)\\s+([A-Za-z_]\\w*)|companion\\s+object(?!\\s+[A-Za-z_]))")
         // `record`는 이름으로도 쓰이므로 뒤에 타입 머리가 이어질 때만 선언으로 본다.
         val JAVA_TYPE_DECL = Regex("\\b(class|interface|enum|record)\\s+([A-Za-z_]\\w*)(?=\\s*(?:[<({]|(?:extends|implements|permits)\\b))")
@@ -717,8 +780,11 @@ internal class RouteSourceFile(
         val EXPECT = Regex("\\bexpect\\b")
         val GETTER = Regex("get\\s*\\(")
         val SAME_LINE_GETTER = Regex("\\bget\\s*\\(\\s*\\)\\s*[={:]")
+        val HEADER_KEYWORD = Regex("(?:where|by)\\b")
+        val DELEGATION_END = Regex("\\bby$")
         val PRIMARY_CONSTRUCTOR = Regex("(?:(?:public|internal|protected|private)\\s+)?constructor\\b")
-        val PARAMETERIZED_MEMBER = Regex("\\b(?:constructor|set)\\s*\\(")
+        // 백틱으로 감싼 이름의 함수는 [functions]에 없으므로 매개변수를 여기서 읽는다.
+        val PARAMETERIZED_MEMBER = Regex("\\b(?:constructor|set|fun\\b[^()={}]*`[^`\\n]+`)\\s*\\(")
         val RECEIVER_LAMBDA = Regex("(?:\\bwith\\s*\\([^{}]*\\)|\\.\\s*(?:run|apply))\\s*\\{")
         /** 사슬에서 이름 다음에 올 수 있는 문자다. 다른 문자 앞의 이름은 앞 식의 끝이다. */
         val CHAIN_LINK = setOf('.', '(', '{', '[')
@@ -733,6 +799,13 @@ internal class RouteSourceFile(
                 "const\\b|lateinit\\b|suspend\\b|inline\\b|operator\\b|typealias\\b)",
         )
         val PRIVATE = Regex("\\bprivate\\b")
+
+        /** 선언 키워드 앞에 올 수 있는 Kotlin·Java 수식어다. `fun interface`·`enum class`의 앞 낱말도 넣는다. */
+        val DECLARATION_MODIFIERS = setOf(
+            "public", "protected", "private", "internal", "abstract", "final", "open", "sealed", "non-sealed", "static", "strictfp", "default",
+            "synchronized", "transient", "volatile", "native", "enum", "annotation", "data", "inner", "value", "inline", "fun", "companion", "expect",
+            "actual", "external", "const", "lateinit", "override", "suspend", "tailrec", "operator", "infix",
+        )
         val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
         val IDENTIFIER = Regex("[A-Za-z_]\\w*")
 
@@ -744,7 +817,11 @@ internal class RouteSourceFile(
             Regex("\\bcatch\\s*\\(\\s*(\\w+)"),
             Regex("\\b(?:val|var)\\s*\\(([^()]*)\\)"),
             Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)\\b(?!\\s*(?::[^=\\n]+)?=(?!=))"),
+            Regex("`([A-Za-z_]\\w*)`"),
         )
+
+        /** 함수 머리에서 타입 표기 앞의 이름이다. 매개변수 원문을 읽지 못해도(모르는 어노테이션 모양) 이름을 놓치지 않는다. */
+        val KOTLIN_PARAMETER_NAME = Regex("([A-Za-z_]\\w*)`?\\s*:")
 
         /** Java 람다 매개변수와 `타입 이름` 꼴의 지역 선언(`for`·`catch`·`instanceof` 패턴 포함)이다. */
         val JAVA_BINDINGS = listOf(
@@ -806,8 +883,15 @@ internal data class RouteConstant(
     val isPackagePrivate: Boolean = false,
 )
 
-/** 지역 선언이다. [isVal]이 거짓(`var`)이면 값을 증명하지 않는다. */
-internal data class RouteLocal(val isVal: Boolean, val initializer: String)
+/**
+ * 지역 선언이다.
+ *
+ * @property isVal 거짓(`var`)이면 값을 증명하지 않는다
+ * @property initializer 초기식 원문이다
+ * @property offset 선언(`val`·`var`) 위치다. 초기식의 이름은 사용 위치가 아니라 여기서 보이는 선언이다
+ * @property initializerOffset 초기식 원문이 시작하는 위치다
+ */
+internal data class RouteLocal(val isVal: Boolean, val initializer: String, val offset: Int, val initializerOffset: Int)
 
 /**
  * 경로 식을 [UrlPart] 조각으로 푸는 해석기다.
@@ -831,7 +915,7 @@ internal class RoutePathResolver(
     fun parts(expression: String, offset: Int): List<UrlPart> {
         val budget = ExpansionBudget()
         val resolved = parts(expression, offset, 0, budget)
-        return if (budget.exhausted) listOf(UrlPart.Value(unwrapParentheses(expression.trim()))) else resolved
+        return if (budget.exhausted) listOf(UrlPart.Value(unwrapParentheses(expression.trim()), offset)) else resolved
     }
 
     /**
@@ -839,24 +923,23 @@ internal class RoutePathResolver(
      * 본문은 새로 만든 문자 수로 센다.
      */
     private fun parts(expression: String, offset: Int, depth: Int, budget: ExpansionBudget): List<UrlPart> {
-        if (!budget.scan(expression.length)) return listOf(UrlPart.Value(expression))
+        if (!budget.scan(expression.length)) return listOf(UrlPart.Value(expression, offset))
         val trimmed = unwrapParentheses(expression.trim())
-        if (depth > MAX_DEPTH || trimmed.isEmpty() || !budget.step()) return listOf(UrlPart.Value(trimmed))
+        if (depth > MAX_DEPTH || trimmed.isEmpty() || !budget.step()) return listOf(UrlPart.Value(trimmed, offset))
         val terms = splitConcatenation(trimmed)
         if (terms.size > 1) return terms.flatMap { parts(it, offset, depth + 1, budget) }
         stringLiteralBody(trimmed)?.let { (body, raw) ->
-            return if (budget.produce(body.length)) templateParts(body, raw, offset, depth, budget) else listOf(UrlPart.Value(trimmed))
+            return if (budget.produce(body.length)) templateParts(body, raw, offset, depth, budget) else listOf(UrlPart.Value(trimmed, offset))
         }
-        return reference(trimmed, offset, depth, budget) ?: listOf(UrlPart.Value(trimmed))
+        return reference(trimmed, offset, depth, budget) ?: listOf(UrlPart.Value(trimmed, offset))
     }
 
     /** 문자열 리터럴 인자 값을 푼다 — 보간이 있거나 리터럴이 아니면 null이다. 펼침이 예산을 넘어도 null이다. */
     fun literalValue(expression: String, offset: Int): String? = literalValue(expression, offset, 0, ExpansionBudget())
 
     /**
-     * 펼침 도중의 증명(query 꼬리 접두사)은 바깥 호출의 [depth]와 [budget]을 이어 쓴다. 지역 `val`은 사용 위치에서 찾으므로
-     * 자기 이름을 가린 `val`이나 서로를 가리키는 `val`은 증명이 같은 선언으로 돌아온다. 깊이를 0으로 되돌리면 [MAX_DEPTH]가
-     * 그 순환을 끊지 못하고, 펼침 예산은 횟수만 세므로 예산보다 스택이 먼저 고갈된다.
+     * 펼침 도중의 증명(query 꼬리 접두사)은 바깥 호출의 [depth]와 [budget]을 이어 쓴다. 서로를 가리키는 상수는 증명이 같은 선언으로
+     * 돌아온다. 깊이를 0으로 되돌리면 [MAX_DEPTH]가 그 순환을 끊지 못하고, 펼침 예산은 횟수만 세므로 예산보다 스택이 먼저 고갈된다.
      */
     private fun literalValue(expression: String, offset: Int, depth: Int, budget: ExpansionBudget): String? {
         val resolved = parts(expression, offset, depth, budget)
@@ -882,18 +965,21 @@ internal class RoutePathResolver(
         val resolved = resolver.parts(constant.expression, constant.offset, depth + 1, budget)
         if (resolved.any { it is UrlPart.QueryTail }) return null
         // 다른 파일에서만 뜻이 있는 이름을 남기면 호출자가 이 파일의 매개변수·선언으로 읽는다. 여기서 쓴 참조로 바꿔 남긴다.
-        return if (owner === file) resolved else resolved.map { if (it is UrlPart.Value) UrlPart.Value(expression) else it }
+        return if (owner === file) resolved else resolved.map { if (it is UrlPart.Value) UrlPart.Value(expression, offset) else it }
     }
 
-    /** 같은 함수 `val`은 query 꼬리 증명을 먼저 하고, 아니면 초기식을 따라간다. `var`는 값이 바뀔 수 있다. */
+    /**
+     * 지역 `val`은 query 꼬리 증명을 먼저 하고, 아니면 초기식을 따라간다. `var`는 값이 바뀔 수 있다. 초기식의 이름은 선언 위치에서 읽는다 —
+     * 사용 위치에서 읽으면 그 사이에 같은 이름을 다시 선언한 블록이나 지역 함수의 값이 섞인다.
+     */
     private fun localParts(expression: String, local: RouteLocal, offset: Int, depth: Int, budget: ExpansionBudget): List<UrlPart> {
-        if (!local.isVal) return listOf(UrlPart.Value(expression))
+        if (!local.isVal) return listOf(UrlPart.Value(expression, offset))
         // query 꼬리 증명은 초기식을 처음부터 읽는다.
-        if (!budget.scan(local.initializer.length)) return listOf(UrlPart.Value(expression))
-        if (provesQueryTail(local.initializer, offset, depth, budget)) return listOf(UrlPart.QueryTail(expression))
-        val resolved = parts(local.initializer, offset, depth + 1, budget)
+        if (!budget.scan(local.initializer.length)) return listOf(UrlPart.Value(expression, offset))
+        if (provesQueryTail(local.initializer, local.offset, depth, budget)) return listOf(UrlPart.QueryTail(expression))
+        val resolved = parts(local.initializer, local.offset, depth + 1, budget)
         val opaque = resolved.size == 1 && resolved.single() is UrlPart.Value
-        return if (opaque) listOf(UrlPart.Value(expression)) else resolved
+        return if (opaque) listOf(UrlPart.Value(expression, offset)) else resolved
     }
 
     /**
@@ -994,8 +1080,8 @@ internal class RoutePathResolver(
     /** 보간 식 하나를 따라간다 — 참조가 아니면 값 조각이다. 보간 하나가 펼침 한 번이다. */
     private fun interpolation(expression: String, offset: Int, depth: Int, budget: ExpansionBudget): List<UrlPart> {
         val trimmed = expression.trim()
-        if (!budget.step()) return listOf(UrlPart.Value(trimmed))
-        return reference(trimmed, offset, depth + 1, budget) ?: listOf(UrlPart.Value(trimmed))
+        if (!budget.step()) return listOf(UrlPart.Value(trimmed, offset))
+        return reference(trimmed, offset, depth + 1, budget) ?: listOf(UrlPart.Value(trimmed, offset))
     }
 
     private companion object {

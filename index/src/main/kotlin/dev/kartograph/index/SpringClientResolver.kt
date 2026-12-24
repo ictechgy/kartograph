@@ -389,7 +389,7 @@ internal class SpringClientResolver(
                 when (part) {
                     is UrlPart.Literal -> part.text
                     is UrlPart.Value -> {
-                        val resolved = part.expression.takeIf(REFERENCE::matches)?.let { referenceValue(file, it.replace(WHITESPACE, ""), offset, budget) }
+                        val resolved = part.expression.takeIf(REFERENCE::matches)?.let { referenceValue(file, it.replace(WHITESPACE, ""), part.offset ?: offset, budget) }
                         profileDependent = profileDependent || resolved?.profileDependent == true
                         resolved?.text ?: return SpringStringValue(null, resolved?.ref)
                     }

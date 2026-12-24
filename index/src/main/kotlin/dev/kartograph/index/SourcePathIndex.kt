@@ -156,15 +156,14 @@ public object SourcePathIndex {
                 val source = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString()
                 val templates = !path.toString().endsWith(".java")
-                val masked = maskStringContents(stripComments(source, templates), templates).removePrefix("\uFEFF")
-                PACKAGE_DECLARATION.find(masked)?.groupValues?.get(1)?.replace(Regex("[\\s`]+"), "")
+                val code = stripComments(source, templates).removePrefix("\uFEFF")
+                PACKAGE_DECLARATION.find(maskStringContents(code, templates))?.let { declaredPath(code.substring(it.groups[1]!!.range)) }
             }
         }
     } catch (_: IOException) { null } catch (_: SecurityException) { null }
 
     /** Kotlin은 키워드 이름을 백틱으로 감싼다(`` package app.`when` ``). JVM 이름에는 백틱이 없다. */
-    private const val PACKAGE_SEGMENT = "(?:[A-Za-z_]\\w*|`[^`\\n]+`)"
-    private val PACKAGE_DECLARATION = Regex("(?m)^\\s*package\\s+($PACKAGE_SEGMENT(?:\\s*\\.\\s*$PACKAGE_SEGMENT)*)\\s*(?:;|$)")
+    private val PACKAGE_DECLARATION = Regex("(?m)^\\s*package\\s+($DECLARED_PATH)\\s*(?:;|$)")
 
     /**
      * 위치를 복원하지 못한 정점 수를 계량된 한계로 만든다.

@@ -196,8 +196,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
                 file.localDeclaration(trimmed, start)?.takeIf { it.isVal }?.let { local ->
                     val initializer = local.initializer
                     if (initializer.contains("UriComponentsBuilder") || URI_WRAPPER.matches(initializer.trim())) {
-                        val position = file.code.lastIndexOf(initializer, start).takeIf { it >= 0 } ?: return null
-                        return urlExpression(initializer, position, depth + 1)
+                        return urlExpression(initializer, local.initializerOffset, depth + 1)
                     }
                 }
             }
@@ -211,7 +210,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
             var leadingRef: String? = null
             val parts = paths.parts(text, offset).mapIndexed { index, part ->
                 if (part !is UrlPart.Value || !REFERENCE.matches(part.expression)) return@mapIndexed part
-                val value = resolver.stringValue(file, part.expression, offset)
+                val value = resolver.stringValue(file, part.expression, part.offset ?: offset)
                 profileDependent = profileDependent || value.profileDependent
                 if (value.text == null && index == 0) leadingRef = value.ref
                 value.text?.let { UrlPart.Literal(it) } ?: part

@@ -616,6 +616,232 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a captured local is read where it is declared`() {
+        // 수정 전에는 full의 초기식을 안쪽 함수에서 다시 풀어 호출하지 않는 wrong.example을 확정했다.
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun outerParameter(root: String) {
+                val full = root + "/x"
+                fun parameterCall() { val root = "https://wrong.example"; URL(full).openConnection() }
+            }
+            fun outerLiteral() {
+                val root = "https://right.example"
+                val full = root + "/x"
+                fun literalCall() { val root = "https://wrong.example"; URL(full).openConnection() }
+            }
+            fun outerTemplate(root: String) {
+                val full = "${'$'}root/x"
+                fun templateCall() { val root = "https://wrong.example"; URL(full).openConnection() }
+            }
+            fun blockCall() {
+                val root = "https://right.example"
+                val full = root + "/block"
+                run { val root = "https://wrong.example"; URL(full).openConnection() }
+            }
+            fun outerSameName(root: String) {
+                val full = root + "/x"
+                fun sameNameCall(root: String) { URL(full).openConnection() }
+            }
+            fun outerQuery(suffix: String) {
+                val tail = if (suffix.isEmpty()) "" else "?q=" + suffix
+                fun queryCall() { val suffix = "/wrong"; URL("https://right.example/items" + tail).openConnection() }
+            }
+            fun outerPath() {
+                val mark = "/"
+                val tail = if (mark.isEmpty()) "" else mark + "x"
+                fun pathCall() { val mark = "?"; URL("https://right.example/items" + tail).openConnection() }
+            }
+            """,
+        )
+        val facts = scan()
+        // 매개변수를 이은 값은 경로 구조만 남는다. 안쪽에서 다시 선언한 이름이 호스트를 정하지 않는다.
+        listOf("parameterCall", "templateCall", "sameNameCall").forEach { name -> assertNull(facts.getValue(name).route?.authority, name) }
+        assertEquals(listOf("/x", "/block"), facts.channels("literalCall", "blockCall"))
+        listOf("literalCall", "blockCall", "queryCall").forEach { name -> assertEquals("right.example", facts.getValue(name).route?.authority, name) }
+        assertEquals(listOf("/items"), facts.channels("queryCall"))
+        // 안쪽의 `?`로 꼬리를 query라고 증명하면 실제 경로 /items/x를 /items로 확정한다.
+        assertTrue(facts.getValue("pathCall").let { it.dynamic || it.channel == "/items/x" }, facts.getValue("pathCall").channel)
+    }
+
+    @Test
+    fun `a nearer binding or a member type hides a captured local`() {
+        write("src/main/kotlin/app/Holder.kt", "package app\nopen class Holder { open val url: String = compute() }")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun lambdaCall(all: List<String>) { val url = "https://h.example/outer"; all.forEach { url -> URL(url).openConnection() } }
+            fun loopCall(all: List<String>) { val url = "https://h.example/outer"; for (url in all) { URL(url).openConnection() } }
+            fun destructuredCall(all: List<Pair<String, Int>>) { val url = "https://h.example/outer"; run { val (url, count) = all.first(); URL(url).openConnection() } }
+            fun afterCall(all: List<String>) { val url = "https://h.example/outer"; all.forEach { url -> println(url) }; run { val url = "https://h.example/inner"; URL(url).openConnection() } }
+            fun headerCall() {
+                val url = "https://h.example/outer"
+                class Local(val url: String) {
+                    val eager: Any = URL(url).openConnection()
+                }
+                URL(url).openConnection()
+            }
+            fun outerObject() {
+                val url = "https://h.example/outer"
+                val holder = object : Holder() { fun objectCall() { URL(url).openConnection() } }
+            }
+            fun initializerCall() {
+                val url = "https://h.example/outer"
+                val holder = object : Any() {
+                    val url: String = "https://h.example/member"
+                    init { val url: String = url; URL(url).openConnection() }
+                }
+            }
+            fun memberCall() {
+                val holder = object : Any() {
+                    val url: String = "https://h.example/member"
+                    init { URL(url).openConnection() }
+                }
+            }
+            """,
+        )
+        val facts = scan()
+        // 캡처한 지역 이름은 익명 객체의 멤버보다 먼저다. 둘 다 보이면 멤버의 값을 확정하지 않는다.
+        facts.assertDynamic("lambdaCall", "loopCall", "destructuredCall", "objectCall", "initializerCall")
+        // 지역 클래스의 생성자 매개변수는 그 클래스 안에서만 바깥 이름을 가린다.
+        val header = RouteCallScanner(project).scan(generatedAt = "2026-01-01T00:00:00Z").facts.filter { it.symbol?.qualifiedName.orEmpty().contains("headerCall") }
+        assertEquals(listOf(true, false), header.sortedBy { it.location.line }.map { it.dynamic }, header.toString())
+        assertEquals(listOf("/inner", "/member"), facts.channels("afterCall", "memberCall"))
+    }
+
+    @Test
+    fun `a member of a class declared in a function hides a package constant`() {
+        write("src/main/kotlin/app/Links.kt", "package app\nconst val link = \"https://h.example/wrong\"\nconst val free = \"https://h.example/free\"")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun outer(value: String) {
+                class Local {
+                    fun memberCall() { URL(link).openConnection() }
+                    // 다른 메서드의 지역 변수는 멤버가 아니다.
+                    fun freeCall() { URL(free).openConnection() }
+                    fun other() { val free = value; println(free) }
+                    val link: String = value
+                }
+                class Bodyless(val other: String)
+            }
+            """,
+        )
+        val facts = scan()
+        facts.assertDynamic("memberCall")
+        assertEquals(listOf("/free"), facts.channels("freeCall"))
+    }
+
+    @Test
+    fun `retrofit and spring urls read a captured local where it is declared`() {
+        write(
+            "src/main/kotlin/app/Api.kt",
+            """
+            package app
+
+            import org.springframework.web.client.RestTemplate
+            import retrofit2.Retrofit
+            import retrofit2.http.GET
+
+            interface Api { @GET("users") fun users(): Any }
+            fun outerRetrofit() {
+                val root = "https://right.example"
+                val base = root + "/v1/"
+                fun retrofitCall(): Api { val root = "https://wrong.example"; return Retrofit.Builder().baseUrl(base).build().create(Api::class.java) }
+            }
+            fun outerSpring() {
+                val root = "https://right.example"
+                val full = root + "/spring"
+                fun springCall() { val root = "https://wrong.example"; RestTemplate().getForObject(full, String::class.java) }
+            }
+            """,
+        )
+        val facts = scan()
+        assertEquals(listOf("/spring"), facts.channels("springCall"))
+        listOf("users", "springCall").forEach { name -> assertTrue(facts.getValue(name).route?.authority in listOf(null, "right.example"), name) }
+        assertEquals("right.example", facts.getValue("springCall").route?.authority)
+    }
+
+    @Test
+    fun `spaces after an annotation name do not hide a parameter or a getter`() {
+        // 수정 전에는 `@Named ("api")`의 괄호를 매개변수 이름 자리로 읽어, 같은 이름의 패키지 상수 /wrong을 확정했다.
+        write(
+            "src/main/kotlin/app/Config.kt",
+            """
+            package app
+
+            annotation class Named(val name: String)
+            annotation class Mark<T>(val name: String)
+            annotation class Inject
+            const val base = "https://h.example/wrong"
+            """,
+        )
+        val spellings = listOf("@Named(\"api\")", "@Named (\"api\")", "@Named\n(\"api\")", "@Mark<String>(\"a)\")", "@Mark <String> (\"a)\")", "@[Named (\"api\")]", "@param : Named (\"api\")", "@app . Named (\"api\")")
+        val constructors = listOf("@Inject constructor", "@Inject() constructor", "@Inject () constructor", "@Inject\n() internal constructor", "@[Inject ()] constructor")
+        write(
+            "src/main/kotlin/app/Parameters.kt",
+            "package app\nimport java.net.URL\n" +
+                spellings.mapIndexed { index, annotation -> "class Member$index(${annotation} private val base: String) { fun member$index() { URL(base).openConnection() } }" }.joinToString("\n") + "\n" +
+                spellings.mapIndexed { index, annotation -> "fun direct$index(${annotation.replace("@param : ", "@")} base: String) { URL(base).openConnection() }" }.joinToString("\n") + "\n" +
+                constructors.mapIndexed { index, head -> "class Made$index $head(private val base: String) { fun made$index() { URL(base).openConnection() } }" }.joinToString("\n") + "\n" +
+                // 대조: 함수 타입 앞의 어노테이션과 이름이 다른 매개변수는 상수를 가리지 않는다.
+                "class Free(@Named (\"base\") private val content: @Mark<String>(\"a\") () -> Unit) { fun free() { URL(base).openConnection() } }\n",
+        )
+        val facts = scan()
+        facts.assertDynamic(*(spellings.indices.map { "member$it" } + constructors.indices.map { "made$it" }).toTypedArray())
+        // 매개변수에서 온 URL은 호출자의 사실로 넘어가 여기서는 사실이 없다.
+        spellings.indices.forEach { index -> assertNull(facts["direct$index"], spellings[index]) }
+        assertEquals(listOf("/wrong"), facts.channels("free"))
+    }
+
+    @Test
+    fun `a getter after an annotation with arguments is found with and without spaces`() {
+        val annotations = listOf("@JvmName(\"fixed\")", "@JvmName (\"fixed\")", "@get:JvmName (\"fixed\")", "@Suppress (\"a\", \"b\") @JvmName\n(\"fixed\")", "@[JvmName (\"fixed\")]")
+        write(
+            "src/main/kotlin/app/Values.kt",
+            "package app\n" + annotations.mapIndexed { index, annotation -> "val value$index: String = \"https://h.example/short\"\n    $annotation\n    get() = field + \"/real\"" }.joinToString("\n") +
+                // 대조: 다음 선언의 어노테이션은 앞 속성의 getter가 아니다.
+                "\nval plain: String = \"https://h.example/plain\"\n@JvmName (\"other\")\nfun get() = 1\n",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            "package app\nimport java.net.URL\n" + (annotations.indices.map { "value$it" } + "plain").joinToString("\n") { "fun ${it}Call() { URL($it).openConnection() }" },
+        )
+        val facts = scan()
+        facts.assertDynamic(*annotations.indices.map { "value${it}Call" }.toTypedArray())
+        assertEquals(listOf("/plain"), facts.channels("plainCall"))
+    }
+
+    @Test
+    fun `a parameter that cannot be read does not fall through to a constant elsewhere`() {
+        // 컴파일되지 않는 머리라도 매개변수 이름이 원문에 있으면 다른 파일의 같은 이름 상수를 확정하지 않는다.
+        write("src/main/kotlin/app/Config.kt", "package app\nconst val base = \"https://h.example/wrong\"")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            class Broken(@Named ("api") = private val base: String) { fun broken() { URL(base).openConnection() } }
+            """,
+        )
+        scan().assertDynamic("broken")
+    }
+
+    @Test
     fun `a top-level value with a custom getter is not read from its initializer`() {
         // 수정 전에는 backing field의 초기값 /wrong/prop을 확정했다.
         write(
@@ -653,22 +879,42 @@ class RouteConstantResolutionTest {
         write("src/main/kotlin/app/Private.kt", "package app\nprivate object Urls { const val PATH = \"wrong/private\" }")
         // 같은 패키지의 별칭은 star import보다 가깝지만 어느 타입인지 풀지 않는다.
         write("src/main/kotlin/app/Alias.kt", "package app\ntypealias Routes = lib.Routes")
+        // 수식어는 앞줄에 쓸 수 있고, 사이에 어노테이션이 올 수 있다. 앞 선언의 private은 이 선언의 것이 아니다.
+        write("src/main/kotlin/lib/Lines.kt", "package lib\nobject NextLine { const val PATH = \"star/line\" }\nobject Marked { const val PATH = \"star/marked\" }\nobject Open { const val PATH = \"wrong/open\" }")
+        write(
+            "src/main/kotlin/app/Lines.kt",
+            """
+            package app
+
+            private
+            object NextLine { const val PATH = "wrong/line" }
+            private
+            @Suppress ("unused", "private")
+            data object Marked { const val PATH = "wrong/marked" }
+            private val hidden = 1
+            object Open { const val PATH = "package/open" }
+            """,
+        )
         write(
             "src/main/kotlin/app/Api.kt",
             """
             package app
 
+            import lib.*
             import net.*
             import retrofit2.http.GET
 
             interface Api {
+                @GET(NextLine.PATH) fun nextLine(): Any
+                @GET(Marked.PATH) fun marked(): Any
+                @GET(Open.PATH) fun open(): Any
                 @GET(Urls.PATH) fun star(): Any
                 @GET(Routes.PATH) fun alias(): Any
             }
             """,
         )
         val facts = scan()
-        assertEquals(listOf("/star/urls"), facts.channels("star"))
+        assertEquals(listOf("/star/urls", "/star/line", "/star/marked", "/package/open"), facts.channels("star", "nextLine", "marked", "open"))
         facts.assertDynamic("alias")
     }
 
@@ -677,6 +923,90 @@ class RouteConstantResolutionTest {
         write("src/main/kotlin/app/when/Urls.kt", "package app.`when`\nobject Urls { const val PATH = \"quoted/path\" }")
         write("src/main/kotlin/app/Api.kt", "package app\nimport app.`when`.Urls\nimport retrofit2.http.GET\ninterface Api { @GET(Urls.PATH) fun quoted(): Any }")
         assertEquals(listOf("/quoted/path"), scan().channels("quoted"))
+    }
+
+    @Test
+    fun `spaces inside a backticked name keep it apart from the joined name`() {
+        // 수정 전에는 백틱 안의 공백까지 지워 `API PATH`를 APIPATH로 읽고 /wrong을 확정했다.
+        write("src/main/kotlin/app/Urls.kt", "package app\nobject Urls {\n    const val `API PATH` = \"right\"\n    const val APIPATH = \"wrong\"\n}")
+        write("src/main/kotlin/app/ab/Paths.kt", "package app.ab\nconst val PLACE = \"wrong/place\"")
+        write("src/main/kotlin/app/quoted/Paths.kt", "package app.`a b`\nconst val PLACE = \"right/place\"")
+        write(
+            "src/main/kotlin/other/Api.kt",
+            """
+            package other
+
+            import app . `Urls` . `APIPATH` as `joined`
+            import app.Urls.`API PATH` as endpoint
+            import app.`a b`.PLACE
+            import retrofit2.http.GET
+
+            interface Api {
+                @GET(endpoint) fun spaced(): Any
+                @GET(joined) fun joinedName(): Any
+                @GET(PLACE) fun place(): Any
+            }
+            """,
+        )
+        val facts = scan()
+        facts.assertDynamic("spaced")
+        assertEquals(listOf("/wrong", "/right/place"), facts.channels("joinedName", "place"))
+    }
+
+    @Test
+    fun `a where segment in a supertype name does not start a constraint clause`() {
+        // 수정 전에는 `app.where.Root()`를 `app.`에서 잘라 인터페이스로 보고, import한 /wrong을 확정했다.
+        write("src/main/kotlin/app/where/Root.kt", "package app.where\nopen class Root { companion object { const val ROOT = \"right/base\" } }\nopen class Box<T> { companion object { const val ROOT = \"right/box\" } }")
+        write("src/main/kotlin/service/Root.kt", "package service\nconst val ROOT = \"wrong/import\"")
+        write(
+            "src/main/kotlin/client/Derived.kt",
+            """
+            package client
+
+            import app.where.Box
+            import app.where.Root
+            import retrofit2.http.GET
+            import service.ROOT
+
+            interface Tag<T>
+            class Qualified : app.where.Root() { interface Api { @GET(ROOT) fun qualified(): Any } }
+            class Spaced : app . where . Root () { interface Api { @GET(ROOT) fun spaced(): Any } }
+            class Constrained<T> : Root(), Tag<T> where T : Any, T : Comparable<T> { interface Api { @GET(ROOT) fun constrained(): Any } }
+            class Both<T> : app.where.Box<T>()
+                where T : Any { interface Api { @GET(ROOT) fun both(): Any } }
+            class OnlyInterface<T> : Tag<T> where T : Root { interface Api { @GET(ROOT) fun onlyInterface(): Any } }
+            class NoSupertype<T> where T : Root { interface Api { @GET(ROOT) fun noSupertype(): Any } }
+            class Cut : app.where. { interface Api { @GET(ROOT) fun cut(): Any } }
+            class Garbled : Tag<String> Root() { interface Api { @GET(ROOT) fun garbled(): Any } }
+            """,
+        )
+        val facts = scan()
+        assertEquals(listOf("/right/base", "/right/base", "/right/base", "/right/box"), facts.channels("qualified", "spaced", "constrained", "both"))
+        // 양성 대조: 제약절의 타입은 상위 타입이 아니므로 import가 답이다.
+        assertEquals(listOf("/wrong/import", "/wrong/import"), facts.channels("onlyInterface", "noSupertype"))
+        // 끝까지 읽지 못한 상위 타입은 클래스일 수 있다.
+        facts.assertDynamic("cut", "garbled")
+    }
+
+    @Test
+    fun `comparisons in constructor defaults are not type argument brackets`() {
+        write("src/main/kotlin/app/Base.kt", "package app\nopen class Base { companion object { const val ROOT = \"right/base\" } }\ninterface Tag<A, B>")
+        write("src/main/kotlin/service/Root.kt", "package service\nconst val ROOT = \"wrong/import\"")
+        write(
+            "src/main/kotlin/app/Derived.kt",
+            """
+            package app
+
+            import retrofit2.http.GET
+            import service.ROOT
+
+            class Greater(val ok: Boolean = 2 > 1) : Base() { interface Api { @GET(ROOT) fun greater(): Any } }
+            class Less(val ok: Boolean = 2 < 3) : Base() { interface Api { @GET(ROOT) fun less(): Any } }
+            class Plain(val ok: Boolean = true) : Base() { interface Api { @GET(ROOT) fun plain(): Any } }
+            class Argument(count: Int) : Tag<Int, (Int) -> Unit> by tag(count > 1, 2), Base() { interface Api { @GET(ROOT) fun argument(): Any } }
+            """,
+        )
+        assertEquals(List(4) { "/right/base" }, scan().channels("greater", "less", "plain", "argument"))
     }
 
     @Test

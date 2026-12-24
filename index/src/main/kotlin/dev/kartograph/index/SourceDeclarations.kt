@@ -79,8 +79,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private val propertiesByFile = java.util.IdentityHashMap<RouteSourceFile, List<SourceProperty>>()
     private val propertiesByName = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<SourceProperty>>>()
 
-    /** 파일별 Java 필드 이름 → 선언한 타입들이다. */
-    private val javaFieldOwners = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<RouteTypeDecl>>>()
+    /** 파일별 필드 이름 → 선언한 타입들이다([fieldOwners]). */
+    private val fieldOwnersByFile = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<RouteTypeDecl>>>()
 
     /** 프로젝트에서 `@Qualifier`로 선언한 어노테이션의 단순 이름이다. */
     val qualifierAnnotations: Set<String> by lazy {
@@ -241,7 +241,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             constants.size == 1 -> ConstantLookup.Found(file, constants.single())
             properties.size == 1 -> ConstantLookup.Declared(file, properties.single())
             primaryConstructorParameter(file, type, name) != null -> ConstantLookup.Declared(file, null)
-            // 속성으로 읽지 못한 Java 필드(`String A = "a", B = "b"`)와 익명 타입의 속성이다.
+            primaryConstructorMayDeclare(file, type, name) -> ConstantLookup.Blocked
+            // 속성으로 읽지 못한 Java 필드(`String A = "a", B = "b"`)와 함수 안에 쓴 타입의 속성, 익명 타입의 속성이다.
             type in fieldOwners(file)[name].orEmpty() -> ConstantLookup.Blocked
             type.name.isEmpty() && !file.isJava && Regex("\\b(?:val|var)\\s+${Regex.escape(name)}\\b").containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd)) ->
                 ConstantLookup.Blocked
@@ -249,14 +250,16 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         }
     }
 
-    /** Java 타입 몸체 바로 아래 필드와 record 구성 요소의 이름 → 선언한 타입들이다. */
-    private fun fieldOwners(file: RouteSourceFile): Map<String, List<RouteTypeDecl>> = javaFieldOwners.getOrPut(file) {
-        if (!file.isJava) return@getOrPut emptyMap()
-        val names = JAVA_DECLARATOR.findAll(file.masked).map { it.groups[1]!! }.toList()
-        val depths = file.nestingDepths(names.map { it.range.first } + file.types.map { it.bodyStart + 1 })
+    /** 타입 몸체 바로 아래 필드의 이름 → 선언한 타입들이다. Java 필드와 record 구성 요소, Kotlin 함수 안에 쓴 이름 있는 타입의 속성이다. */
+    private fun fieldOwners(file: RouteSourceFile): Map<String, List<RouteTypeDecl>> = fieldOwnersByFile.getOrPut(file) {
+        val owners = if (file.isJava) file.types else file.types.filter { it.bodyStart >= 0 && file.enclosingFunction(it.start) != null }
+        if (owners.isEmpty()) return@getOrPut emptyMap()
+        val names = (if (file.isJava) JAVA_DECLARATOR else KOTLIN_DECLARATOR).findAll(file.masked).map { it.groups[1]!! }.toList()
+        val depths = file.nestingDepths(names.map { it.range.first } + owners.map { it.bodyStart + 1 })
         val fields = names.mapNotNull { name ->
-            file.enclosingTypes(name.range.first).lastOrNull()?.takeIf { depths[it.bodyStart + 1] == depths[name.range.first] }?.let { name.value to it }
+            file.enclosingTypes(name.range.first).lastOrNull()?.takeIf { (file.isJava || it in owners) && depths[it.bodyStart + 1] == depths[name.range.first] }?.let { name.value to it }
         }
+        if (!file.isJava) return@getOrPut fields.groupBy({ it.first }, { it.second })
         val components = file.types.filter { file.masked.startsWith("record", it.start) }.flatMap { type ->
             JAVA_COMPONENT.findAll(file.masked.substring(type.start, type.headerEnd)).map { it.groupValues[1] to type }
         }
@@ -572,6 +575,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 "([A-Za-z_][\\w.]*(?:<[^;=(){}]*>)?(?:\\[\\])*)\\s+([A-Za-z_]\\w*)\\s*(=(?!=)|;)",
         )
 
+        private val KOTLIN_DECLARATOR = Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)")
         /** 타입 몸체의 필드 이름이다. 한 선언의 둘째 이름(`String A = "a", B = "b"`)도 읽는다. */
         private val JAVA_DECLARATOR = Regex("(?:[\\w>\\]]\\s+|,\\s*)([A-Za-z_]\\w*)\\s*(?=[=;,\\[])")
         private val JAVA_COMPONENT = Regex("[\\w>\\].]\\s+([A-Za-z_]\\w*)\\s*(?=[,)])")
