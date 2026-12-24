@@ -128,7 +128,7 @@ public class RouteCallScanner(
     private fun resolveWrapper(declaration: HttpWrapperDeclaration, files: List<RouteSourceFile>): ResolvedWrapper {
         val owner = declaration.owner
         val classMatch = files.firstNotNullOfOrNull { file ->
-            file.types.firstOrNull { type -> typeFqn(file, type) == owner }?.let { file to it }
+            file.addressableTypes.firstOrNull { type -> typeFqn(file, type) == owner }?.let { file to it }
         }
         if (classMatch != null) {
             val (file, type) = classMatch
@@ -231,7 +231,7 @@ public class RouteCallScanner(
 
     /** 파일이 래퍼 구현 자체(소유 타입 또는 최상위 래퍼 함수)를 선언하는지 본다. */
     private fun declaresWrapper(file: RouteSourceFile, wrapper: ResolvedWrapper): Boolean =
-        file.types.any { typeFqn(file, it) == wrapper.declaration.owner } ||
+        file.addressableTypes.any { typeFqn(file, it) == wrapper.declaration.owner } ||
             (!wrapper.isMember && file.packageName == wrapper.ownerPackage && file.functions.any { it.name == wrapper.declaration.name })
 
     private fun isTestSource(relative: String): Boolean = TestSourceSets.isTestSourcePath(relative)
@@ -457,10 +457,19 @@ private class RouteFileScan(
      * 한정자 없는 호출 이름 [name]을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
      * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수와 속성(`class Holder(val call: (String) -> String)`의 `call(…)`은
      * `Function1.invoke`다)이다. 멤버는 import한 함수와 최상위 함수보다 먼저다. Java에서는 필드가 메서드 이름을 가리지 않는다.
+     *
+     * 값은 부를 수 있을 때만 호출을 가린다([SourceScopes.mayBeInvoked]). `class Data(val call: String)`의 `call(…)`은 속성이 아니라 같은
+     * 이름의 함수다. 멤버는 호출 위치에서 인스턴스가 보이는 타입의 것만 센다([RouteSourceFile.instanceScopeTypes]) — `inner`가 아닌 중첩
+     * 타입 안에서는 바깥 클래스의 속성과 멤버 함수가 보이지 않는다.
      */
     private fun calleeShadowed(name: String, offset: Int): Boolean {
-        if (file.isBoundAt(name, offset) || !file.isJava && scopes.declaredByEnclosingType(file, name, offset)) return true
-        val scopeTypes = file.memberScopeTypes(offset).flatMap { listOfNotNull(it, file.companions[it.start]) }
+        if (file.isBoundAt(name, offset)) {
+            // 타입을 적은 지역 이름·매개변수만 부를 수 없다고 증명한다. 람다 매개변수처럼 타입을 모르면 가린다고 본다.
+            val declared = if (file.isJava) null else scopes.nearestType(file, name, offset) as? NearestType.Known
+            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset)) return true
+        }
+        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it) }) return true
+        val scopeTypes = (file.instanceScopeTypes(offset) + file.memberScopeTypes(offset).mapNotNull { file.companions[it.start] }).distinct()
         return file.functions.any { function ->
             if (function.name != name) return@any false
             // 식 몸체 함수의 끝은 다음 선언의 시작과 맞닿으므로, 감싸는 함수는 범위를 통째로 품는 것만 센다.
@@ -491,8 +500,10 @@ private class RouteFileScan(
     private fun typeShadowed(name: String, owner: String, offset: Int): Boolean {
         val chain = file.memberScopeTypes(offset)
         return file.types.any { type ->
-            if (type.name != name || typeFqn(file, type) == owner) return@any false
+            if (type.name != name) return@any false
+            // 지역 타입은 [typeFqn]이 실제 이름이 아니다. 래퍼와 같은 패키지에서는 그 값이 [owner]와 같아지므로 범위부터 본다.
             if (type !in file.addressableTypes) return@any type.start < offset && file.inScope(type.start, offset)
+            if (typeFqn(file, type) == owner) return@any false
             val parent = file.enclosingTypes(type.start).lastOrNull()
             parent != null && parent in chain
         }
@@ -506,10 +517,10 @@ private class RouteFileScan(
         }
     }
 
-    /** 호출이 [owner] 타입 몸체(중첩·동반 객체 포함) 안에 있는지 본다. */
+    /** 호출이 [owner] 타입 몸체(중첩·동반 객체 포함) 안에 있는지 본다. 같은 이름의 지역 타입은 [owner]가 아니다. */
     private fun insideOwner(owner: String, offset: Int): Boolean {
         val base = owner.removeSuffix(".Companion")
-        return file.enclosingTypes(offset).any { typeFqn(file, it) == base || typeFqn(file, it) == owner }
+        return file.enclosingTypes(offset).any { it in file.addressableTypes && (typeFqn(file, it) == base || typeFqn(file, it) == owner) }
     }
 
     /**

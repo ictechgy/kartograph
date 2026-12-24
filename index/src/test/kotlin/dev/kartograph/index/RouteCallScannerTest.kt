@@ -517,6 +517,168 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `a property hides a wrapper call only where it is declared, visible and callable`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            import dev.example.net.Endpoint
+            import dev.example.net.call
+            class Other { fun create(path: String) = path }
+            class UseCase { operator fun invoke(path: String) = path }
+            class Screen {
+                data class Item(val call: (String) -> String, val Api: Other)
+                fun load() = call("/real-screen")
+                fun other() = Api.create("/real-screen-companion")
+            }
+            class Holder(val Api: Other, val call: (String) -> String) {
+                fun member(path: String) = path
+                class StaticNested {
+                    fun realCall() = call("/real-in-nested")
+                    fun realCompanion() = Api.create("/real-companion-in-nested")
+                }
+                inner class Inner {
+                    fun shadowedCall() = call("/shadowed-in-inner")
+                    fun shadowedCompanion() = Api.create("/shadowed-companion-in-inner")
+                }
+                object Singleton { fun realCall() = call("/real-in-object") }
+                fun local() { class Local { fun shadowedCall() = call("/shadowed-in-local") } }
+                val anonymous = object : Runnable { override fun run() { call("/shadowed-in-anonymous") } }
+            }
+            class Members {
+                fun call(path: String) = path
+                class StaticNested { fun realCall() = call("/real-member-function-in-nested") }
+                inner class Inner { fun shadowedCall() = call("/shadowed-member-function-in-inner") }
+            }
+            class Shared {
+                companion object { val call: (String) -> String = { it } }
+                class StaticNested { fun shadowedCall() = call("/shadowed-companion-property") }
+            }
+            object Registry {
+                val call: (String) -> String = { it }
+                class StaticNested { fun shadowedCall() = call("/shadowed-object-property") }
+            }
+            class Data(val call: String, val Endpoint: Int) {
+                fun use() = call("/real-noncallable")
+                fun endpoint() = Endpoint("GET", "/real-constructor")
+            }
+            class Body {
+                val call = "text"
+                val Endpoint: List<String> = emptyList()
+                fun use() = call("/real-literal")
+                fun endpoint() = Endpoint("GET", "/real-list")
+            }
+            class Plain(val call: Other) { fun use() = call("/real-plain-class") }
+            class Invocable(val call: UseCase) { fun use() = call("/shadowed-invoke") }
+            class Library(val call: retrofit2.Call) { fun use() = call("/shadowed-unknown-type") }
+            fun parameter(call: String) = call("/real-parameter")
+            fun functionParameter(call: (String) -> String) = call("/shadowed-parameter")
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 속성은 선언한 타입의 것이고, `inner`가 아닌 중첩 타입에서는 바깥 인스턴스의 속성과 멤버 함수가 보이지 않는다. 부를 수 없는 값은
+        // 같은 이름의 함수·생성자 호출을 가리지 않는다. 가려진 호출의 실제 대상은 `Function1.invoke`, `Other.create`, `Members.call`이다.
+        assertEquals(
+            listOf(
+                "/real-companion-in-nested", "/real-constructor", "/real-in-nested", "/real-in-object", "/real-list", "/real-literal",
+                "/real-member-function-in-nested", "/real-noncallable", "/real-parameter", "/real-plain-class", "/real-screen",
+                "/real-screen-companion",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a receiver name bound in another lambda or as a plain constructor parameter is read where it is visible`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Api
+            class Other { fun get(path: String) = path }
+            val client = Other()
+            class ApiHolder(val client: Api) {
+                fun f(xs: List<Other>) {
+                    client.get("/before-client")
+                    xs.forEach { client -> client.get("/lambda-client") }
+                    client.get("/after-client")
+                }
+            }
+            class BodyHolder {
+                val client = Api()
+                fun f(xs: List<Other>) {
+                    client.get("/before-body-client")
+                    xs.forEach { client -> client.get("/lambda-body-client") }
+                    client.get("/after-body-client")
+                }
+            }
+            class NotAProp(client: Api) {
+                val first = client.get("/real-init")
+                val lazily = lazy { client.get("/real-init-lambda") }
+                val task = object : Runnable { override fun run() { client.get("/real-init-anonymous") } }
+                init { client.get("/real-init-block") }
+                val computed: String get() = client.get("/shadowed-getter")
+                fun f() = client.get("/shadowed-toplevel")
+                class Nested { fun g() = client.get("/shadowed-nested") }
+            }
+            class Outer(val client: Api) {
+                class StaticNested { fun g() = client.get("/shadowed-outer-instance") }
+                inner class Inner { fun g() = client.get("/real-inner") }
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 람다 안의 `client`와 일반 메서드·getter·중첩 타입의 `client`는 `Other`다(람다 매개변수, 파일의 최상위 속성).
+        assertEquals(
+            listOf(
+                "/after-body-client", "/after-client", "/before-body-client", "/before-client", "/real-init", "/real-init-anonymous",
+                "/real-init-block", "/real-init-lambda", "/real-inner",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a local type in the wrapper package is not the wrapper type`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/net/Local.kt",
+            """
+            package dev.example.net
+            fun samePackage() {
+                Endpoint("GET", "/same-before")
+                run {
+                    class Endpoint(val verb: String, val path: String)
+                    Endpoint("GET", "/same-shadowed")
+                }
+                Endpoint("GET", "/same-after")
+            }
+            fun sameTyped() {
+                class Api { fun get(path: String) = path; fun inside() = get("/same-shadowed-member") }
+                val obj: Api = Api()
+                obj.get("/same-shadowed-receiver")
+            }
+            fun realTyped() {
+                val obj: Api = Api()
+                obj.get("/same-real-receiver")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 안쪽 대상은 `LocalKt$samePackage$1$Endpoint`, `LocalKt$sameTyped$Api`다. 소스 사슬로 만든 이름만 래퍼와 같다.
+        assertEquals(
+            listOf("/same-after", "/same-before", "/same-real-receiver"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
     fun `an interpolated name outside ASCII is one dynamic value and does not stop the scan`() {
         val d = "$"
         write(

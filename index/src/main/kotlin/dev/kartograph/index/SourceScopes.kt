@@ -122,6 +122,10 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
      *
      * 파일 어딘가에 같은 이름을 다른 타입으로 선언한 자리가 있어도 여기서 보이는 가장 가까운 선언만 답이다. 그 선언의 타입을 읽지 못하면
      * (람다 매개변수, 구조 분해, 타입 표기 없는 호출 결과 등) 더 먼 선언으로 넘어가지 않고 [NearestType.Unknown]이다.
+     *
+     * 보이지 않는 선언은 지나친다. 같은 함수의 다른 람다가 묶은 이름은 그 람다 밖에서 보이지 않고, `inner`가 아닌 중첩 타입 안에서는 바깥
+     * 클래스의 인스턴스 속성이 보이지 않으며([RouteSourceFile.isStaticNested]), `val`·`var`가 없는 주 생성자 매개변수는 그 타입의 초기식과
+     * 초기화 블록에서만 보인다([constructorParameterVisible]).
      */
     fun nearestType(file: RouteSourceFile, name: String, offset: Int): NearestType {
         if (file.isJava) javaLocalType(file, name, offset)?.let { return it }
@@ -141,12 +145,15 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
             }
             if (file.declaredByLocalType(name, offset)) return NearestType.Unknown
         }
-        if (file.isShadowed(name, offset)) return NearestType.Unknown
+        // Kotlin은 위에서 묶인 범위를 따져 찾았다. 여기서 함수 전체를 다시 보면 다른 람다의 매개변수가 그 밖의 멤버 수신자를 가린다.
+        if (if (file.isJava) file.isShadowed(name, offset) else file.isBoundAt(name, offset)) return NearestType.Unknown
         val chain = file.enclosingTypes(offset)
+        var instance = true
         for (depth in chain.size downTo 0) {
             val owners = chain.take(depth)
+            val visible = owners.lastOrNull()?.let { owner -> (instance || file.isObject(owner)).also { if (file.isStaticNested(owner)) instance = false } } ?: true
             // 타입의 속성은 그 동반 객체의 속성보다 먼저다.
-            val found = propertiesOf(file, owners, name).ifEmpty {
+            val found = (if (visible) propertiesOf(file, owners, name) else emptyList()).ifEmpty {
                 owners.lastOrNull()?.let { file.companions[it.start] }?.let { propertiesOf(file, owners + it, name) }.orEmpty()
             }
             if (found.isNotEmpty()) {
@@ -156,11 +163,30 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                         ?.takeIf { property.getterBody == null && property.lazyBody == null }, property.start)
             }
             val owner = owners.lastOrNull() ?: continue
+            // 속성인 매개변수는 인스턴스 멤버이고, 아닌 매개변수는 초기식과 초기화 블록에서만 보인다. 보이지 않으면 바깥 선언으로 넘어간다.
+            val declared = if (primaryConstructorDeclaresProperty(file, owner, name)) visible else constructorParameterVisible(file, owner, offset)
+            if (!declared) continue
             // 주 생성자의 타입 표기는 그 타입의 중첩 타입도 본다.
             primaryConstructorParameter(file, owner, name)?.let { return typed(plainTypeName(it.second.rawType), owner.start + 1) }
             if (primaryConstructorMayDeclare(file, owner, name)) return NearestType.Unknown
         }
         return NearestType.Undeclared
+    }
+
+    /**
+     * Kotlin [type]의 `val`·`var`가 없는 주 생성자 매개변수가 [offset]에서 보이는지 본다. 그 타입의 머리, 속성 초기식, 초기화 블록이고 거기에
+     * 쓴 람다·익명 객체·지역 타입 안도 포함한다(그 익명 객체의 메서드도 매개변수를 붙잡는다). [type]의 멤버 함수와 속성 접근자, 멤버로
+     * 선언한 중첩 타입 안에서는 보이지 않는다 — `class NotAProp(client: Api) { fun f() = client.get(…) }`의 `client`는 바깥 선언이다.
+     * 보조 생성자의 몸체는 가리지 않는다.
+     */
+    fun constructorParameterVisible(file: RouteSourceFile, type: RouteTypeDecl, offset: Int): Boolean {
+        if (file.isJava) return false
+        val scope = file.memberScopeTypes(offset)
+        val inner = scope.takeWhile { it !== type }
+        if (inner.size == scope.size || inner.any(file::isNestedMember) || file.inAccessor(offset, type)) return false
+        // [type] 안에서 [offset]을 감싸는 가장 바깥 함수가 [type]의 멤버 함수면 그 몸체다. 초기식 안 익명 객체의 메서드는 아니다.
+        val function = file.functions.filter { it.start > type.start && offset in it.start..it.end }.minByOrNull { it.start }
+        return function == null || file.memberScopeTypes(function.start).firstOrNull() !== type
     }
 
     /** [owners] 사슬 바로 아래에 선언한 [name] 속성들이다. 빈 사슬이면 파일 최상위다. */
@@ -179,18 +205,65 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     private fun typed(name: String?, offset: Int): NearestType = name?.let { NearestType.Known(it, offset) } ?: NearestType.Unknown
 
     /**
-     * [offset]을 감싸는 타입(익명 타입 포함)이나 그 동반 객체가 [name] 속성·필드를 직접 선언하는지 본다. Kotlin은 주 생성자의 `val`·`var`
-     * 매개변수도 속성이고, 속성이 아닌 주 생성자 매개변수는 그 타입의 초기식과 초기화 블록에서만 보인다. 멤버는 import한 선언과 최상위
-     * 선언보다 가깝다. 물려받은 속성은 보지 않는다.
+     * [offset]을 감싸는 타입(익명 타입 포함)이나 그 동반 객체가 [name] 속성·필드를 직접 선언하는지 본다([enclosingMembers]). 멤버는 import한
+     * 선언과 최상위 선언보다 가깝다. 물려받은 속성은 보지 않는다.
      */
-    fun declaredByEnclosingType(file: RouteSourceFile, name: String, offset: Int): Boolean {
+    fun declaredByEnclosingType(file: RouteSourceFile, name: String, offset: Int): Boolean = enclosingMembers(file, name, offset).isNotEmpty()
+
+    /**
+     * [offset]에서 이름만으로 보이는, 감싸는 타입들과 그 동반 객체가 직접 선언한 [name] 속성·필드들이다(가까운 것부터).
+     *
+     * 속성은 선언한 타입의 것이다. 중첩 타입의 주 생성자에 쓴 `val`은 바깥 타입의 속성이 아니다. Kotlin은 주 생성자의 `val`·`var`
+     * 매개변수도 속성이고, 속성이 아닌 주 생성자 매개변수는 [constructorParameterVisible]인 자리에서만 센다. `inner`가 아닌 중첩 타입
+     * 안에서는 바깥 클래스의 인스턴스 속성을 세지 않는다([RouteSourceFile.instanceScopeTypes]) — 바깥 인스턴스가 없어 그 이름은 import한
+     * 선언이나 최상위 선언이다. 동반 객체와 `object`의 속성은 거기서도 보인다.
+     */
+    fun enclosingMembers(file: RouteSourceFile, name: String, offset: Int): List<EnclosingMember> {
         val scope = file.memberScopeTypes(offset)
-        if (file.isJava) return declarations.properties(file).any { property -> property.name == name && scope.any { it === property.containers.lastOrNull() } }
-        val innermost = scope.firstOrNull()
-        return scope.any { type ->
-            listOfNotNull(type, file.companions[type.start]).any { file.declaresProperty(it, name) } || primaryConstructorDeclaresProperty(file, type, name) ||
-                type === innermost && file.enclosingFunction(offset)?.let { it.start < type.start } != false && primaryConstructorMayDeclare(file, type, name)
+        if (file.isJava) {
+            return declarations.properties(file).filter { property -> property.name == name && scope.any { it === property.containers.lastOrNull() } }
+                .map { EnclosingMember(it.typeName, null, it.start) }
         }
+        val instance = file.instanceScopeTypes(offset)
+        val members = mutableListOf<EnclosingMember>()
+        scope.forEach { type ->
+            if (type in instance) {
+                if (file.declaresProperty(type, name)) members += bodyMember(file, type, name)
+                val property = primaryConstructorDeclaresProperty(file, type, name)
+                if (property || constructorParameterVisible(file, type, offset) && primaryConstructorMayDeclare(file, type, name)) {
+                    members += EnclosingMember(primaryConstructorParameterType(file, type, name), null, type.start + 1)
+                }
+            }
+            file.companions[type.start]?.takeIf { it !in instance && file.declaresProperty(it, name) }?.let { members += bodyMember(file, it, name) }
+        }
+        return members
+    }
+
+    /** [type] 몸체에 선언한 [name] 속성이다. 익명 타입과 지역 타입의 속성은 색인에 없어 타입을 모른다. */
+    private fun bodyMember(file: RouteSourceFile, type: RouteTypeDecl, name: String): EnclosingMember {
+        val property = declarations.properties(file).singleOrNull { it.name == name && it.containers.lastOrNull() === type }
+            ?: return EnclosingMember(null, null, type.start + 1)
+        // 직접 쓴 getter나 위임의 타입은 초기식에서 읽지 못한다.
+        val initializer = property.initializer?.takeIf { property.getterBody == null && property.lazyBody == null }
+        val end = (property.initializer?.first ?: property.getterBody?.first ?: property.lazyBody?.first
+            ?: file.masked.indexOf('\n', property.start).let { if (it < 0) file.masked.length else it }).coerceIn(property.start, file.masked.length)
+        // 표기는 선언한 줄에서만 읽는다. 다음 줄의 getter나 `by` 위임은 타입이 아니다.
+        val annotation = Regex("\\b${Regex.escape(name)}\\s*:([^=\\n]*)").find(file.masked.substring(property.start, end))?.groupValues?.get(1)
+            ?.substringBefore(" by ")?.trim()
+        return EnclosingMember(annotation?.takeIf { it.isNotEmpty() },
+            initializer?.let { file.masked.substring(it.first, (it.last + 1).coerceAtMost(file.masked.length)) }, property.start)
+    }
+
+    /**
+     * [member]의 값을 함수처럼 부를 수 있는지 본다(`name(…)`). 함수 타입이거나 `invoke`가 있을 수 있는 타입이면 참이다. `String`·`Int`
+     * 같은 값이나 리터럴로 초기화한 속성은 부를 수 없으므로 같은 이름의 함수·생성자 호출을 가리지 않는다. 타입을 읽지 못하면 부를 수 있다고
+     * 본다 — 가리지 않는다고 읽으면 `Function1.invoke`를 래퍼 호출로 낸다.
+     */
+    fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember): Boolean {
+        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset) } != false }
+        val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        if (LITERAL.matches(initializer)) return false
+        return constructedTypeName(initializer)?.let { declarations.mayBeInvocable(file, it, member.offset) } != false
     }
 
     /**
@@ -274,6 +347,9 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
         /** 초기식 없는 속성 선언에서 타입 표기를 찾는 문자 수다. */
         const val DECLARATION_WINDOW = 400
+
+        /** 문자열 내용을 가린 식이 리터럴 하나(문자열, 문자, 수, 논리값)인지 본다. */
+        val LITERAL = Regex("\"{1,3}[^\"]*\"{1,3}|'[^']*'|-?\\d[\\w.]*|true|false")
     }
 }
 
@@ -292,6 +368,15 @@ internal sealed interface NearestType {
     /** 이 파일에서 선언을 찾지 못했다(물려받은 이름, 다른 파일의 선언 등). */
     data object Undeclared : NearestType
 }
+
+/**
+ * 감싸는 타입이 선언한 속성·필드 하나다([SourceScopes.enclosingMembers]).
+ *
+ * @property type 선언에 적힌 타입 표기 원문이다(함수 타입 포함). 표기가 없거나 읽지 못했으면 null이다
+ * @property initializer 타입 표기가 없을 때 값을 정하는 초기식의 가려진 원문이다. 없거나 getter·위임이면 null이다
+ * @property offset 타입 이름을 푸는 선언 위치다
+ */
+internal class EnclosingMember(val type: String?, val initializer: String?, val offset: Int)
 
 /** 지역 이름 하나를 찾은 결과다([SourceScopes.local]). */
 internal sealed interface LocalName {
@@ -332,6 +417,14 @@ internal fun primaryConstructorDeclaresProperty(file: RouteSourceFile, type: Rou
 }
 
 private val PROPERTY_PARAMETER = Regex("\\b(?:val|var)\\s")
+
+/** Kotlin [type]의 주 생성자 매개변수 [name]에 적힌 타입 표기 원문이다(기본값 제외, 함수 타입 포함). 읽지 못했으면 null이다. */
+internal fun primaryConstructorParameterType(file: RouteSourceFile, type: RouteTypeDecl, name: String): String? {
+    val (open, close) = primaryConstructorRange(file, type) ?: return null
+    val pattern = Regex("\\b${Regex.escape(name)}\\s*:([^=]*)")
+    return callArguments(file.masked, open, close).firstOrNull { kotlinSourceParameter(it)?.name == name }
+        ?.let { text -> pattern.find(withoutAnnotations(text))?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() } }
+}
 
 private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl): Pair<Int, Int>? {
     if (file.isJava) return null

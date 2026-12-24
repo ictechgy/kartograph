@@ -194,6 +194,56 @@ internal class RouteSourceFile(
     fun enclosingTypes(offset: Int): List<RouteTypeDecl> =
         types.filter { it.bodyStart >= 0 && offset in it.bodyStart..it.bodyEnd }.sortedBy { it.start }
 
+    /** 감싸는 타입의 몸체 바로 아래에 선언한 Kotlin 타입의 시작 위치들이다. 함수·초기화 블록·초기식 안에 쓴 지역 타입은 아니다. */
+    private val nestedMemberTypes: Set<Int> by lazy {
+        if (isJava) emptySet() else {
+            val depths = nestingDepths(types.map { it.start } + types.map { it.bodyStart + 1 })
+            types.filter { type -> enclosingTypes(type.start).lastOrNull()?.let { depths[type.start] == depths[it.bodyStart + 1] } == true }
+                .mapTo(HashSet()) { it.start }
+        }
+    }
+
+    /** Kotlin [type]이 감싸는 타입의 멤버로 선언한 중첩 타입인지 본다(`inner` 포함). 그 안에서는 바깥 타입의 주 생성자 매개변수가 보이지 않는다. */
+    fun isNestedMember(type: RouteTypeDecl): Boolean = type.start in nestedMemberTypes
+
+    /**
+     * Kotlin [type]이 바깥 타입의 인스턴스 없이 있는 중첩 타입인지 본다 — 멤버로 선언했고 `inner`가 아니다(`class`, `interface`, `object`,
+     * 동반 객체). 그 안에서는 바깥 클래스의 인스턴스 멤버가 이름만으로 보이지 않는다. 함수 안에 쓴 지역 타입과 익명 객체는 바깥
+     * 인스턴스를 붙잡으므로 아니다.
+     */
+    fun isStaticNested(type: RouteTypeDecl): Boolean = type.start in staticNestedTypes
+
+    private val staticNestedTypes: Set<Int> by lazy {
+        nestedMemberTypes.filterTo(HashSet()) { start -> !INNER.containsMatchIn(modifiersBefore(start)) }
+    }
+
+    /** Kotlin [type]이 `object`(동반 객체 포함)인지 본다. 그 멤버는 안에 선언한 중첩 타입에서도 이름만으로 보인다. */
+    fun isObject(type: RouteTypeDecl): Boolean = !isJava && (type.companion || masked.startsWith("object", type.start))
+
+    /**
+     * [offset]에서 인스턴스 멤버가 이름만으로 보이는 타입들이다(안쪽 → 바깥). [memberScopeTypes]에서, [isStaticNested] 경계 밖의 클래스를
+     * 뺀다 — `class Holder(val call: …) { class Nested { fun f() = call(…) } }`의 `call`은 `Holder`의 속성이 아니다. `object`는 경계
+     * 밖에서도 남는다. 동반 객체의 멤버는 [companions]로 따로 본다.
+     */
+    fun instanceScopeTypes(offset: Int): List<RouteTypeDecl> {
+        var instance = true
+        return memberScopeTypes(offset).filter { type ->
+            (instance || isObject(type)).also { if (isStaticNested(type)) instance = false }
+        }
+    }
+
+    /** Kotlin 속성 접근자(`get() …`, `set(value) …`)의 머리부터 몸체 끝까지의 범위들이다. */
+    private val accessors: List<IntRange> by lazy {
+        if (isJava) emptyList() else ACCESSOR.findAll(masked).map { match ->
+            val body = match.range.last + 1
+            match.range.first..((if (masked[body] == '{') braceEnd(body).takeIf { it > body } else statementEnd(body + 1)) ?: masked.length)
+        }.toList()
+    }
+
+    /** [offset]이 [owner]가 직접 선언한 속성의 접근자 안인지 본다. 접근자에서는 주 생성자 매개변수가 보이지 않는다. */
+    fun inAccessor(offset: Int, owner: RouteTypeDecl): Boolean =
+        accessors.any { it.first > owner.start && offset in it && memberScopeTypes(it.first).firstOrNull() === owner }
+
     /** 소스 기준 선언 이름(`pkg.Outer.Inner.function`)이다. 감싸는 선언이 없으면 null이다. */
     fun qualifiedName(offset: Int): String? {
         val function = enclosingFunction(offset)
@@ -458,14 +508,17 @@ internal class RouteSourceFile(
         type.start > after && (type.name.isEmpty() || functions.any { type.start in it.start..it.end }) && declaresProperty(type, name)
     }
 
-    /** Kotlin [type]의 몸체 바로 아래에 [name] 속성이 있는지 본다. 그 타입의 메서드 안에 쓴 지역 변수는 멤버가 아니다. 타입마다 몸체를 한 번 훑는다. */
+    /**
+     * Kotlin [type]의 몸체 바로 아래에 [name] 속성이 있는지 본다. 그 타입의 메서드 안에 쓴 지역 변수는 멤버가 아니다. 괄호 안도 몸체 바로
+     * 아래가 아니다 — 중첩 타입의 주 생성자에 쓴 `data class Item(val call: …)`의 `call`은 `Item`의 속성이다. 타입마다 몸체를 한 번 훑는다.
+     */
     fun declaresProperty(type: RouteTypeDecl, name: String): Boolean = !isJava && type.bodyStart >= 0 && name in propertyNames.getOrPut(type.bodyStart) {
         val names = HashSet<String>()
         val heads = PROPERTY_HEAD.matcher(masked).region(type.bodyStart + 1, type.bodyEnd.coerceAtLeast(type.bodyStart + 1))
         var depth = 0
         var cursor = type.bodyStart + 1
         while (heads.find()) {
-            while (cursor < heads.start()) when (masked[cursor++]) { '{' -> depth++; '}' -> depth-- }
+            while (cursor < heads.start()) when (masked[cursor++]) { '{', '(', '[' -> depth++; '}', ')', ']' -> depth-- }
             if (depth == 0) names += heads.group(1).removeSurrounding("`")
         }
         names
@@ -1197,6 +1250,7 @@ internal class RouteSourceFile(
             "actual", "external", "const", "lateinit", "override", "suspend", "tailrec", "operator", "infix",
         )
         val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
+        val INNER = Regex("\\binner\\b")
         val IDENTIFIER = Regex("[A-Za-z_]\\w*")
 
         /** Kotlin `for`·`catch` 매개변수다. 앞에 어노테이션이 올 수 있다. 머리 괄호에서 묶고 이어지는 몸체에서 보인다([headBodyEnd]). */
