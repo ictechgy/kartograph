@@ -65,6 +65,9 @@ internal object SnapshotMergeCommand {
             usage(error, "invalid path")
         } catch (invalid: MergeException) {
             failure(error, invalid.message.orEmpty())
+        } catch (heap: SnapshotReadException.InsufficientHeap) {
+            // 힙이 모자란 것은 입력을 고쳐서 풀리지 않는다. 아래의 일반 문구로 덮으면 멀쩡한 파일을 의심하게 된다.
+            failure(error, "unable to merge snapshots: ${heap.message}")
         } catch (_: Exception) {
             failure(error, "unable to merge snapshots; supply readable member snapshots, their module directories and input bindings")
         }

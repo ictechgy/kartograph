@@ -181,6 +181,10 @@ internal object ImpactCommand {
         } catch (_: dev.kartograph.export.SourceUseDocumentSizeException) {
             error.println("error: source report exceeds 16 MiB; reduce graph/source pages or use a narrower snapshot")
             2
+        } catch (heap: SnapshotReadException.InsufficientHeap) {
+            // 힙이 모자란 것은 입력을 고쳐서 풀리지 않는다. 아래의 일반 문구로 덮으면 멀쩡한 파일을 의심하게 된다.
+            error.println("error: unable to read impact inputs: ${heap.message}")
+            2
         } catch (_: Exception) {
             error.println("error: unable to read impact inputs; use valid UTF-8 snapshots (${snapshotLimit.maximumMiB} MiB max), a JSON file list (1 MiB max), and matching scoped Git revision labels; Git selection requires local history and portable paths")
             2

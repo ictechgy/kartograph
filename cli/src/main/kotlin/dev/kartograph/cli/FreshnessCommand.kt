@@ -62,6 +62,10 @@ internal object FreshnessCommand {
                 changedRoots.map { "changed-$it-order" } + identityMismatch.map { "build-$it-mismatch" }).distinct().sorted()
             output.println("{\"format\":\"kartograph-freshness\",\"version\":1,\"status\":\"$status\",\"hashNanos\":${System.nanoTime() - started},\"reasons\":[${reasons.joinToString(",") { "\"$it\"" }}]}")
             if (status == "matched") 0 else 1
+        } catch (heap: SnapshotReadException.InsufficientHeap) {
+            // 힙이 모자란 것은 입력을 고쳐서 풀리지 않는다. 아래의 일반 문구로 덮으면 멀쩡한 파일을 의심하게 된다.
+            error.println("error: unable to verify snapshot inputs: ${heap.message}")
+            2
         } catch (_: Exception) {
             error.println("error: unable to verify snapshot inputs; supply a valid snapshot (maximum ${snapshotLimit.maximumMiB} MiB), project and external input bindings")
             2
