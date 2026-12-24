@@ -647,7 +647,7 @@ class RouteCallScannerTest {
 
     @Test
     fun `retrofit paths that cannot be proven stay dynamic instead of becoming parameters`() {
-        write("src/main/kotlin/dev/example/api/Paths.kt", "package dev.example.api\nobject Paths { const val MEMBERS = \"orgs/members\" }")
+        // `lib.Paths`는 프로젝트 소스에 없다. 소스가 선언한 상수는 RouteConstantResolutionTest가 본다.
         write(
             "src/main/kotlin/dev/example/api/Service.kt",
             """
@@ -657,9 +657,9 @@ class RouteCallScannerTest {
             import retrofit2.http.Path
 
             interface Service {
-                @GET(Paths.MEMBERS)
+                @GET(lib.Paths.MEMBERS)
                 fun members(): Any
-                @GET("orgs/" + Paths.MEMBERS)
+                @GET("orgs/" + lib.Paths.MEMBERS)
                 fun nested(): Any
                 @GET("docs/{path}/raw")
                 fun doc(@Path(value = "path", encoded = true) path: String): Any
@@ -667,7 +667,7 @@ class RouteCallScannerTest {
                 fun escape(): Any
                 @retrofit2.http.DELETE("./users/{id}")
                 fun remove(@Path("id") id: String): Any
-                @GET("search?q=" + Paths.MEMBERS)
+                @GET("search?q=" + lib.Paths.MEMBERS)
                 fun search(): Any
             }
             """,

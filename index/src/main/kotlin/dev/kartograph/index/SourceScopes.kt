@@ -114,11 +114,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     fun constructorParameter(file: RouteSourceFile, name: String, offset: Int): Pair<String, SourceParameter>? {
         if (file.isJava) return null
         for (type in file.enclosingTypes(offset).reversed()) {
-            val header = file.masked.substring(type.start, type.bodyStart.coerceAtLeast(type.start))
-            val open = header.indexOf('(').takeIf { it >= 0 }?.plus(type.start) ?: continue
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: continue
-            val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: continue
-            return file.code.substring(type.start, open) to parameter
+            primaryConstructorParameter(file, type, name)?.let { return it }
         }
         return null
     }
@@ -147,4 +143,14 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     private companion object {
         val RETURN = Regex("\\breturn\\b(?!@)")
     }
+}
+
+/** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
+internal fun primaryConstructorParameter(file: RouteSourceFile, type: RouteTypeDecl, name: String): Pair<String, SourceParameter>? {
+    if (file.isJava) return null
+    val header = file.masked.substring(type.start, type.bodyStart.coerceAtLeast(type.start))
+    val open = header.indexOf('(').takeIf { it >= 0 }?.plus(type.start) ?: return null
+    val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
+    val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
+    return file.code.substring(type.start, open) to parameter
 }

@@ -337,9 +337,11 @@ access)을 빌드·설정 파일에서 감지한 Hibernate 명명 전략으로 �
 경로와 동사를 증명할 수 있는 것, Kotlin·Java의 Retrofit 동사 어노테이션(명명 요소, `@HTTP`, 완전한 이름
 `@retrofit2.http.*`)을 인식합니다. Retrofit 경로는 OkHttp가 적용하는 RFC 3986 해석을 따릅니다 — `/x`는 root,
 `x`는 base URL 기준이고 `.`·`..` 세그먼트는 지웁니다. `@Url`, `@Path(encoded = true)`, 미상 base 경로 위로 올라가는
-`..`, 다른 파일에 선언한 어노테이션 상수는 dynamic으로 남깁니다. 합성 서비스 코퍼스에서 Retrofit 2.12.0이 OkHttp MockWebServer에 보낸
+`..`, 스캔한 소스로 값을 증명할 수 없는 상수(프로젝트나 지정한 소스 루트 밖의 선언, 계산한 값, build flavor마다 따로 선언한
+상수)는 dynamic으로 남깁니다. 합성 서비스 코퍼스에서 Retrofit 2.12.0이 OkHttp MockWebServer에 보낸
 요청과 템플릿이 일치합니다([experiments/phase4-retrofit](experiments/phase4-retrofit/README.md)). 문자열은
-리터럴, 같은 파일 상수(Java 인터페이스 필드 포함), 세그먼트 전체를 채우는 Kotlin 템플릿 보간, query 꼬리(리터럴 `?` 또는 `?`로
+리터럴, 스캔한 모든 파일의 상수(Kotlin `const val`·최상위 `val`, Java `static final String`·인터페이스 필드, 언어의 이름 해석
+순서로 고름), 세그먼트 전체를 채우는 Kotlin 템플릿 보간, query 꼬리(리터럴 `?` 또는 `?`로
 시작함을 증명한 끝 지역 변수)까지 해석합니다. 리터럴 URL의 userinfo·query·fragment는 떼고 고엔트로피·
 웹훅 세그먼트는 가립니다. 테스트 소스 세트는 `--include-tests`가 없으면 제외하고, 주면 `testSource`로
 표시합니다. 그 밖의 클라이언트(OkHttp, Ktor 등), 낡은 래퍼 선언, 선언되지 않은 싱크는 추측한 사실 대신

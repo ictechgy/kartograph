@@ -1,43 +1,59 @@
 package dev.kartograph.index
 
+/** 선언한 파일과 상수다. */
+internal typealias SourceConstant = Pair<RouteSourceFile, RouteConstant>
+
 /**
  * route-call 스캐너가 파일 밖 선언(타입·함수·상수·속성·DI provider)을 찾는 프로젝트 전체 어휘 색인이다.
  *
  * 컴파일러 없이 [RouteSourceFile]의 어휘 모델 위에서 이름을 해석한다. 같은 이름 후보가 여럿이면 고르지 않고 null을 돌려준다 —
- * 추측으로 다른 선언을 잇지 않기 위해서다. Retrofit baseUrl 해석([RetrofitInstanceResolver])이 쓴다.
+ * 추측으로 다른 선언을 잇지 않기 위해서다. 경로 식([RoutePathResolver])과 Retrofit·Spring base 해석기가 같은 색인을 쓴다.
  *
  * @param files 스캔한 production source 파일이다
  */
 internal class SourceDeclarations(val files: List<RouteSourceFile>) {
+    /** [findConstant] 질의 하나다. 같은 이름도 쓴 위치에 따라 다른 선언을 가리킨다. */
+    private data class ConstantQuery(val qualifier: String, val name: String, val offset: Int)
+
     /** 타입 FQN → (파일, 선언)이다. 같은 FQN이 여럿이면 첫 파일만 남긴다(경로 순). */
     private val types: Map<String, Pair<RouteSourceFile, RouteTypeDecl>> = buildMap {
         files.forEach { file -> file.types.forEach { type -> putIfAbsent(typeFqn(file, type), file to type) } }
     }
 
-    /** 함수 FQN(`pkg.Type.name`, 최상위는 `pkg.name`) → 후보들이다. */
-    private val functions: Map<String, List<Pair<RouteSourceFile, RouteFunctionDecl>>> = files.flatMap { file ->
-        file.functions.map { function -> "${containerFqn(file, function.start)}.${function.name}".removePrefix(".") to (file to function) }
-    }.groupBy({ it.first }, { it.second })
+    /** 여러 파일이 선언한 타입 FQN이다(build flavor 등). 어느 선언을 쓰는지 모르므로 다른 파일에서 그 상수를 읽지 않는다. */
+    private val duplicatedTypes: Set<String> by lazy {
+        files.flatMap { file -> file.types.map { typeFqn(file, it) }.distinct() }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+    }
 
-    /** 상수 FQN → 후보들이다. 동반 객체 상수는 `Outer.Companion.NAME`과 `Outer.NAME` 둘로 싣는다. */
-    private val constants: Map<String, List<Pair<RouteSourceFile, RouteConstant>>> = files.flatMap { file ->
-        file.constants.values.flatten().flatMap { constant ->
-            val names = listOf(file.packageName).filter { it.isNotEmpty() } + constant.containers
-            val direct = (names + constant.name).joinToString(".")
-            val withoutCompanion = (names.filter { it != "Companion" } + constant.name).joinToString(".")
-            listOf(direct, withoutCompanion).distinct().map { it to (file to constant) }
-        }
-    }.groupBy({ it.first }, { it.second })
+    /** 함수 FQN(`pkg.Type.name`, 최상위는 `pkg.name`) → 후보들이다. */
+    private val functions: Map<String, List<Pair<RouteSourceFile, RouteFunctionDecl>>> by lazy {
+        files.flatMap { file ->
+            file.functions.map { function -> "${containerFqn(file, function.start)}.${function.name}".removePrefix(".") to (file to function) }
+        }.groupBy({ it.first }, { it.second })
+    }
+
+    /** 상수 FQN → 다른 파일에서 보이는 후보들이다. Java 최상위 상수는 모델에 없는 타입(enum·record)의 멤버라 싣지 않는다. */
+    private val constants: Map<String, List<SourceConstant>> by lazy {
+        files.flatMap { file ->
+            file.constants.values.flatten().filter { !it.isPrivate && !(file.isJava && it.owners.isEmpty()) }
+                .flatMap { constant -> constantFqns(file, constant).map { it to (file to constant) } }
+        }.groupBy({ it.first }, { it.second })
+    }
+
+    /** 파일별 [findConstant] 답이다. 펼침 예산을 다 쓰는 식은 같은 이름을 수천 번 묻는다. */
+    private val constantLookups = java.util.IdentityHashMap<RouteSourceFile, HashMap<ConstantQuery, SourceConstant?>>()
 
     /** 파일별 속성 선언이다(처음 쓸 때 만든다). */
     private val propertiesByFile = java.util.IdentityHashMap<RouteSourceFile, List<SourceProperty>>()
 
     /** 프로젝트에서 `@Qualifier`로 선언한 어노테이션의 단순 이름이다. */
-    val qualifierAnnotations: Set<String> = files.flatMap { file ->
-        QUALIFIER_DECLARATION.findAll(file.masked).mapNotNull { match ->
-            match.groupValues[1].ifEmpty { match.groupValues[2] }.takeIf { QUALIFIER_MARKER.containsMatchIn(leadingAnnotations(file, match.range.first)) }
-        }.toList()
-    }.toSet()
+    val qualifierAnnotations: Set<String> by lazy {
+        files.flatMap { file ->
+            QUALIFIER_DECLARATION.findAll(file.masked).mapNotNull { match ->
+                match.groupValues[1].ifEmpty { match.groupValues[2] }.takeIf { QUALIFIER_MARKER.containsMatchIn(leadingAnnotations(file, match.range.first)) }
+            }.toList()
+        }.toSet()
+    }
 
     /** [offset]을 감싸는 타입 사슬의 FQN이다. 최상위면 패키지 이름이다. */
     fun containerFqn(file: RouteSourceFile, offset: Int): String =
@@ -91,23 +107,105 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     }
 
     /**
-     * 참조 `qualifier.name`이 가리키는 파일 상수를 찾는다. 같은 파일(한정자 규칙은 [RoutePathResolver]와 같음), 명시 import,
-     * 같은 패키지, 한정 타입의 멤버 순이다.
+     * [file]의 [offset]에서 쓴 참조 `qualifier.name`이 가리키는 상수를 언어의 이름 해석 순서로 찾는다. 더 가까운 선언이 있는데 그 값을
+     * 모르면 먼 후보로 넘어가지 않는다 — 잘못 고른 상수는 틀린 주소를 확정하기 때문이다.
+     *
+     * 한정자가 없으면 감싸는 타입과 그 동반 객체(안쪽부터, 물려받은 상수 포함), 명시 import, 같은 파일 최상위, 같은 패키지, `*` import
+     * 순이다. 감싸는 타입에 상위 타입이 있으면 물려받은 이름일 수 있으므로 같은 패키지·`*` import는 보지 않는다.
+     *
+     * @return 하나로 정해진 (선언한 파일, 상수), 아니면 null
      */
-    fun findConstant(file: RouteSourceFile, qualifier: String, name: String): Pair<RouteSourceFile, RouteConstant>? {
-        val sameFile = file.constants[name].orEmpty().filter { constant ->
-            qualifier.isEmpty() || constant.containers.lastOrNull() == qualifier.substringAfterLast('.') ||
-                (constant.containers.lastOrNull() == "Companion" && constant.containers.dropLast(1).lastOrNull() == qualifier.substringAfterLast('.'))
-        }
-        if (sameFile.isNotEmpty()) return sameFile.singleOrNull()?.let { file to it }
-        val candidates = if (qualifier.isEmpty()) {
-            file.imports.filter { (it.alias ?: it.path.substringAfterLast('.')) == name }.map { it.path } +
-                (if (file.packageName.isEmpty()) name else "${file.packageName}.$name")
-        } else {
-            listOfNotNull(resolveType(file, qualifier)?.let { "$it.$name" })
-        }
-        return candidates.distinct().flatMap { constants[it].orEmpty() }.distinct().singleOrNull()
+    fun findConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): SourceConstant? {
+        val lookups = constantLookups.getOrPut(file) { HashMap() }
+        val query = ConstantQuery(qualifier, name, offset)
+        if (query !in lookups) lookups[query] = if (qualifier.isEmpty()) unqualifiedConstant(file, name, offset) else qualifiedConstant(file, qualifier, name, offset)
+        return lookups[query]
     }
+
+    private fun unqualifiedConstant(file: RouteSourceFile, name: String, offset: Int): SourceConstant? {
+        if (file.bindsLocally(name, offset)) return null
+        val own = file.constants[name].orEmpty()
+        val enclosing = file.enclosingTypes(offset).asReversed()
+        for (type in enclosing) {
+            val members = own.filter { it.isMemberOf(type) }
+            if (members.isNotEmpty()) return members.singleOrNull()?.let { file to it }
+            if (declaresMember(file, type, name)) return null
+            val inherited = inheritedConstants(file, type, name, mutableSetOf())
+            if (inherited.isNotEmpty()) return inherited.singleOrNull()
+        }
+        val imported = explicitImports(file, name)
+        if (imported.isNotEmpty()) return imported.singleOrNull()?.let { constantAt(file, it) }
+        val topLevel = own.filter { it.owners.isEmpty() }
+        if (topLevel.isNotEmpty()) return topLevel.singleOrNull()?.let { file to it }
+        if (enclosing.any { typeSupertypes(file, it).isNotEmpty() }) return null
+        // Kotlin 최상위 선언은 Java에서 이름만으로 보이지 않는다.
+        val samePackage = if (file.isJava) emptyList() else constants[qualify(file.packageName, name)].orEmpty()
+        if (samePackage.isNotEmpty()) return samePackage.singleOrNull()
+        return starImports(file).flatMap { constants["$it.$name"].orEmpty() }.distinct().singleOrNull()
+            ?.takeUnless { (owner, constant) -> constant.owners.isNotEmpty() && typeFqn(owner, constant.owners.last()) in duplicatedTypes }
+    }
+
+    /** 한정자의 첫 이름을 감싸는 타입의 중첩 타입, 명시 import, 같은 패키지, `*` import 순으로 풀고, 아니면 한정자 전체를 FQN으로 본다. */
+    private fun qualifiedConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): SourceConstant? {
+        val segments = qualifier.split('.').map(String::trim).filter { it != "INSTANCE" }
+        val head = segments.firstOrNull() ?: return null
+        val member = (segments.drop(1) + name).joinToString(".")
+        val ownTypes = file.types.mapTo(HashSet()) { typeFqn(file, it) }
+        file.enclosingTypes(offset).asReversed().map { "${typeFqn(file, it)}.$head" }.firstOrNull { it in ownTypes }
+            ?.let { return constantAt(file, "$it.$member") }
+        val imported = explicitImports(file, head)
+        if (imported.isNotEmpty()) return imported.singleOrNull()?.let { constantAt(file, "$it.$member") }
+        qualify(file.packageName, head).takeIf { it in ownTypes || it in types }?.let { return constantAt(file, "$it.$member") }
+        val starred = starImports(file).map { "$it.$head" }.filter { it in types }
+        if (starred.isNotEmpty()) return starred.singleOrNull()?.let { constantAt(file, "$it.$member") }
+        return constantAt(file, "$head.$member")
+    }
+
+    /** 상수 FQN의 선언이다. 같은 파일 선언이 먼저고, 다른 파일의 소유 타입이 여럿이면 null이다. */
+    private fun constantAt(file: RouteSourceFile, fqn: String): SourceConstant? {
+        val own = file.constants[fqn.substringAfterLast('.')].orEmpty().filter { fqn in constantFqns(file, it) }
+        if (own.isNotEmpty()) return own.singleOrNull()?.let { file to it }
+        if (fqn.substringBeforeLast('.', "") in duplicatedTypes) return null
+        return constants[fqn].orEmpty().singleOrNull()
+    }
+
+    /** 상수를 부를 수 있는 FQN들이다. 동반 객체 상수는 동반 객체 이름을 뺀 이름으로도 부른다. */
+    private fun constantFqns(file: RouteSourceFile, constant: RouteConstant): Set<String> {
+        fun fqn(owners: List<RouteTypeDecl>) = (listOf(file.packageName).filter { it.isNotEmpty() } + owners.map { it.name } + constant.name).joinToString(".")
+        return setOf(fqn(constant.owners), fqn(constant.owners.filterNot { it.companion }))
+    }
+
+    /** 상수가 아닌 속성·필드나 주 생성자 매개변수로 [name]을 선언했는지 본다. 이 이름은 바깥 상수를 가린다. */
+    private fun declaresMember(file: RouteSourceFile, type: RouteTypeDecl, name: String): Boolean =
+        properties(file).any { property ->
+            val owner = property.containers.lastOrNull()
+            property.name == name && owner != null &&
+                (owner === type || (owner.companion && property.containers.getOrNull(property.containers.size - 2) === type))
+        } || primaryConstructorParameter(file, type, name) != null
+
+    /**
+     * 프로젝트 안 상위 타입에서 물려받은 상수들이다. Kotlin interface의 동반 객체는 구현 타입에 보이지 않는다. 색인에 없는 상위 타입은
+     * 여기서 빠지며, 호출자가 상위 타입의 유무로 따로 막는다.
+     */
+    private fun inheritedConstants(file: RouteSourceFile, type: RouteTypeDecl, name: String, visited: MutableSet<String>): List<SourceConstant> =
+        typeSupertypes(file, type).mapNotNull { resolveType(file, it) }.filter { it !in duplicatedTypes && visited.add(it) }.flatMap { fqn ->
+            val (owner, declaration) = types[fqn] ?: return@flatMap emptyList()
+            val hiddenCompanion = !owner.isJava && owner.masked.startsWith("interface", declaration.start)
+            val members = owner.constants[name].orEmpty().filter { constant ->
+                constant.isMemberOf(declaration) && !constant.isPrivate && !(hiddenCompanion && constant.owners.last() !== declaration)
+            }
+            if (members.isNotEmpty()) members.map { owner to it } else inheritedConstants(owner, declaration, name, visited)
+        }.distinct()
+
+    /** [name]으로 보이는 명시 import의 경로들이다. */
+    private fun explicitImports(file: RouteSourceFile, name: String): List<String> =
+        file.imports.filter { !it.path.endsWith("*") && (it.alias ?: it.path.substringAfterLast('.')) == name }.map { it.path }.distinct()
+
+    /** `*` import가 여는 패키지·타입 경로들이다. */
+    private fun starImports(file: RouteSourceFile): List<String> =
+        file.imports.filter { it.path.endsWith(".*") }.map { it.path.removeSuffix(".*") }.distinct()
+
+    private fun qualify(packageName: String, name: String): String = if (packageName.isEmpty()) name else "$packageName.$name"
 
     /** 같은 패키지·import로 보이는 최상위 속성을 찾는다. */
     fun findTopLevelProperty(file: RouteSourceFile, name: String): Pair<RouteSourceFile, SourceProperty>? {

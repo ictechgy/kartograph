@@ -55,12 +55,14 @@ public class RouteCallScanner(
         val wrappersByDeclaration = declarations.map { resolveWrapper(it, files) }
         val facts = mutableListOf<BridgeFact>()
         val scanned = files.filter { includeTests || !it.isTest }
-        val retrofitBases = RetrofitBaseIndex(scanned, BuildConfigFields(root))
+        // 상수·타입 색인은 production source만 담는다. 테스트 파일은 자기 상수와 이 색인을 본다.
+        val sources = SourceDeclarations(scanned.filter { !it.isTest })
+        val retrofitBases = RetrofitBaseIndex(scanned, BuildConfigFields(root), sources)
         // Retrofit 사실은 인스턴스 신원으로 소스 선언을 찾는다 — 정렬해도 같은 인스턴스가 남는다.
         val retrofitDeclarations = java.util.IdentityHashMap<BridgeFact, RetrofitDeclaration>()
-        val spring = SpringClientSetup.of(root, scanned)
+        val spring = SpringClientSetup.of(root, scanned, sources)
         scanned.forEach { file ->
-            RouteFileScan(file, wrappersByDeclaration, stats, facts, includeTests, retrofitDeclarations, retrofitBases, spring?.calls).run()
+            RouteFileScan(file, sources, wrappersByDeclaration, stats, facts, includeTests, retrofitDeclarations, retrofitBases, spring?.calls).run()
         }
         spring?.exchanges?.unresolvedInterfaces?.let(stats.unresolvedExchangeInterfaces::addAll)
         retrofitBases.unboundRewrites?.let { reason ->
@@ -338,6 +340,7 @@ internal class RewrittenRetrofitInstance {
  */
 private class RouteFileScan(
     private val file: RouteSourceFile,
+    sources: SourceDeclarations,
     private val wrappers: List<ResolvedWrapper>,
     private val stats: RouteScanStats,
     private val facts: MutableList<BridgeFact>,
@@ -346,7 +349,7 @@ private class RouteFileScan(
     private val retrofitBases: RetrofitBaseIndex,
     private val springCalls: SpringClientCalls?,
 ) {
-    private val resolver = RoutePathResolver(file)
+    private val resolver = RoutePathResolver(file, sources)
 
     fun run() {
         wrappers.forEach(::scanWrapper)
@@ -796,7 +799,7 @@ private class RouteFileScan(
     /**
      * Retrofit 상대 경로는 RFC 3986 해석이다 — `/x`는 root, `x`는 base(리터럴 [basePath]가 있으면 그 뒤에 붙인 root), `{name}`은
      * 경로 매개변수이고 점 세그먼트는
-     * OkHttp가 지운다. 어노테이션 값은 컴파일 타임 상수이므로 풀지 못한 조각(파일 밖 상수)은 값이 아니라 경로 구조를
+     * OkHttp가 지운다. 어노테이션 값은 컴파일 타임 상수이므로 풀지 못한 조각(소스 밖 상수)은 값이 아니라 경로 구조를
      * 모르는 것이다 — query 뒤가 아니면 dynamic이다. `@Path(encoded = true)` 값은 `/`를 담아 세그먼트 경계를 넘을 수
      * 있으므로 그 자리부터 dynamic이다.
      */

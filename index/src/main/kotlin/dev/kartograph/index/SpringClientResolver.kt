@@ -48,15 +48,14 @@ internal data class SpringStringValue(val text: String?, val ref: String? = null
  * 매개변수 이름으로 고름), Spring Boot가 주입하는 빌더(`RestClient.Builder` 등 — base 없음, 프로젝트에 customizer가 있으면 모름).
  * base 값은 리터럴·템플릿·상수·읽기 전용 속성·`@Value("\${key}")`(저장소 안 기본 프로필 설정)를 푼다. 그 밖은 모르는 base다.
  *
- * @param files 스캔한 production source 파일이다
+ * @param declarations 스캔한 production source의 선언 색인이다
  * @param placeholdersFor 소스 파일의 설정 후보로 만든 플레이스홀더 해석기다
  */
 internal class SpringClientResolver(
-    files: List<RouteSourceFile>,
+    val declarations: SourceDeclarations,
     private val placeholdersFor: (RouteSourceFile) -> SpringPlaceholders,
 ) {
-    /** 파일 밖 선언 색인이다. */
-    val declarations: SourceDeclarations = SourceDeclarations(files)
+    private val files: List<RouteSourceFile> = declarations.files
 
     /** 값 원천을 찾는 공유 어휘 도구다. */
     val scopes: SourceScopes = SourceScopes(declarations)
@@ -423,7 +422,7 @@ internal class SpringClientResolver(
             }
             scopes.parameter(file, name, offset)?.let { (_, parameter) -> return placeholder(file, parameter.annotations, null) ?: SpringStringValue(null) }
         }
-        declarations.findConstant(file, qualifier, name)?.let { (owner, constant) -> return stringValue(owner, constant.expression, 0, budget) }
+        declarations.findConstant(file, qualifier, name, offset)?.let { (owner, constant) -> return stringValue(owner, constant.expression, constant.offset, budget) }
         val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
         else declarations.findMemberProperty(file, qualifier, name)
         if (property != null) {

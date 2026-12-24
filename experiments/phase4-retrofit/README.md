@@ -105,6 +105,9 @@ baseUrl 결합 케이스 10개(팩토리 3개, 서비스 메서드 8개)를 더�
 | Java | `@GET(value = …)`, `@HTTP(method = …, path = …)`, 인터페이스 상수 `ITEMS`, 같은 파일 class 상수 | `/{}`·`methodDynamic` | 일치 |
 | 상속 | `AdminApi : BaseApi`, `LegacyAdminApi extends LegacyApi`로 만든 프록시의 상속 메서드 | 일치(symbol은 선언한 상위 인터페이스) | 같음 |
 
+이 표는 당시 결과다. 이후 파일 밖 상수도 스캔한 소스에서 풀어 `orgs.members`·`orgs.member` 두 케이스가 기록한 요청과 일치한다
+(cli `RetrofitOracleTest`). 프로젝트 소스가 선언하지 않은 상수는 계속 dynamic이다.
+
 ## 공식 소스로 확인한 규칙
 
 Maven Central의 `retrofit-2.12.0-sources.jar`·`okhttp-3.14.9-sources.jar`에서 확인했고, 오라클 실행이 재확인한다.

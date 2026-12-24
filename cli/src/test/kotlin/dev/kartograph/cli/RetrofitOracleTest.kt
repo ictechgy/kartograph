@@ -39,8 +39,6 @@ class RetrofitOracleTest {
         "files.doc.encoded" to "@Path(encoded = true) keeps '/' so the value may span segments",
         "files.metadata.partial-segment" to "call-side partial-segment parameter (url-compose compose.interpolation)",
         "files.status-v2.dot-dot" to "'..' climbs above the unknown base path",
-        "orgs.members.external-constant" to "constant declared in another file (same-file constants only)",
-        "orgs.member.external-constant" to "constant declared in another file (same-file constants only)",
     )
 
     /** 인터셉터 결합 케이스 중 base를 버려야 하는(client가 요청 URL을 바꾸는) 케이스와 이유다. 목록 밖은 base를 적용해야 한다. */

@@ -51,6 +51,9 @@ internal class RouteSourceFile(
     /** 함수 시작 위치 → 그 함수 몸체의 지역 선언 색인(이름 → 위치 오름차순)이다. [localDeclaration]이 함수를 처음 볼 때 만든다. */
     private val localIndexes = HashMap<Int, Map<String, List<LocalSite>>>()
 
+    /** 함수 시작 위치 → 그 함수가 묶는 이름들이다. [bindsLocally]가 함수를 처음 볼 때 만든다. */
+    private val localBindings = HashMap<Int, Set<String>>()
+
     /** 타입 선언(class·interface·object·companion)이다. */
     val types: List<RouteTypeDecl> = collectTypes()
 
@@ -96,7 +99,29 @@ internal class RouteSourceFile(
      */
     fun isShadowed(name: String, offset: Int): Boolean {
         val function = enclosingFunction(offset) ?: return false
-        return function.parameters.any { it.name == name } || localDeclaration(name, offset) != null
+        return function.parameters.any { it.name == name } || localDeclaration(name, offset) != null || bindsLocally(name, offset)
+    }
+
+    /**
+     * [offset]을 감싸는 함수가 [name]을 [localDeclaration]이 모르는 모양으로 묶는지 본다 — 람다·반복문·catch 매개변수, 구조 분해,
+     * 초기식 없는 선언, Java 지역 변수다. 묶인 범위는 따지지 않는다. 값을 모르는 이름을 같은 이름의 상수로 바꾸지 않으려는 판정이라
+     * 넓게 잡으면 dynamic이 늘 뿐이다. 함수마다 한 번 모은다.
+     */
+    fun bindsLocally(name: String, offset: Int): Boolean {
+        val function = enclosingFunction(offset) ?: return false
+        return name in localBindings.getOrPut(function.start) {
+            val body = masked.substring(function.start, (function.end + 1).coerceIn(function.start, masked.length))
+            (if (isJava) JAVA_BINDINGS else KOTLIN_BINDINGS).flatMapTo(HashSet()) { pattern ->
+                pattern.findAll(body).flatMap { match -> match.groupValues.drop(1).flatMap { group -> IDENTIFIER.findAll(group).map { it.value } } }
+            }
+        }
+    }
+
+    /** [start]에 있는 선언과 같은 줄에서 그 앞에 쓴 수식어 원문이다. */
+    fun modifiersBefore(start: Int): String {
+        var from = start
+        while (from > 0 && masked[from - 1] !in "\n;{}") from--
+        return masked.substring(from, start)
     }
 
     /**
@@ -230,7 +255,8 @@ internal class RouteSourceFile(
         TYPE_DECL.findAll(masked).forEach { match ->
             val name = match.groupValues[2].ifEmpty { "Companion" }
             val (bodyStart, headerEnd) = typeHeader(match.range.last + 1)
-            result += RouteTypeDecl(name, match.range.first, bodyStart, if (bodyStart >= 0) braceEnd(bodyStart) else -1, headerEnd)
+            val companion = match.groupValues[2].isEmpty() || (match.groupValues[1] == "object" && COMPANION_BEFORE.containsMatchIn(modifiersBefore(match.range.first)))
+            result += RouteTypeDecl(name, match.range.first, bodyStart, if (bodyStart >= 0) braceEnd(bodyStart) else -1, headerEnd, companion)
         }
         return result
     }
@@ -380,8 +406,10 @@ internal class RouteSourceFile(
             val initializerStart = match.range.last + 1
             RouteConstant(
                 name = match.groupValues[2],
-                containers = containers.map { it.name },
+                owners = containers,
                 expression = code.substring(initializerStart, statementEnd(initializerStart)).trim(),
+                offset = start,
+                isPrivate = PRIVATE.containsMatchIn(modifiersBefore(start)),
             )
         }.toList()
     }
@@ -434,13 +462,32 @@ internal class RouteSourceFile(
         val KOTLIN_PARAMETER = Regex("^([A-Za-z_]\\w*)\\s*:\\s*([^=]+)")
         val KOTLIN_CONSTANT = Regex("\\b(const\\s+)?val\\s+([A-Za-z_]\\w*)\\s*(?::\\s*String\\s*)?=(?!=)")
         // Java는 const 수식어가 없다 — 빈 첫 그룹으로 그룹 번호를 Kotlin 패턴과 맞춘다.
-        val JAVA_CONSTANT = Regex("\\b()static\\s+final\\s+String\\s+([A-Za-z_]\\w*)\\s*=(?!=)")
+        val JAVA_CONSTANT = Regex("\\b()(?:static\\s+final|final\\s+static)\\s+String\\s+([A-Za-z_]\\w*)\\s*=(?!=)")
         // 인터페이스 몸체의 `String NAME = …`(수식어 생략 가능)이다. 인터페이스 안인지는 [declaredInInterface]가 거른다.
         val JAVA_INTERFACE_CONSTANT = Regex("(?m)^[ \\t]*()(?:(?:public|static|final)\\s+)*String\\s+([A-Za-z_]\\w*)\\s*=(?!=)")
         val DECLARATION_START = Regex(
             "^\\s*(?:@|fun\\b|val\\b|var\\b|class\\b|object\\b|interface\\b|init\\b|constructor\\b|companion\\b|" +
                 "private\\b|public\\b|internal\\b|protected\\b|override\\b|enum\\b|data\\b|sealed\\b|abstract\\b|open\\b|" +
                 "const\\b|lateinit\\b|suspend\\b|inline\\b|operator\\b|typealias\\b)",
+        )
+        val PRIVATE = Regex("\\bprivate\\b")
+        val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
+        val IDENTIFIER = Regex("[A-Za-z_]\\w*")
+
+        /** Kotlin 람다 매개변수, `for`·`catch` 매개변수, 구조 분해, 초기식 없는(또는 위임) 지역 선언이다. */
+        val KOTLIN_BINDINGS = listOf(
+            Regex("\\{\\s*([\\w\\s,:().<>?*]*?)\\s*->"),
+            Regex("\\bfor\\s*\\(([\\w\\s,:().<>?*]*?)\\s+in\\b"),
+            Regex("\\bcatch\\s*\\(\\s*(\\w+)"),
+            Regex("\\b(?:val|var)\\s*\\(([^()]*)\\)"),
+            Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)\\b(?!\\s*(?::[^=\\n]+)?=(?!=))"),
+        )
+
+        /** Java 람다 매개변수와 `타입 이름` 꼴의 지역 선언(`for`·`catch`·`instanceof` 패턴 포함)이다. */
+        val JAVA_BINDINGS = listOf(
+            Regex("\\(([\\w\\s,.<>?\\[\\]]*)\\)\\s*->"),
+            Regex("\\b([A-Za-z_]\\w*)\\s*->"),
+            Regex("\\b(?!(?:return|throw|else|new|case|assert|yield)\\b)[A-Za-z_][\\w.]*(?:<[^;=()]*>)?(?:\\[\\s*])*\\s+([A-Za-z_]\\w*)\\s*(?=[;=,):&])"),
         )
         const val CONTINUATION_END = "+-*/.(,=?:&|%<>!"
         const val CONTINUATION_START = ".+-*/?:&|%)]"
@@ -456,8 +503,15 @@ internal class RouteSourceFile(
 /** import 한 줄이다. [path]가 `*`로 끝나면 패키지 전체 import다. */
 internal data class RouteImport(val path: String, val alias: String?)
 
-/** 타입 선언의 머리 시작과 몸체 범위다. 몸체가 없으면 [bodyStart]가 -1이다. */
-internal data class RouteTypeDecl(val name: String, val start: Int, val bodyStart: Int, val bodyEnd: Int, val headerEnd: Int = bodyStart)
+/** 타입 선언의 머리 시작과 몸체 범위다. 몸체가 없으면 [bodyStart]가 -1이다. [companion]은 이름이 있는 동반 객체에서도 참이다. */
+internal data class RouteTypeDecl(
+    val name: String,
+    val start: Int,
+    val bodyStart: Int,
+    val bodyEnd: Int,
+    val headerEnd: Int = bodyStart,
+    val companion: Boolean = false,
+)
 
 /** 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. */
 internal data class RouteFunctionDecl(
@@ -471,8 +525,26 @@ internal data class RouteFunctionDecl(
 /** 함수 매개변수 이름과 단순 타입 이름이다. */
 internal data class RouteParameter(val name: String, val type: String)
 
-/** 파일 수준 상수다. [containers]는 감싸는 타입 이름 사슬이다. */
-internal data class RouteConstant(val name: String, val containers: List<String>, val expression: String)
+/**
+ * 파일 수준 상수다.
+ *
+ * @property owners 감싸는 타입 사슬이다(바깥 → 안쪽)
+ * @property offset 선언 위치다. 값은 사용 위치가 아니라 이 위치의 문맥에서 푼다
+ * @property isPrivate 다른 파일에서 보이지 않는다
+ */
+internal data class RouteConstant(
+    val name: String,
+    val owners: List<RouteTypeDecl>,
+    val expression: String,
+    val offset: Int,
+    val isPrivate: Boolean = false,
+) {
+    /** [type]의 멤버이거나 [type]의 동반 객체 멤버인지 본다. */
+    fun isMemberOf(type: RouteTypeDecl): Boolean {
+        val owner = owners.lastOrNull() ?: return false
+        return owner === type || (owner.companion && owners.getOrNull(owners.size - 2) === type)
+    }
+}
 
 /** 지역 선언이다. [isVal]이 거짓(`var`)이면 값을 증명하지 않는다. */
 internal data class RouteLocal(val isVal: Boolean, val initializer: String)
@@ -480,10 +552,15 @@ internal data class RouteLocal(val isVal: Boolean, val initializer: String)
 /**
  * 경로 식을 [UrlPart] 조각으로 푸는 해석기다.
  *
- * 리터럴·Kotlin 템플릿·`+` 연결·같은 파일 상수·같은 함수의 `val`을 따라간다. query 꼬리임을 증명한
+ * 리터럴·Kotlin 템플릿·`+` 연결·상수·같은 함수의 `val`을 따라간다. query 꼬리임을 증명한
  * 지역 `val`은 [UrlPart.QueryTail]로 표시한다. 따라갈 수 없는 식은 [UrlPart.Value]로 남긴다.
+ *
+ * @param declarations 상수를 찾을 색인이다. 기본값은 [file]만 보므로 다른 파일의 상수는 값 조각으로 남는다
  */
-internal class RoutePathResolver(private val file: RouteSourceFile) {
+internal class RoutePathResolver(
+    private val file: RouteSourceFile,
+    private val declarations: SourceDeclarations = SourceDeclarations(listOf(file)),
+) {
     /**
      * [expression]을 [offset] 위치 문맥에서 조각으로 푼다. 펼침이 [ExpansionBudget]을 넘으면 식 전체가 값 조각 하나다 — 서로를
      * 여러 번 잇는 상수가 펼침을 fan-out^깊이 번으로 늘리지 못하게 하고, 앞부분만 펼친 조각을 증명된 접두사로 남기지 않는다.
@@ -539,8 +616,13 @@ internal class RoutePathResolver(private val file: RouteSourceFile) {
             file.localDeclaration(name, offset)?.let { local -> return localParts(expression, local, offset, depth, budget) }
             if (file.isShadowed(name, offset)) return null
         }
-        val constant = constantFor(name, qualifier) ?: return null
-        return parts(constant.expression, offset, depth + 1, budget).takeIf { resolved -> resolved.none { it is UrlPart.QueryTail } }
+        val (owner, constant) = declarations.findConstant(file, qualifier, name, offset) ?: return null
+        val resolver = if (owner === file) this else RoutePathResolver(owner, declarations)
+        // 상수 식의 이름은 선언한 파일의 선언 위치에서 읽는다. 사용 위치에서 읽으면 호출자의 지역 선언이 섞인다.
+        val resolved = resolver.parts(constant.expression, constant.offset, depth + 1, budget)
+        if (resolved.any { it is UrlPart.QueryTail }) return null
+        // 다른 파일에서만 뜻이 있는 이름을 남기면 호출자가 이 파일의 매개변수·선언으로 읽는다. 여기서 쓴 참조로 바꿔 남긴다.
+        return if (owner === file) resolved else resolved.map { if (it is UrlPart.Value) UrlPart.Value(expression) else it }
     }
 
     /** 같은 함수 `val`은 query 꼬리 증명을 먼저 하고, 아니면 초기식을 따라간다. `var`는 값이 바뀔 수 있다. */
@@ -552,18 +634,6 @@ internal class RoutePathResolver(private val file: RouteSourceFile) {
         val resolved = parts(local.initializer, offset, depth + 1, budget)
         val opaque = resolved.size == 1 && resolved.single() is UrlPart.Value
         return if (opaque) listOf(UrlPart.Value(expression)) else resolved
-    }
-
-    /** 이름과 한정자로 파일 상수를 고른다 — 후보가 여럿이면 추측하지 않는다. */
-    private fun constantFor(name: String, qualifier: String): RouteConstant? {
-        val candidates = file.constants[name].orEmpty()
-        val filtered = if (qualifier.isEmpty()) candidates
-        else candidates.filter { constant ->
-            val owner = qualifier.substringAfterLast('.')
-            constant.containers.lastOrNull() == owner ||
-                (constant.containers.lastOrNull() == "Companion" && constant.containers.dropLast(1).lastOrNull() == owner)
-        }
-        return filtered.singleOrNull()
     }
 
     /**

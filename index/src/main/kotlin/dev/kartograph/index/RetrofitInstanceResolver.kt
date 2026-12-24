@@ -32,7 +32,7 @@ internal data class RetrofitBinding(
 internal class RetrofitInstanceResolver(
     files: List<RouteSourceFile>,
     private val buildConfig: BuildConfigFields,
-    declarations: SourceDeclarations = SourceDeclarations(files),
+    declarations: SourceDeclarations,
 ) : SourceValueResolver<List<RetrofitBinding>>(files, declarations) {
     /** `client(…)`·`callFactory(…)` 인자의 OkHttp client 해석기다. */
     val clients: OkHttpClientResolver = OkHttpClientResolver(files, declarations)
@@ -197,7 +197,7 @@ internal class RetrofitInstanceResolver(
             }
             if (scopes.parameter(file, name, offset) != null) return null
         }
-        declarations.findConstant(file, qualifier, name)?.let { (owner, constant) -> return baseValues(owner, constant.expression, 0, budget) }
+        declarations.findConstant(file, qualifier, name, offset)?.let { (owner, constant) -> return baseValues(owner, constant.expression, constant.offset, budget) }
         // 상수가 아닌 읽기 전용 속성(`private val baseUrl = "…"`, `val url = HttpUrl.get("…")`)도 초기식이 값이다.
         val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
         else declarations.findMemberProperty(file, qualifier, name)

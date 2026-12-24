@@ -8,6 +8,14 @@
 
 ### Fixed
 
+- `routes --role client`가 다른 파일에 선언한 문자열 상수(`@GET(UrlConstants.USERS)`)를 스캔한 소스에서 푼다. 전에는 같은 파일의
+  상수만 봐서 이런 주소가 모두 dynamic이었고, `--graph-file`을 줘도 client에서는 `symbol.usr`만 붙었다. 상수는 언어의 이름 해석
+  순서로 고른다: 감싸는 타입과 동반 객체(이름 붙은 동반 객체와 물려받은 상수 포함), 명시 import(별칭 포함), 같은 파일, 같은 패키지, `*` import.
+  프로젝트나 지정한 소스 루트 밖의 선언, 계산한 값, 여러 파일이 선언한 타입(build flavor)의 상수, 순환 참조는 dynamic으로 남는다.
+- `routes --role client`가 틀린 주소를 확정하던 두 경우를 고친다. 명시 import가 있어도 범위 밖의 같은 파일 상수를 먼저 골랐고,
+  상수 식을 선언 위치가 아니라 호출 위치에서 풀어 호출자의 지역 `val`이 섞였다. 풀지 못한 명시 import, 람다·반복문 매개변수,
+  상수가 아닌 멤버, 물려받았을 수 있는 이름은 이제 다른 후보로 넘어가지 않고 dynamic이다. 그래서 범위 밖의 상수로 확정되던 일부
+  사실이 dynamic으로 바뀔 수 있다. Retrofit·Spring base URL의 상수도 같은 규칙을 쓴다.
 - 라이브러리 body가 부르는 재정의(`Thread`가 부르는 `Runnable.run`, `sortedWith`가 부르는 `Comparator.compare`, 외부 abstract
   callback, `java.lang.Object`의 `equals`·`hashCode`·`toString`·`finalize`·`clone`)를 소유 project 타입이 도달할 때만
   새 `libraryCallbackModel` origin 간선으로 잇는다(`EdgeOrigin.LIBRARY_CALLBACK_MODEL`, enum 끝에 추가해 기존 ordinal 유지).

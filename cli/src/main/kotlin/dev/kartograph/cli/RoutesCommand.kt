@@ -219,6 +219,8 @@ internal object RoutesCommand {
         scanned. Test source sets (src/test, src/androidTest, src/*Test, ...) are excluded unless
         --include-tests is given, which marks those facts testSource.
         Literal URLs lose userinfo, query and fragment, and high-entropy or webhook segments are masked.
+        Client paths fold string constants (const val, static final) declared in any scanned file. Constants declared
+        outside the scanned sources stay dynamic; for --role client, --graph-file only adds symbol.usr.
         --graph-file attaches JVM symbol identities unless the snapshot is stale. --input-bindings passes the local bindings
         written with the snapshot (Gradle plugin or `snapshot merge`) so inputs outside --project can be verified; without it
         such inputs report graph-file-freshness-unverified (missing-external-input). Facts left without an identity
