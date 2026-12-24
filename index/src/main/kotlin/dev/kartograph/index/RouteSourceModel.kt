@@ -701,22 +701,23 @@ internal class RouteSourceFile(
     private fun endsOperand(last: Int): Boolean = when (masked[last]) {
         '!' -> masked.getOrNull(last - 1) == '!'
         '+', '-' -> masked.getOrNull(last - 1) == masked[last]
-        '>' -> closesTypeArguments(last)
+        '>' -> typeArgumentsOpen(last) >= 0
         '?' -> !isJava
         else -> false
     }
 
     /**
-     * [close]의 `>`가 타입 인자 목록을 닫는지 본다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자만 있고 그 `<` 앞에 이름이 올 때다 — 이름, `.`,
-     * `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와 화살표(`List<() -> String>`), 그 괄호 안의
-     * 매개변수 이름 뒤 `:`(`List<(id: Int) -> String>`)다. 이름과 `<` 사이에는 공백이 올 수 있다(`List <*>`). 괄호는 그 안에서 짝이 맞아야
-     * 한다.
+     * [close]의 `>`가 타입 인자 목록을 닫으면 짝이 되는 `<`의 위치다. 아니면 -1이다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자만 있고 그
+     * `<` 앞에 이름이 올 때다 — 이름, `.`, `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와
+     * 화살표(`List<() -> String>`), 그 괄호 안의 매개변수 이름 뒤 `:`(`List<(id: Int) -> String>`)다. 이름과 `<` 사이에는 공백이 올 수
+     * 있다(`List <*>`). 괄호는 그 안에서 짝이 맞아야 한다.
      *
-     * 비교는 아니다: `a < b && c >`는 `&`에서, `x = left >`는 `<`를 만나기 전에, `if (a < b) x else y >`는 짝 없는 `)`에서 걸린다. [close]
-     * 자신이 화살표(`->`)의 `>`여도 아니다.
+     * 비교는 아니다: `a < b && c >`는 `&`에서, `x = left >`는 `<`를 만나기 전에, `if (a < b) x else y >`는 짝 없는 `)`에서, `low < 1,
+     * high >`는 수 리터럴에서 걸린다. [close] 자신이 화살표(`->`)의 `>`여도 아니다. 이름만 쉼표로 이은 `f(a < b, c > d)`는 컴파일러도
+     * 타입 인자로 읽는다(비교 둘로 컴파일되지 않는다).
      */
-    private fun closesTypeArguments(close: Int): Boolean {
-        if (masked.getOrNull(close - 1) == '-') return false
+    internal fun typeArgumentsOpen(close: Int): Int {
+        if (masked.getOrNull(close) != '>' || masked.getOrNull(close - 1) == '-') return -1
         var angles = 0
         var parentheses = 0
         var index = close
@@ -728,18 +729,20 @@ internal class RouteSourceFile(
                 character == '<' -> if (--angles == 0) {
                     var name = index - 1
                     while (name >= 0 && masked[name].isWhitespace()) name--
-                    return parentheses == 0 && name >= 0 && Character.isJavaIdentifierPart(masked[name])
+                    return if (parentheses == 0 && name >= 0 && Character.isJavaIdentifierPart(masked[name])) index else -1
                 }
                 character == ')' -> parentheses++
-                character == '(' -> if (--parentheses < 0) return false
+                character == '(' -> if (--parentheses < 0) return -1
                 // 함수 타입의 매개변수 이름(`(id: Int) -> String`)이다. `?:`와 `::`는 타입 표기가 아니라 식이다.
-                character == ':' -> if (parentheses == 0 || masked.getOrNull(index - 1).let { it == '?' || it == ':' } || masked.getOrNull(index + 1) == ':') return false
+                character == ':' -> if (parentheses == 0 || masked.getOrNull(index - 1).let { it == '?' || it == ':' } || masked.getOrNull(index + 1) == ':') return -1
+                // 숫자로 시작하는 토큰은 타입 이름이 아니라 수 리터럴이다.
+                character.isDigit() -> if (masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) != true) return -1
                 Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?*@" -> Unit
-                else -> return false
+                else -> return -1
             }
             index--
         }
-        return false
+        return -1
     }
 
     /** [from]부터 공백([Char.isWhitespace])을 건너뛴 첫 위치다. 끝까지 공백이면 [masked]의 길이다. */
@@ -968,15 +971,16 @@ internal class RouteSourceFile(
         val (bodyStart, end) = kotlinBody(close + 1, local)
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
-        return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension,
-            if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null)
+        val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null
+        return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension, receiverType?.first, receiverType?.second.orEmpty())
     }
 
     /**
-     * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름이다(`<T> pkg.Site<T>?` → `pkg.Site`). 함수 타입, 자기 타입 매개변수, 읽지 못한
-     * 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다.
+     * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름과 타입 인자 원문들이다(`<T> pkg.Site<T>?` → `pkg.Site`, `*`). 함수 타입, 자기 타입
+     * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 자기 타입 매개변수인 타입 인자는 무엇이든 받으므로
+     * `*`로 둔다.
      */
-    private fun extensionReceiverType(text: String): String? {
+    private fun extensionReceiverType(text: String): Pair<String, List<String>>? {
         var rest = text.trim()
         val parameters = HashSet<String>()
         if (rest.startsWith("<")) {
@@ -984,8 +988,8 @@ internal class RouteSourceFile(
             IDENTIFIER.findAll(rest.substring(1, close).replace(Regex(":[^,]*"), "")).mapTo(parameters) { it.value }
             rest = rest.substring(close + 1).trim()
         }
-        val name = plainTypeName(rest) ?: return null
-        return name.takeUnless { it in parameters }
+        val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
+        return name to typeArgumentTexts(rest).map { argument -> if (plainTypeName(argument) in parameters) "*" else argument }
     }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
@@ -1333,6 +1337,7 @@ internal data class RouteTypeDecl(
  * 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다.
  *
  * @property receiverType 확장 함수의 수신 타입 이름이다(제네릭 인자·`?` 제외). 이름으로 읽지 못한 수신 타입이면 null이다
+ * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신의 타입 매개변수는 `*`다
  */
 internal data class RouteFunctionDecl(
     val name: String,
@@ -1342,6 +1347,7 @@ internal data class RouteFunctionDecl(
     val parameters: List<RouteParameter>,
     val isExtension: Boolean = false,
     val receiverType: String? = null,
+    val receiverArguments: List<String> = emptyList(),
 )
 
 /**
@@ -1380,6 +1386,27 @@ internal class ImplicitReceiver(val typeName: String?, val expression: String?, 
  */
 internal fun plainTypeName(text: String): String? =
     text.trim().substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "")
+
+/**
+ * 이름 하나로 된 타입 표기 끝에 적은 타입 인자 원문들이다(`Map<String, List<Int>>?` → `String`, `List<Int>`). 타입 인자가 없거나 이름
+ * 하나에 붙은 모양이 아니면(`Outer<A>.Inner`, 함수 타입) 빈 목록이다.
+ */
+internal fun typeArgumentTexts(text: String): List<String> {
+    val type = text.trim().trimEnd('?').trimEnd()
+    val open = type.indexOf('<')
+    if (open < 0 || !type.endsWith('>') || plainTypeName(type) == null) return emptyList()
+    val arguments = mutableListOf<String>()
+    var depth = 0
+    var start = open + 1
+    for (index in open until type.length) when (type[index]) {
+        '<', '(' -> depth++
+        ')' -> depth--
+        // `->`의 `>`는 함수 타입의 화살표다.
+        '>' -> if (type[index - 1] != '-' && --depth == 0) return if (index == type.lastIndex) arguments + type.substring(start, index).trim() else emptyList()
+        ',' -> if (depth == 1) { arguments += type.substring(start, index).trim(); start = index + 1 }
+    }
+    return emptyList()
+}
 
 private val PLAIN_TYPE_NAME = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")
 

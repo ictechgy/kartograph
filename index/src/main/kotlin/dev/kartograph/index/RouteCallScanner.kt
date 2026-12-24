@@ -473,7 +473,7 @@ private class RouteFileScan(
         if (file.isBoundAt(name, offset)) {
             // 타입을 적은 지역 이름·매개변수만 부를 수 없다고 증명한다. 람다 매개변수처럼 타입을 모르면 가린다고 본다.
             val declared = if (file.isJava) null else scopes.nearestType(file, name, offset) as? NearestType.Known
-            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset, call)) return true
+            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.type, declared.offset, call)) return true
         }
         if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it, call) }) return true
         val scopeTypes = (file.instanceScopeTypes(offset) + file.memberScopeTypes(offset).mapNotNull { file.companions[it.start] }).distinct()
@@ -518,12 +518,13 @@ private class RouteFileScan(
 
     /**
      * [offset]에서 인자 목록 [open]으로 부르는 호출을 값의 `invoke`와 견줄 모양으로 읽는다. [rank]는 그 호출이 가리킬 래퍼가 보이는 자리의
-     * 순위다([importRank]). 인자는 이름과 리터럴 타입만 읽는다. 끝 람다나 펼친 인자(`*values`)가 있으면 인자를 모른다고 둔다.
+     * 순위다([importRank]). 인자는 이름과 리터럴 타입만 읽는다. 끝 람다나 펼친 인자(`*values`)가 있으면 인자를 모른다고 둔다. 타입 인자의
+     * 쉼표(`mapOf<String, Int>(…)`)는 인자를 가르지 않는다([kotlinArguments]).
      */
     private fun invokeCall(offset: Int, open: Int, rank: Int): InvokeCall {
         val close = balancedEnd(file, open).takeIf { it > open } ?: return InvokeCall(offset, rank, null)
         if (file.isJava || file.masked.getOrNull(skipSpaces(file.masked, close + 1)) == '{') return InvokeCall(offset, rank, null)
-        val arguments = callArguments(file.masked, open, close).let { values -> if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values }
+        val arguments = kotlinArguments(file, open, close).let { values -> if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values }
         if (arguments.any { it.startsWith("*") }) return InvokeCall(offset, rank, null)
         return InvokeCall(offset, rank, arguments.map { text ->
             val label = NAMED_ARGUMENT.find(text)

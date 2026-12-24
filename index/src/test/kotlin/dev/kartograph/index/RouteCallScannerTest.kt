@@ -997,6 +997,25 @@ class RouteCallScannerTest {
                 val call = "test"
                 fun use() = call("/real-interface-companion")
             }
+            class Plain
+            open class PrivateOwner {
+                companion object {
+                    private operator fun String.invoke(path: String) = this + path
+                }
+                val call = "test"
+                fun use() = call("/shadowed-private-companion")
+                fun viaWith() = with(Plain()) { call("/shadowed-private-companion-with") }
+                class Nested {
+                    fun use(call: String) = call("/shadowed-private-companion-from-nested")
+                }
+            }
+            class PrivateOwnerSub : PrivateOwner() {
+                fun use(call: String) = call("/real-private-superclass-companion")
+            }
+            class PrivateStranger {
+                val call = "test"
+                fun use() = call("/real-private-companion-of-other-class")
+            }
             """,
         )
         write(
@@ -1042,11 +1061,13 @@ class RouteCallScannerTest {
         // 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체일 때만 보인다. 동반 객체(상위 클래스의 것 포함)와 `inner` 클래스의
         // 바깥 인스턴스, 물려받은 멤버, 수신 타입이 그 타입인 확장 함수와 `with`가 그렇다. `inner`가 아닌 중첩 클래스에는 바깥 인스턴스가
         // 없고, 중첩 `object`와 인터페이스의 동반 객체는 수신 객체가 아니며, `private`·`protected` 멤버는 수신 객체로 밖에서 부르지 못한다.
+        // 동반 객체의 `private` 멤버는 그 클래스의 몸체(중첩 클래스 포함)에서는 보이고, 하위 클래스와 다른 클래스에서는 보이지 않는다.
         assertEquals(
             listOf(
                 "/real-extension-receiver", "/real-interface-companion", "/real-nested-object", "/real-other-class-companion", "/real-plain",
-                "/real-private-not-inherited", "/real-private-through-receiver", "/real-private-through-with", "/real-protected-through-receiver",
-                "/real-static-nested", "/real-unrelated-receiver", "/real-with-receiver",
+                "/real-private-companion-of-other-class", "/real-private-not-inherited", "/real-private-superclass-companion",
+                "/real-private-through-receiver", "/real-private-through-with", "/real-protected-through-receiver", "/real-static-nested",
+                "/real-unrelated-receiver", "/real-with-receiver",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1153,6 +1174,146 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `arrays are Serializable and Cloneable values`() {
+        val wrappers = shadowingWrappers()
+        val arrays = listOf("Array<String>", "IntArray", "LongArray", "ByteArray", "ShortArray", "DoubleArray", "FloatArray", "CharArray", "BooleanArray")
+        val uses = arrays.flatMap { type ->
+            val name = type.substringBefore('<')
+            listOf("Serializable", "Cloneable").map { receiver ->
+                "class $receiver$name(val call: $type) { operator fun $receiver.invoke(path: String) = path; fun use() = call(\"/shadowed-$receiver-$name\") }"
+            }
+        }
+        write(
+            "src/main/kotlin/dev/example/feature/Arrays.kt",
+            "package dev.example.feature\nimport dev.example.net.call\nimport java.io.Serializable\n" + uses.joinToString("\n"),
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Controls.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            import java.io.Serializable
+            class Chars(val call: CharSequence) {
+                operator fun Serializable.invoke(path: String) = path
+                fun use() = call("/real-serializable-on-charsequence")
+            }
+            class Text(val call: String) {
+                operator fun Cloneable.invoke(path: String) = path
+                fun use() = call("/real-cloneable-on-string")
+            }
+            class Numbers(val call: IntArray) {
+                operator fun Number.invoke(path: String) = path
+                fun use() = call("/real-number-on-int-array")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // JVM에서 배열은 `java.io.Serializable`이자 `Cloneable`이다. 열여덟 호출은 모두 그 확장 `invoke`이고 래퍼가 아니다.
+        assertEquals(18, uses.size)
+        assertEquals(
+            listOf("/real-cloneable-on-string", "/real-number-on-int-array", "/real-serializable-on-charsequence"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an extension invoke does not take a value whose type arguments it cannot receive`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class Ticket
+            class Strings {
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun same(call: MutableList<String>) = call("/shadowed-same-element")
+                fun other(call: MutableList<Int>) = call("/real-other-element")
+                fun local(): Int {
+                    val call: List<Long> = listOf(1L)
+                    return call("/real-other-element-local").length
+                }
+            }
+            class OtherProperty(val call: MutableList<Int>) {
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/real-other-element-constructor-property")
+            }
+            class OtherBodyProperty {
+                operator fun Iterable<String>.invoke(path: String) = path.length
+                val call: MutableSet<Int> = mutableSetOf()
+                fun use() = call("/real-other-element-body-property")
+            }
+            class Open(val call: MutableList<Int>) {
+                operator fun List<*>.invoke(path: String) = path.length
+                operator fun Set<Any>.invoke(path: String) = path.length
+                fun star() = call("/shadowed-star-projection")
+                fun any(call: Set<Int>) = call("/shadowed-any-element")
+            }
+            class Wider(val call: MutableList<Int>) {
+                operator fun List<Number>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-supertype-element")
+            }
+            class Projected(val call: MutableList<Int>) {
+                operator fun MutableList<out Number>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-out-projection")
+            }
+            class Generic(val call: MutableList<Int>) {
+                operator fun <T> List<T>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-function-type-parameter-element")
+            }
+            class Tickets {
+                operator fun List<Ticket>.invoke(path: String) = path.length
+                fun project(call: MutableList<Ticket>) = call("/shadowed-project-element")
+                fun standard(call: MutableList<Int>) = call("/real-project-element-on-int")
+            }
+            class Maps {
+                operator fun Map<String, Number>.invoke(path: String) = path.length
+                fun same(call: MutableMap<String, Int>) = call("/shadowed-map-arguments")
+                fun otherValue(call: MutableMap<String, String>) = call("/real-other-map-value")
+                fun otherKey(call: Map<Int, Int>) = call("/real-other-map-key")
+            }
+            class Contravariant {
+                operator fun Comparable<Int>.invoke(path: String) = path.length
+                fun use(call: Comparable<Number>) = call("/shadowed-contravariant")
+            }
+            class Invariant(val call: MutableList<Int>) {
+                operator fun MutableList<Number>.invoke(path: String) = path.length
+                operator fun Map<Any, Int>.invoke(path: String) = path.length
+                fun use() = call("/real-invariant-supertype-element")
+                fun key(call: Map<String, Int>) = call("/real-invariant-map-key")
+            }
+            class Nullable {
+                operator fun List<String>.invoke(path: String) = path.length
+                operator fun Set<String?>.invoke(path: String) = path.length
+                fun value(call: MutableList<String?>) = call("/real-nullable-element")
+                fun receiver(call: Set<String>) = call("/shadowed-nullable-receiver-element")
+            }
+            class ProjectValues {
+                operator fun List<String>.invoke(path: String) = path.length
+                operator fun Set<Any>.invoke(path: String) = path.length
+                fun final(call: MutableList<Ticket>) = call("/real-project-element-on-string")
+                fun open(call: Set<Ticket>) = call("/shadowed-project-element-on-any")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 수신 타입의 이름이 맞아도 타입 인자가 맞지 않으면 그 확장 함수는 후보가 아니다: `List<String>`의 확장 함수는
+        // `MutableList<Int>` 값을 받지 않는다. `*`, `Any`, 상위 타입(`Number`), `out` 표기, 함수 자신의 타입 매개변수는 받는다.
+        // `Comparable<in T>`는 `Comparable<Number>` 값을 `Comparable<Int>`로 받는다. 불변인 자리(`MutableList<E>`, `Map`의 키)는 같은
+        // 타입만 받고, nullable 원소는 nullable이 아닌 원소 자리에 들지 못하며, 프로젝트 타입은 `String`이 아니다.
+        assertEquals(
+            listOf(
+                "/real-invariant-map-key", "/real-invariant-supertype-element", "/real-nullable-element", "/real-other-element",
+                "/real-other-element-body-property", "/real-other-element-constructor-property", "/real-other-element-local", "/real-other-map-key",
+                "/real-other-map-value", "/real-project-element-on-int", "/real-project-element-on-string",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
     fun `an invoke that cannot take the call's arguments does not shadow the wrapper`() {
         val wrappers = shadowingWrappers()
         write(
@@ -1227,6 +1388,54 @@ class RouteCallScannerTest {
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
+    }
+
+    @Test
+    fun `a comma inside type arguments does not split a call argument or a parameter`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class Action {
+                operator fun invoke(path: String, options: Any) = path + options
+            }
+            class Config(val call: Action) {
+                fun typed() = call("/shadowed-type-arguments", mapOf<String, Int>("a" to 1))
+                fun inferred() = call("/shadowed-inferred", mapOf("a" to 1))
+                fun cast(value: Any) = call("/shadowed-cast", value as Map<String, Int>)
+                fun nested() = call("/shadowed-nested-type-arguments", emptyMap<String, Map<String, (Int, Int) -> Int>>())
+            }
+            class Tags {
+                val call = "tag"
+                operator fun String.invoke(path: String, options: Any) = path + options
+                fun typed() = call("/shadowed-extension-type-arguments", mapOf<String, Int>("a" to 1))
+                fun inferred() = call("/shadowed-extension-inferred", mapOf("a" to 1))
+            }
+            class TypedParameter {
+                val call = "tag"
+                operator fun String.invoke(path: String, options: Map<String, Int>) = path + options
+                fun use() = call("/shadowed-parameter-type-arguments", emptyMap())
+            }
+            class OneParameter {
+                val call = "tag"
+                operator fun String.invoke(path: String) = this + path
+                fun use() = call("/real-second-argument", listOf<Pair<String, Int>>().joinToString())
+            }
+            class Comparisons {
+                val call = "tag"
+                operator fun String.invoke(path: String, low: Boolean, high: Boolean) = path + low + high
+                fun use(a: Int, b: Int) = call("/shadowed-comparisons", a < 1, b > 2)
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // `mapOf<String, Int>(…)`은 인자 하나다. 타입 인자의 쉼표에서 갈라 인자를 셋으로 세면 매개변수 둘인 `invoke`를 후보에서 빼고
+        // 래퍼 호출로 낸다 — 타입 표기만 지운 `mapOf(…)`와 답이 달라진다. 매개변수 타입 `Map<String, Int>`도 같다. 수 리터럴과 견주는
+        // `a < 1, b > 2`는 타입 인자가 아니라 인자 둘이다.
+        assertEquals(listOf("/real-second-argument"), document.facts.mapNotNull { it.channel }.sorted())
     }
 
     @Test

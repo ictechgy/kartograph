@@ -138,11 +138,13 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                     val annotated = LOCAL_TYPE.find(head)?.groupValues?.get(1)
                     val initializer = file.masked.substring(local.initializerOffset,
                         (local.initializerOffset + local.initializer.length).coerceAtMost(file.masked.length))
-                    return typed(annotated?.let(::plainTypeName)
-                        ?: (constructedTypeName(initializer) ?: kotlinLiteralTypeName(initializer.trim())).takeIf { annotated == null }, local.offset)
+                    val name = annotated?.let(::plainTypeName)
+                        ?: (constructedTypeName(initializer) ?: kotlinLiteralTypeName(initializer.trim())).takeIf { annotated == null }
+                    return typed(name, local.offset, annotated)
                 }
                 val scope = binding.parameterOf ?: return NearestType.Unknown
-                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start)
+                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start,
+                    functionParameterType(file, scope, name))
             }
             if (file.declaredByLocalType(name, offset)) return NearestType.Unknown
         }
@@ -205,7 +207,9 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         return plainTypeName(pattern.find(file.masked.substring(property.start, end))?.groupValues?.get(1) ?: property.typeName ?: return null)
     }
 
-    private fun typed(name: String?, offset: Int): NearestType = name?.let { NearestType.Known(it, offset) } ?: NearestType.Unknown
+    /** [text]는 [name]을 읽은 타입 표기 원문이다(타입 인자 포함). 표기에서 읽지 않았으면 null이고, 이름이 [name]과 다르면 쓰지 않는다. */
+    private fun typed(name: String?, offset: Int, text: String? = null): NearestType =
+        name?.let { NearestType.Known(it, offset, text?.takeIf { plainTypeName(text) == name } ?: it) } ?: NearestType.Unknown
 
     /**
      * [offset]을 감싸는 타입(익명 타입 포함)이나 그 동반 객체가 [name] 속성·필드를 직접 선언하는지 본다([enclosingMembers]). 멤버는 import한
@@ -265,7 +269,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
      * `Function1.invoke`를 래퍼 호출로 낸다.
      */
     fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, call: InvokeCall): Boolean {
-        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset, call) } != false }
+        member.type?.let { type -> return "->" in type || declarations.mayBeInvocable(file, type, member.offset, call) }
         val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
         val typeName = kotlinLiteralTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
         return declarations.mayBeInvocable(file, typeName, member.offset, call)
@@ -361,8 +365,9 @@ internal sealed interface NearestType {
      * 선언에 적힌 타입 이름이다(제네릭 인자·`?` 제외, 한정은 보존).
      *
      * @property offset 그 이름을 쓴 선언의 위치다. 타입 이름은 사용 위치가 아니라 여기서 푼다
+     * @property type 선언에 적힌 타입 표기 원문이다(타입 인자 포함). 표기가 없거나 타입 인자를 읽지 못한 선언이면 [name]이다
      */
-    data class Known(val name: String, val offset: Int) : NearestType
+    data class Known(val name: String, val offset: Int, val type: String = name) : NearestType
 
     /** 가장 가까운 선언은 있지만 타입을 읽지 못했다. 같은 이름의 다른 선언으로 넘어가면 안 된다. */
     data object Unknown : NearestType
@@ -423,8 +428,20 @@ private val PROPERTY_PARAMETER = Regex("\\b(?:val|var)\\s")
 /** Kotlin [type]의 주 생성자 매개변수 [name]에 적힌 타입 표기 원문이다(기본값 제외, 함수 타입 포함). 읽지 못했으면 null이다. */
 internal fun primaryConstructorParameterType(file: RouteSourceFile, type: RouteTypeDecl, name: String): String? {
     val (open, close) = primaryConstructorRange(file, type) ?: return null
+    return parameterType(file, open, close, name)
+}
+
+/** Kotlin [function]의 매개변수 [name]에 적힌 타입 표기 원문이다(기본값 제외, 타입 인자 포함). 읽지 못했으면 null이다. */
+internal fun functionParameterType(file: RouteSourceFile, function: RouteFunctionDecl, name: String): String? {
+    val open = parameterListOpen(file, function) ?: return null
+    val close = balancedEnd(file, open).takeIf { it > open } ?: return null
+    return parameterType(file, open, close, name)
+}
+
+/** 매개변수 목록 `(`[open] … `)`[close]에서 [name]에 적힌 타입 표기다. 타입 인자의 쉼표는 매개변수를 가르지 않는다([kotlinArguments]). */
+private fun parameterType(file: RouteSourceFile, open: Int, close: Int, name: String): String? {
     val pattern = Regex("\\b${Regex.escape(name)}\\s*:([^=]*)")
-    return callArguments(file.masked, open, close).firstOrNull { kotlinSourceParameter(it)?.name == name }
+    return kotlinArguments(file, open, close).firstOrNull { kotlinSourceParameter(it)?.name == name }
         ?.let { text -> pattern.find(withoutAnnotations(text))?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() } }
 }
 

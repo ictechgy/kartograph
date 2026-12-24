@@ -410,17 +410,21 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     }
 
     /**
-     * [file]의 [declared]에서 쓴 타입 이름 [typeName]의 값을 부르는 [call](`value(…)`)이 그 값의 `invoke`로 풀릴 수 있는지 본다. 풀리지
+     * [file]의 [declared]에서 쓴 타입 표기 [typeText]의 값을 부르는 [call](`value(…)`)이 그 값의 `invoke`로 풀릴 수 있는지 본다. 풀리지
      * 않는다고 증명한 때만 거짓이다 — 타입과 그 상위 타입 어디에도 [call]을 받는 멤버 `invoke`가 없고([memberInvokes]), [call]의 자리에서
      * 래퍼보다 먼저 보이면서 그 타입을 수신 타입으로 받는 확장 `invoke`도 없을 때다([invokeExtensionApplies]).
      *
-     * Kotlin 표준 타입([STANDARD_SUPERTYPES])은 멤버 `invoke`가 없고 상위 타입을 알므로 확장 함수만 본다. 라이브러리 타입, typealias,
-     * 색인에 없는 상위 타입을 가진 타입은 부를 수 있다고 본다.
+     * Kotlin 표준 타입([STANDARD_SUPERTYPES])은 멤버 `invoke`가 없고 상위 타입을 알므로 확장 함수만 본다. 수신 타입은 타입 인자까지
+     * 견준다([typeArgumentsMayMatch]). 라이브러리 타입, typealias, 색인에 없는 상위 타입을 가진 타입, 이름으로 읽지 못한 표기는 부를 수
+     * 있다고 본다.
+     *
+     * @param typeText 타입 인자와 `?`를 포함한 표기다(`MutableList<Int>?`). 이름만 넘겨도 된다
      */
-    fun mayBeInvocable(file: RouteSourceFile, typeName: String, declared: Int, call: InvokeCall): Boolean =
-        when (val type = resolveTypeName(file, typeName, declared)) {
+    fun mayBeInvocable(file: RouteSourceFile, typeText: String, declared: Int, call: InvokeCall): Boolean {
+        val typeName = plainTypeName(typeText) ?: return true
+        return when (val type = resolveTypeName(file, typeName, declared, typeArgumentTexts(typeText))) {
             is ResolvedType.Standard -> invokeExtensionApplies(file, call) { receiver ->
-                receiver is ResolvedType.Standard && (receiver.name == "Any" || receiver.name == type.name || receiver.name in STANDARD_SUPERTYPES.getValue(type.name))
+                receiver is ResolvedType.Standard && standardReceives(receiver.name, type.name) && typeArgumentsMayMatch(type, receiver)
             }
             is ResolvedType.Project -> {
                 val visited = LinkedHashSet<TypeRef>()
@@ -440,14 +444,55 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             }
             else -> true
         }
+    }
+
+    /** 표준 타입 [receiver]가 표준 타입 [value]의 값을 받는지 본다 — `Any`이거나, 같은 타입이거나, 그 상위 타입이다. 타입 인자는 보지 않는다. */
+    private fun standardReceives(receiver: String, value: String): Boolean =
+        receiver == "Any" || receiver == value || receiver in STANDARD_SUPERTYPES.getValue(value)
+
+    /**
+     * 표준 타입 값 [value]의 타입 인자가 확장 함수의 수신 타입 [receiver]의 타입 인자에 들 수 있는지 본다. 들지 못한다고 증명한 때만
+     * 거짓이다 — 양쪽이 같은 수의 타입 인자를 적었고, 같은 자리의 두 인자가 받을 수 없는 사이일 때다: `operator fun List<String>.invoke`는
+     * `MutableList<Int>` 값을 받지 않는다.
+     *
+     * - 둘 다 표준 타입이면 수신 쪽이 값 쪽을 받아야 한다([standardReceives]). 값 쪽만 nullable이면(`String?` → `String`) 받지 못한다.
+     *   타입 매개변수가 불변인 자리([INVARIANT_ARGUMENTS])는 같은 타입만 받는다 — `MutableList<Number>`는 `MutableList<Int>`가 아니다.
+     * - 표준 타입은 프로젝트 타입이 아니고, 프로젝트 타입은 상속할 수 없는 표준 타입([FINAL_TYPES])이 아니다.
+     * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`).
+     *
+     * 표의 타입은 상위 타입으로 올라가도 타입 인자의 자리가 같다(`MutableList<E>` → `List<E>` → `Iterable<E>`, `MutableMap<K, V>` →
+     * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다.
+     */
+    private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard): Boolean {
+        if (receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
+        val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
+        return value.arguments.indices.all { index ->
+            val given = value.arguments[index]
+            when (val expected = receiver.arguments[index]) {
+                is ResolvedType.Standard -> when (given) {
+                    is ResolvedType.Standard ->
+                        if (index in invariant) expected.name == given.name && expected.nullable == given.nullable
+                        else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
+                    is ResolvedType.Project -> expected.name !in FINAL_TYPES
+                    else -> true
+                }
+                is ResolvedType.Project -> given !is ResolvedType.Standard
+                else -> true
+            }
+        }
+    }
 
     /** 타입 이름 하나를 푼 결과다([resolveTypeName]). */
     private sealed interface ResolvedType {
         /** 색인에 있는 프로젝트 타입이다. 둘 이상이면 어느 선언인지 모른다(build flavor). */
         class Project(val refs: List<TypeRef>) : ResolvedType
 
-        /** Kotlin 표준 타입이다. [name]은 [STANDARD_SUPERTYPES]의 단순 이름이다. */
-        class Standard(val name: String) : ResolvedType
+        /**
+         * Kotlin 표준 타입이다. [name]은 [STANDARD_SUPERTYPES]의 단순 이름이다. [arguments]는 표기에 적은 타입 인자를 같은 자리에서 푼
+         * 것이고, 이름 하나로 읽지 못한 인자(`*`, `out T`, 함수 타입)는 [Unknown]이다. 타입 인자를 적지 않았거나 읽지 않았으면 비어 있다.
+         * [nullable]은 타입 인자로 쓴 표기가 `?`로 끝났는지이고(`List<String?>`의 `String?`), 그 밖의 자리에서는 읽지 않는다.
+         */
+        class Standard(val name: String, val arguments: List<ResolvedType> = emptyList(), val nullable: Boolean = false) : ResolvedType
 
         /**
          * 색인에도 표준 타입 표에도 없는 이름이다 — 라이브러리 타입이거나 감싸는 선언의 타입 매개변수다. 어느 쪽이든 프로젝트 타입이나
@@ -461,13 +506,22 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /**
      * [file]의 [offset]에서 쓴 타입 이름 [typeName]이 가리키는 타입이다. 프로젝트 타입, 그 파일의 import 별칭을 푼 Kotlin 표준 타입
-     * (`import kotlin.String as Text`의 `Text`), typealias 순으로 본다.
+     * (`import kotlin.String as Text`의 `Text`), typealias 순으로 본다. [arguments]는 그 이름에 붙여 쓴 타입 인자 원문이고 표준 타입일
+     * 때만 푼다([ResolvedType.Standard.arguments]).
      */
-    private fun resolveTypeName(file: RouteSourceFile, typeName: String, offset: Int): ResolvedType {
+    private fun resolveTypeName(file: RouteSourceFile, typeName: String, offset: Int, arguments: List<String> = emptyList()): ResolvedType {
         val head = typeName.substringBefore('.')
         val refs = typesNamed(file, typeName.split('.'), offset)
         if (!refs.isNullOrEmpty()) return ResolvedType.Project(refs)
-        standardTypeName(file, typeName)?.let { return ResolvedType.Standard(it) }
+        standardTypeName(file, typeName)?.let { name ->
+            return ResolvedType.Standard(name, arguments.map { argument ->
+                when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset) }) {
+                    null -> ResolvedType.Unknown
+                    is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, nullable = argument.trimEnd().endsWith('?'))
+                    else -> resolved
+                }
+            })
+        }
         // import한 이름을 색인이 모르면 라이브러리 타입이다. 그 밖에 답을 못 낸 이름은 더 가까운 선언이 있다는 뜻이다.
         return if (head in typeAliasNames || refs == null && explicitImports(file, head).isEmpty()) ResolvedType.Unknown else ResolvedType.Other
     }
@@ -528,7 +582,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         val arguments = call.arguments ?: return true
         val open = parameterListOpen(file, function) ?: return true
         val close = balancedEnd(file, open).takeIf { it > open } ?: return true
-        val parameters = callArguments(file.masked, open, close).filter { it.isNotBlank() }.map { invokeParameter(it) ?: return true }
+        val parameters = kotlinArguments(file, open, close).filter { it.isNotBlank() }.map { invokeParameter(it) ?: return true }
         val bound = arrayOfNulls<InvokeArgument>(parameters.size)
         val variadic = parameters.indexOfFirst { it.vararg }
         var named = false
@@ -568,7 +622,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             is ResolvedType.Project -> false
             is ResolvedType.Standard -> {
                 val simple = literal.substringAfterLast('.')
-                type.name == "Any" || type.name == simple || type.name in STANDARD_SUPERTYPES.getValue(simple) || simple == "Int" && type.name in INTEGER_TYPES
+                standardReceives(type.name, simple) || simple == "Int" && type.name in INTEGER_TYPES
             }
             else -> true
         }
@@ -591,7 +645,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         invokeExtensions.any { (owner, function) ->
             val rank = invokeExtensionRank(file, call.use, owner, function) ?: return@any false
             if (rank >= call.rank) return@any false
-            val receiver = function.receiverType?.let { resolveTypeName(owner, it, function.start) }
+            val receiver = function.receiverType?.let { resolveTypeName(owner, it, function.start, function.receiverArguments) }
             (receiver == null || receiver == ResolvedType.Unknown || receives(receiver)) && accepts(owner, function, call)
         }
 
@@ -634,18 +688,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   타입일 때. 수신 객체의 타입을 모르면 보인다고 본다.
      *
      * [private] 멤버는 [target]의 몸체 안에서만, [protected] 멤버는 [target]과 그 하위 타입의 몸체 안에서만 보인다 — 물려받은 타입이나
-     * 수신 객체로는 다른 파일의 `private operator fun`을 부르지 못한다.
+     * 수신 객체로는 다른 파일의 `private operator fun`을 부르지 못한다. 동반 객체의 `private` 멤버는 그 동반 객체를 가진 클래스의 몸체
+     * 어디서나(중첩 클래스 안 포함) 보인다. 상위 클래스 동반 객체의 `private` 멤버는 보이지 않는다.
      */
     private fun memberExtensionInScope(file: RouteSourceFile, use: Int, target: TypeRef, private: Boolean, protected: Boolean): Boolean {
         val lexical = file.memberScopeTypes(use).map { TypeRef(file, it) }
-        if (private && target !in lexical) return false
+        val companions = lexical.mapNotNull { ref -> file.companions[ref.type.start]?.let { TypeRef(file, it) } }
+        if (private && target !in lexical && target !in companions) return false
         fun inherits(ref: TypeRef, visited: MutableSet<TypeRef> = HashSet()): Boolean =
             supertypes(ref).any { supertype -> supertype.candidates.any { it == target || visited.add(it) && inherits(it, visited) } }
         fun superclassCompanions(ref: TypeRef, visited: MutableSet<TypeRef> = HashSet()): List<TypeRef> =
             supertypes(ref).flatMap { it.candidates }.filter { !it.file.isInterface(it.type) && visited.add(it) }.flatMap { superclass ->
                 listOfNotNull(superclass.file.companions[superclass.type.start]?.let { TypeRef(superclass.file, it) }) + superclassCompanions(superclass, visited)
             }
-        val direct = file.instanceScopeTypes(use).map { TypeRef(file, it) } + lexical.mapNotNull { ref -> file.companions[ref.type.start]?.let { TypeRef(file, it) } }
+        val direct = file.instanceScopeTypes(use).map { TypeRef(file, it) } + companions
         if (target in direct) return true
         if (!private && (direct + lexical.flatMap { superclassCompanions(it) }).any { it == target || inherits(it) }) return true
         if (protected && lexical.none { it == target || inherits(it) }) return false
@@ -950,11 +1006,14 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         /** 표준 타입을 선언한 패키지다. 한정 이름과 명시 import의 경로를 이 패키지들에서만 표준 타입으로 읽는다. */
         private val STANDARD_PACKAGES = setOf("kotlin", "kotlin.collections", "kotlin.sequences", "kotlin.io", "java.lang", "java.util", "java.io")
 
+        private val ARRAY_TYPES = setOf("Array", "IntArray", "LongArray", "ByteArray", "BooleanArray", "CharArray", "DoubleArray", "FloatArray", "ShortArray")
+
         /**
          * Kotlin 표준 타입의 단순 이름 → 그 타입의 상위 타입 전부다(`Any` 제외). 여기 있는 타입은 멤버 `invoke`가 없어, 그 값은 확장
          * `invoke`가 있을 때만 함수처럼 부를 수 있다. 확장 함수의 수신 타입이 값의 타입이나 이 상위 타입일 때만 그 값에 적용된다 —
          * `operator fun List<String>.invoke`는 `MutableList` 값을 받고 `operator fun Number.invoke`는 `String` 값을 받지 않는다. JVM에서
-         * `String`·수·`Pair` 등은 `java.io.Serializable`이기도 하다. 타입 인자는 견주지 않는다.
+         * `String`·수·`Pair` 등은 `java.io.Serializable`이기도 하고, 배열(`Array`, `IntArray` 등)은 `Serializable`이자 `Cloneable`이다.
+         * 타입 인자는 [typeArgumentsMayMatch]가 따로 견준다.
          */
         private val STANDARD_SUPERTYPES: Map<String, Set<String>> = run {
             val number = setOf("Number", "Comparable", "Serializable")
@@ -970,12 +1029,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 "MutableCollection" to collection + "MutableIterable", "MutableIterable" to setOf("Iterable"), "MutableMap" to setOf("Map"),
                 "Pair" to setOf("Serializable"), "Triple" to setOf("Serializable"),
             )
-            val leaves = setOf(
-                "Any", "Unit", "CharSequence", "Comparable", "Serializable", "Iterable", "Sequence", "Map", "Array",
-                "IntArray", "LongArray", "ByteArray", "BooleanArray", "CharArray", "DoubleArray", "FloatArray", "ShortArray",
-            )
-            direct + leaves.associateWith { emptySet() }
+            val leaves = setOf("Any", "Unit", "CharSequence", "Comparable", "Serializable", "Cloneable", "Iterable", "Sequence", "Map")
+            direct + ARRAY_TYPES.associateWith { setOf("Serializable", "Cloneable") } + leaves.associateWith { emptySet() }
         }
+
+        /** 타입 매개변수가 불변인 표준 타입과 그 자리다. 그 자리의 타입 인자는 같은 타입만 받는다(`Map<K, out V>`는 키만 불변이다). */
+        private val INVARIANT_ARGUMENTS = mapOf(
+            "MutableList" to setOf(0), "MutableSet" to setOf(0), "MutableCollection" to setOf(0), "Array" to setOf(0),
+            "Map" to setOf(0), "MutableMap" to setOf(0, 1),
+        )
+
+        /** 상속할 수 없는 표준 타입이다. 프로젝트 타입의 값은 이 타입일 수 없다. */
+        private val FINAL_TYPES = ARRAY_TYPES + setOf(
+            "String", "Char", "Boolean", "Int", "Long", "Short", "Byte", "Double", "Float", "UInt", "ULong", "Unit", "Pair", "Triple",
+        )
 
         private val KOTLIN_DECLARATOR = Regex("\\b(?:val|var)\\s+([A-Za-z_]\\w*)")
         /** 타입 몸체의 필드 이름이다. 한 선언의 둘째 이름(`String A = "a", B = "b"`)도 읽는다. */

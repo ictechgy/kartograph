@@ -781,21 +781,43 @@ internal fun callArguments(source: String, open: Int, end: Int): List<String> =
 internal fun callArguments(file: RouteSourceFile, open: Int, end: Int): List<String> =
     argumentRanges(file.masked, open, end, quoted = false).map { file.code.substring(it.first, it.second).trim() }
 
-private fun argumentRanges(source: String, open: Int, end: Int, quoted: Boolean): List<Pair<Int, Int>> {
+/**
+ * Kotlin [file]의 `(`와 `)` 사이를 인자 단위로 나눈 가려진 원문들이다. [callArguments]가 가르는 자리에 더해 타입 인자 안의 쉼표도 인자를
+ * 가르지 않는다 — `call("/path", mapOf<String, Int>())`의 인자와 `(path: String, options: Map<String, Int>)`의 매개변수는 둘이다. 인자
+ * 수를 선언과 견주는 자리에서 쓴다. 타입 인자인지는 [RouteSourceFile.typeArgumentsOpen]이 본다.
+ */
+internal fun kotlinArguments(file: RouteSourceFile, open: Int, end: Int): List<String> =
+    argumentRanges(file.masked, open, end, quoted = false, file::typeArgumentsOpen).map { file.masked.substring(it.first, it.second).trim() }
+
+/**
+ * [open]의 `(`와 [end] 사이에서 최상위 쉼표로 나뉘는 인자들의 범위다(시작, 끝 다음).
+ *
+ * @param typeArgumentsOpen `>`의 위치를 받아, 그것이 타입 인자 목록을 닫으면 짝이 되는 `<`의 위치를, 아니면 -1을 돌려준다. 그 사이의
+ *   쉼표는 인자를 가르지 않는다
+ */
+private fun argumentRanges(
+    source: String,
+    open: Int,
+    end: Int,
+    quoted: Boolean,
+    typeArgumentsOpen: ((close: Int) -> Int)? = null,
+): List<Pair<Int, Int>> {
     if (end <= open + 1) return emptyList()
-    val ranges = mutableListOf<Pair<Int, Int>>()
-    var start = open + 1
+    val commas = mutableListOf<Int>()
     var depth = 0
-    scanCode(source, start, minOf(end, source.length), quoted) { index, c ->
+    scanCode(source, open + 1, minOf(end, source.length), quoted) { index, c ->
         when (c) {
             '(', '[', '{' -> depth++
             ')', ']', '}' -> depth--
-            ',' -> if (depth == 0) { ranges += start to index; start = index + 1 }
+            ',' -> if (depth == 0) commas += index
+            '>' -> if (depth == 0 && typeArgumentsOpen != null) {
+                val start = typeArgumentsOpen(index)
+                if (start > open) commas.removeAll { it > start }
+            }
         }
         true
     }
-    ranges += start to end
-    return ranges
+    return (listOf(open) + commas).zip(commas + end) { before, after -> before + 1 to after }
 }
 
 /** `name = value` 형태의 명명 인자 값을 찾는다 — `name == value` 같은 비교 식은 인자가 아니므로 없으면 null. */
