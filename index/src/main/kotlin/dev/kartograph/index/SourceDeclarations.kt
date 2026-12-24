@@ -695,12 +695,13 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         )
 
         /**
-         * Java의 인자 없는 메서드 선언 머리다: (수식어와 어노테이션)(반환 타입) (이름)`()` 뒤에 몸체나 `;`가 온다. 호출식
-         * `site.getRoot()`는 이름 앞에 타입이 없어 맞지 않는다.
+         * Java의 인자 없는 메서드 선언 머리다: (수식어와 어노테이션)(반환 타입) (이름)`()` 뒤에 몸체, `;`, `throws` 절이 온다. `throws`
+         * 뒤는 읽지 않는다 — 예외 타입에는 어노테이션(`throws @Maybe IOException`)과 타입 인자가 올 수 있고, 거기서 선언을 놓치면 수신 객체의
+         * getter 대신 바깥 상수를 확정한다. 호출식 `site.getRoot()`는 이름 앞에 타입이 없어 맞지 않는다.
          */
         private val JAVA_GETTER = Regex(
             "(?<![\\w.])((?:(?:public|protected|private|static|final|abstract|default|synchronized|native|strictfp)\\s+|@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?\\s+)*)" +
-                "([A-Za-z_][\\w.]*(?:<[^;{}()=]*>)?(?:\\s*\\[\\s*])*)\\s+([A-Za-z_]\\w*)\\s*\\(\\s*\\)\\s*(?:throws\\s+[\\w.,\\s]+)?(?=[{;])",
+                "([A-Za-z_][\\w.]*(?:<[^;{}()=]*>)?(?:\\s*\\[\\s*])*)\\s+([A-Za-z_]\\w*)\\s*\\(\\s*\\)(?=\\s*(?:[{;]|throws\\b))",
         )
         private val JAVA_GETTER_HIDDEN = Regex("\\b(?:private|static)\\b")
 

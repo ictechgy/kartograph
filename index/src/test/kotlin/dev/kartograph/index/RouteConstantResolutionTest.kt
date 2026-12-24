@@ -737,6 +737,45 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a java getter with annotated exception types in its throws clause is still a property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write(
+            "src/main/java/app/AnnotatedThrows.java",
+            "package app;\nimport java.io.IOException;\npublic class AnnotatedThrows {\n" +
+                "    public String getRoot() throws @Maybe IOException {\n        return \"https://right.example/\";\n    }\n}",
+        )
+        write(
+            "src/main/java/app/ArgumentThrows.java",
+            "package app;\npublic class ArgumentThrows {\n" +
+                "    public String getRoot() throws IllegalStateException, @Maybe(reason = 1) java.io.IOException { return \"https://right.example/\"; }\n}",
+        )
+        write("src/main/java/app/AbstractThrows.java", "package app;\npublic interface AbstractThrows {\n    String getRoot() throws @Maybe Exception;\n}")
+        write(
+            "src/main/java/app/CallThrows.java",
+            "package app;\npublic class CallThrows {\n    public String from(Site site) throws @Maybe Exception { return site.getRoot(); }\n}",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun AnnotatedThrows.annotatedthrows() { URL(root).openConnection() }
+            fun ArgumentThrows.argumentthrows() { URL(root).openConnection() }
+            fun AbstractThrows.abstractthrows() { URL(root).openConnection() }
+            fun CallThrows.callthrows() { URL(root).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // `throws` 절의 타입 어노테이션(인자 포함)은 getter 선언을 숨기지 않는다. 컴파일한 호출은 그 타입의 `getRoot()`다.
+        facts.assertDynamic("annotatedthrows", "argumentthrows", "abstractthrows")
+        // getter를 선언하지 않고 부르기만 한 타입은 `throws`가 있어도 속성을 주지 않는다.
+        assertEquals(listOf("/user"), facts.channels("callthrows"))
+    }
+
+    @Test
     fun `captured and constructor names shadow a package constant`() {
         write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
         write(
