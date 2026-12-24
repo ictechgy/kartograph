@@ -410,27 +410,81 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     }
 
     /**
-     * [file]의 [offset]에서 쓴 타입 이름 [typeName]의 값을 함수처럼 부를 수 있는지(`value(…)`) 본다. 부를 수 없다고 증명한 때만 거짓이다 —
-     * `invoke`가 없는 Kotlin 기본 타입이거나, 색인에 있는 타입과 그 상위 타입 어디에도 `invoke`가 없을 때다. 색인에 없는 타입(라이브러리,
-     * typealias)과 색인에 없는 상위 타입을 가진 타입은 부를 수 있다고 본다. 프로젝트가 확장 함수 `invoke`를 선언하면 어느 타입이든 부를 수
-     * 있을 수 있다.
+     * [file]의 [declared]에서 쓴 타입 이름 [typeName]의 값을 [use]에서 함수처럼 부를 수 있는지(`value(…)`) 본다. 부를 수 없다고 증명한
+     * 때만 거짓이다 — 타입과 그 상위 타입 어디에도 `invoke` 선언이 없고([declaresInvoke]), [use]에서 보이면서 그 타입들을 수신 타입으로
+     * 받는 확장 `invoke`도 없을 때다([invokeExtensionApplies]). 색인에 없는 타입은 `invoke`가 없는 Kotlin 기본 타입([VALUE_TYPES])만
+     * 그렇게 본다. 라이브러리 타입, typealias, 색인에 없는 상위 타입을 가진 타입은 부를 수 있다고 본다.
      */
-    fun mayBeInvocable(file: RouteSourceFile, typeName: String, offset: Int): Boolean {
-        if (declaresInvokeExtension) return true
-        val owners = typesNamed(file, typeName.split('.'), offset) ?: return true
-        if (owners.isEmpty()) return typeName.removePrefix("kotlin.") !in VALUE_TYPES
-        val visited = HashSet<TypeRef>()
+    fun mayBeInvocable(file: RouteSourceFile, typeName: String, declared: Int, use: Int): Boolean {
+        val owners = typesNamed(file, typeName.split('.'), declared) ?: return true
+        if (owners.isEmpty()) {
+            return typeName.removePrefix("kotlin.") !in VALUE_TYPES || invokeExtensionApplies(file, use, setOf(typeName.substringAfterLast('.')))
+        }
+        val visited = LinkedHashSet<TypeRef>()
         fun declares(ref: TypeRef): Boolean {
             if (!visited.add(ref)) return false
-            val (owner, type) = ref
-            if (type.bodyStart >= 0 && INVOKE.containsMatchIn(owner.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))) return true
-            return supertypes(ref).any { supertype -> supertype.candidates.isEmpty() || supertype.candidates.any(::declares) }
+            return declaresInvoke(ref) || supertypes(ref).any { supertype -> supertype.candidates.isEmpty() || supertype.candidates.any(::declares) }
         }
-        return owners.any(::declares)
+        // 여기까지 거짓이면 [visited]가 타입과 상위 타입 전부다. 확장 함수는 그 어느 이름으로도 받을 수 있다.
+        return owners.any(::declares) || invokeExtensionApplies(file, use, visited.mapTo(HashSet()) { it.type.name })
     }
 
-    /** 프로젝트의 Kotlin 소스가 확장 함수 `invoke`(`operator fun String.invoke(…)`)를 선언하는지다. */
-    private val declaresInvokeExtension: Boolean by lazy { files.any { !it.isJava && INVOKE_EXTENSION.containsMatchIn(it.masked) } }
+    /**
+     * [ref] 타입이 멤버 `invoke`를 직접 선언하는지 본다. Kotlin은 몸체 바로 아래의 `operator fun invoke(…)`(또는 그것을 재정의한
+     * `override fun invoke(…)`)만 센다. 메서드 몸체의 `fn.invoke()` 호출, 지역 함수, 다른 수신 타입의 멤버 확장 함수는 이 타입의 `invoke`가
+     * 아니다. Java는 이름이 `invoke`인 메서드면 Kotlin에서 연산자로 부를 수 있으므로, 수신자 없이 쓴 `invoke(`가 있으면 선언했다고 본다.
+     */
+    private fun declaresInvoke(ref: TypeRef): Boolean {
+        val (file, type) = ref
+        if (type.bodyStart < 0) return false
+        if (file.isJava) return JAVA_INVOKE.containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))
+        return file.functions.any { function ->
+            function.name == "invoke" && !function.isExtension && !file.isLocalFunction(function) &&
+                file.memberScopeTypes(function.start).firstOrNull() === type && OPERATOR.containsMatchIn(file.modifiersBefore(function.start))
+        }
+    }
+
+    /** 프로젝트의 Kotlin 소스가 선언한 확장 함수 `operator fun Receiver.invoke(…)`들이다(선언한 파일과 함께). */
+    private val invokeExtensions: List<Pair<RouteSourceFile, RouteFunctionDecl>> by lazy {
+        files.filterNot { it.isJava }.flatMap { file ->
+            file.functions.filter { it.name == "invoke" && it.isExtension && OPERATOR.containsMatchIn(file.modifiersBefore(it.start)) }.map { file to it }
+        }
+    }
+
+    /**
+     * [file]의 [use]에서 보이는 확장 `invoke` 중 [typeNames](값의 타입과 그 상위 타입의 단순 이름) 가운데 하나를 수신 타입으로 받는 것이
+     * 있는지 본다. 수신 타입을 읽지 못했거나(타입 매개변수, 함수 타입) 어느 값이든 받는 타입([OPEN_RECEIVERS])이면 받는다고 본다.
+     * 다른 파일의 `private` 확장 함수나 import하지 않은 다른 패키지의 확장 함수는 보이지 않고, 수신 타입이 다른 확장 함수는 이 값에 적용되지
+     * 않는다.
+     */
+    private fun invokeExtensionApplies(file: RouteSourceFile, use: Int, typeNames: Set<String>): Boolean = invokeExtensions.any { (owner, function) ->
+        val receiver = function.receiverType?.substringAfterLast('.')
+        (receiver == null || receiver in typeNames || receiver in OPEN_RECEIVERS) && invokeExtensionVisible(file, use, owner, function)
+    }
+
+    /**
+     * [owner]가 선언한 확장 함수 [function]이 [file]의 [use]에서 이름 없이(연산자 호출로) 보이는지 본다. 지역 함수는 선언 뒤 그 블록 안에서,
+     * 타입 안에 선언한 멤버 확장 함수는 그 타입이나 하위 타입 안(또는 수신 객체가 있는 자리 — 수신 객체의 타입은 따지지 않는다)과 그
+     * 이름을 import한 파일에서 보인다.
+     * 최상위 확장 함수는 같은 패키지이거나 import했을 때 보이고, `private`이면 선언한 파일 안에서만 보인다.
+     */
+    private fun invokeExtensionVisible(file: RouteSourceFile, use: Int, owner: RouteSourceFile, function: RouteFunctionDecl): Boolean {
+        if (owner.isLocalFunction(function)) return owner === file && function.start < use && file.inScope(function.start, use)
+        val type = owner.memberScopeTypes(function.start).firstOrNull()
+        if (type != null) {
+            val target = TypeRef(owner, type)
+            val visited = HashSet<TypeRef>()
+            fun reaches(ref: TypeRef): Boolean = ref == target || visited.add(ref) && supertypes(ref).any { it.candidates.any(::reaches) }
+            // `object`에 선언한 확장 함수는 그 이름을 import해도 보인다(`import pkg.Ops.invoke`).
+            return file.hasImplicitReceiver(use) || file.memberScopeTypes(use).any { reaches(TypeRef(file, it)) } || file.imports.any { import ->
+                import.alias == null && (import.path == "${target.fqn}.invoke" || import.path == "${target.fqn}.*")
+            }
+        }
+        if (PRIVATE_MODIFIER.containsMatchIn(owner.modifiersBefore(function.start))) return owner === file
+        return owner.packageName == file.packageName || file.imports.any { import ->
+            import.alias == null && (import.path == qualify(owner.packageName, "invoke") || import.path == "${owner.packageName}.*")
+        }
+    }
 
     /** [ref]의 상위 타입들이다. 이름은 선언 위치에서 푼다. */
     private fun supertypes(ref: TypeRef): List<Supertype> {
@@ -707,8 +761,15 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
         /** Kotlin이 속성 `isName`으로 부르는 Java getter 이름이다. `is` 다음 글자가 소문자면(`issue`) 아니다. */
         private val IS_GETTER = Regex("is[^a-z].*")
-        private val INVOKE = Regex("\\binvoke\\b")
-        private val INVOKE_EXTENSION = Regex("\\bfun\\b[^(){}=\\n]*\\.\\s*invoke\\s*\\(")
+        /** Java 타입 몸체에서 수신자 없이 쓴 `invoke(`다. `fn.invoke()` 같은 다른 객체의 호출은 아니다. */
+        private val JAVA_INVOKE = Regex("(?<![.\\w])invoke\\s*\\(")
+
+        /** `invoke`를 연산자로 만드는 수식어다. 연산자를 재정의한 함수는 `operator` 없이도 연산자다. */
+        private val OPERATOR = Regex("\\b(?:operator|override)\\b")
+        private val PRIVATE_MODIFIER = Regex("\\bprivate\\b")
+
+        /** 어느 값이든 받을 수 있는 확장 수신 타입이다. 이 타입의 확장 `invoke`는 값의 타입을 따지지 않고 적용된다고 본다. */
+        private val OPEN_RECEIVERS = setOf("Any", "Comparable", "CharSequence", "Number", "Iterable", "Collection", "Serializable")
 
         /** `invoke`가 없는 Kotlin 기본 타입이다. 이 타입의 값은 함수처럼 부를 수 없다. */
         private val VALUE_TYPES = setOf(

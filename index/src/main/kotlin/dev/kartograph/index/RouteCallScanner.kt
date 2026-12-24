@@ -466,9 +466,9 @@ private class RouteFileScan(
         if (file.isBoundAt(name, offset)) {
             // 타입을 적은 지역 이름·매개변수만 부를 수 없다고 증명한다. 람다 매개변수처럼 타입을 모르면 가린다고 본다.
             val declared = if (file.isJava) null else scopes.nearestType(file, name, offset) as? NearestType.Known
-            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset)) return true
+            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset, offset)) return true
         }
-        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it) }) return true
+        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it, offset) }) return true
         val scopeTypes = (file.instanceScopeTypes(offset) + file.memberScopeTypes(offset).mapNotNull { file.companions[it.start] }).distinct()
         return file.functions.any { function ->
             if (function.name != name) return@any false

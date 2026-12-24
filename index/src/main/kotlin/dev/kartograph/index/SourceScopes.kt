@@ -133,12 +133,13 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
             val binding = file.localBinding(name, offset)
             if (binding != null) {
                 binding.declaration?.let { local ->
-                    // `val x: T = …`의 표기가 먼저고, 없으면 초기식이 생성자 호출 하나일 때만 그 타입이다.
+                    // `val x: T = …`의 표기가 먼저고, 없으면 초기식이 생성자 호출 하나이거나 리터럴 하나일 때만 그 타입이다.
                     val head = file.masked.substring(local.offset, local.initializerOffset.coerceIn(local.offset, file.masked.length))
                     val annotated = LOCAL_TYPE.find(head)?.groupValues?.get(1)
                     val initializer = file.masked.substring(local.initializerOffset,
                         (local.initializerOffset + local.initializer.length).coerceAtMost(file.masked.length))
-                    return typed(annotated?.let(::plainTypeName) ?: constructedTypeName(initializer).takeIf { annotated == null }, local.offset)
+                    return typed(annotated?.let(::plainTypeName)
+                        ?: (constructedTypeName(initializer) ?: literalTypeName(initializer.trim())).takeIf { annotated == null }, local.offset)
                 }
                 val scope = binding.parameterOf ?: return NearestType.Unknown
                 return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start)
@@ -257,15 +258,29 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     }
 
     /**
-     * [member]의 값을 함수처럼 부를 수 있는지 본다(`name(…)`). 함수 타입이거나 `invoke`가 있을 수 있는 타입이면 참이다. `String`·`Int`
-     * 같은 값이나 리터럴로 초기화한 속성은 부를 수 없으므로 같은 이름의 함수·생성자 호출을 가리지 않는다. 타입을 읽지 못하면 부를 수 있다고
-     * 본다 — 가리지 않는다고 읽으면 `Function1.invoke`를 래퍼 호출로 낸다.
+     * [member]의 값을 [use]에서 함수처럼 부를 수 있는지 본다(`name(…)`). 함수 타입이거나 `invoke`가 있을 수 있는 타입이면 참이다
+     * ([SourceDeclarations.mayBeInvocable]). 타입 표기가 없으면 초기식에서 타입을 읽는다 — 생성자 호출 하나이거나 리터럴 하나다. 리터럴도
+     * 타입을 적은 선언과 같은 검사를 받는다: `val call = "test"`는 `String`이고, 거기서 보이는 `operator fun String.invoke`가 있으면
+     * 부를 수 있다. 타입을 읽지 못하면 부를 수 있다고 본다 — 가리지 않는다고 읽으면 `Function1.invoke`를 래퍼 호출로 낸다.
      */
-    fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember): Boolean {
-        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset) } != false }
+    fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, use: Int): Boolean {
+        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset, use) } != false }
         val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        if (LITERAL.matches(initializer)) return false
-        return constructedTypeName(initializer)?.let { declarations.mayBeInvocable(file, it, member.offset) } != false
+        val typeName = literalTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
+        return declarations.mayBeInvocable(file, typeName, member.offset, use)
+    }
+
+    /** 문자열 내용을 가린 식이 리터럴 하나일 때 그 Kotlin 타입 이름이다. 접미사(`1L`, `1f`)와 소수점을 따른다. 리터럴이 아니면 null이다. */
+    private fun literalTypeName(masked: String): String? = when {
+        STRING_LITERAL.matches(masked) -> "String"
+        CHAR_LITERAL.matches(masked) -> "Char"
+        masked == "true" || masked == "false" -> "Boolean"
+        !NUMBER_LITERAL.matches(masked) -> null
+        masked.startsWith("0x", ignoreCase = true) || masked.startsWith("-0x", ignoreCase = true) -> if (masked.endsWith('L')) "Long" else "Int"
+        masked.endsWith('f', ignoreCase = true) -> "Float"
+        '.' in masked || 'e' in masked.lowercase() -> "Double"
+        masked.endsWith('L') -> "Long"
+        else -> "Int"
     }
 
     /**
@@ -350,8 +365,10 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         /** 초기식 없는 속성 선언에서 타입 표기를 찾는 문자 수다. */
         const val DECLARATION_WINDOW = 400
 
-        /** 문자열 내용을 가린 식이 리터럴 하나(문자열, 문자, 수, 논리값)인지 본다. */
-        val LITERAL = Regex("\"{1,3}[^\"]*\"{1,3}|'[^']*'|-?\\d[\\w.]*|true|false")
+        /** 문자열 내용을 가린 식이 문자열·문자·수 리터럴 하나인지 본다([literalTypeName]). 부호 없는 수(`1u`)는 읽지 않는다. */
+        val STRING_LITERAL = Regex("\"{1,3}[^\"]*\"{1,3}")
+        val CHAR_LITERAL = Regex("'[^']*'")
+        val NUMBER_LITERAL = Regex("-?(?:0[xX][0-9a-fA-F_]+L?|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?[fFL]?)")
     }
 }
 

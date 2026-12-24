@@ -692,6 +692,141 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `a literal property is callable where an invoke operator for its type is visible`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class WithOperator {
+                operator fun String.invoke(path: String) = this + path
+                val call = "test"
+                fun load() = call("/shadowed-member-literal")
+            }
+            class TypedOperator {
+                operator fun String.invoke(path: String) = this + path
+                val call: String = "test"
+                fun load() = call("/shadowed-member-typed")
+            }
+            class NumberOperator {
+                operator fun Int.invoke(path: String) = path
+                val call = 42
+                fun load() = call("/shadowed-member-number")
+            }
+            class OtherOperator {
+                operator fun Int.invoke(path: String) = path
+                val call = "test"
+                fun load() = call("/real-other-receiver")
+            }
+            class NoOperator {
+                val call = "test"
+                fun load() = call("/real-literal")
+            }
+            class Sub : WithOperator() {
+                val text = "test"
+                fun more() = text("/unrelated-name")
+            }
+            fun local() {
+                operator fun String.invoke(path: String) = this + path
+                val call = "test"
+                call("/shadowed-local-operator")
+            }
+            fun before(call: String) {
+                call("/real-before-local-operator")
+                operator fun String.invoke(path: String) = this + path
+            }
+            fun localLiteral() {
+                val call = "test"
+                call("/real-local-literal")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 리터럴도 타입을 적은 선언처럼 읽는다. 가려진 호출의 실제 대상은 그 클래스나 함수의 `String.invoke`·`Int.invoke`다.
+        assertEquals(
+            listOf("/real-before-local-operator", "/real-literal", "/real-local-literal", "/real-other-receiver"),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an invoke that is not visible, not for the type or only called does not make a value callable`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/different/Ticket.kt",
+            """
+            package dev.example.different
+            class Ticket
+            private operator fun Ticket.invoke() = 1
+            private operator fun String.invoke(path: String) = this + path
+            operator fun Int.invoke(path: String) = path
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/shared/Marker.kt",
+            """
+            package dev.example.shared
+            class Marker
+            class Token
+            operator fun Marker.invoke(path: String) = path
+            object Ops { operator fun Token.invoke(path: String) = path }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.Endpoint
+            import dev.example.net.call
+            import dev.example.shared.Marker
+            import dev.example.shared.Ops.invoke
+            import dev.example.shared.Token
+            import dev.example.shared.invoke
+            class Data(val call: String, val Endpoint: Int) {
+                fun use() = call("/real-noncallable")
+                fun endpoint() = Endpoint("GET", "/real-constructor")
+            }
+            fun parameter(call: String) = call("/real-parameter")
+            class Callback { fun execute(fn: () -> Unit) { fn.invoke() } }
+            class CallbackUse(val call: Callback) { fun use() = call("/real-callback") }
+            class Plain { fun invoke(path: String) = path }
+            class PlainUse(val call: Plain) { fun use() = call("/real-not-operator") }
+            class UseCase { operator fun invoke(path: String) = path }
+            open class Base { open operator fun invoke(path: String) = path }
+            class Derived : Base() { override fun invoke(path: String) = path }
+            class UseCaseUse(val call: UseCase) { fun use() = call("/shadowed-operator") }
+            class DerivedUse(val call: Derived) { fun use() = call("/shadowed-override") }
+            class MarkerUse(val call: Marker) { fun use() = call("/shadowed-imported-extension") }
+            class TokenUse(val call: Token) { fun use() = call("/shadowed-imported-object-extension") }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/other/Unimported.kt",
+            """
+            package dev.example.other
+            import dev.example.net.call
+            import dev.example.shared.Marker
+            import dev.example.shared.Token
+            class MarkerUse(val call: Marker) { fun use() = call("/real-unimported-extension") }
+            class TokenUse(val call: Token) { fun use() = call("/real-unimported-object-extension") }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 다른 파일의 `private` 확장 함수, import하지 않은 다른 패키지의 확장 함수, 수신 타입이 다른 확장 함수, 메서드 몸체의
+        // `fn.invoke()` 호출, `operator`가 없는 `invoke`는 값을 부를 수 있게 하지 않는다.
+        assertEquals(
+            listOf(
+                "/real-callback", "/real-constructor", "/real-noncallable", "/real-not-operator", "/real-parameter",
+                "/real-unimported-extension", "/real-unimported-object-extension",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
     fun `a local type in the wrapper package is not the wrapper type`() {
         val wrappers = shadowingWrappers()
         write(
