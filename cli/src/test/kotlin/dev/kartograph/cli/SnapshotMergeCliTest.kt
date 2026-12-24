@@ -282,6 +282,94 @@ class SnapshotMergeCliTest {
         assertEquals("unreachable", state(idleMerged, root))
     }
 
+    @Test
+    fun `merge of manual source-root captures keeps the project paths and route usrs of one capture`(@TempDir root: Path) {
+        val libClasses = Files.createDirectories(root.resolve("lib/build/classes"))
+        val appClasses = Files.createDirectories(root.resolve("app/build/classes"))
+        fun write(relative: String, text: String) = root.resolve(relative).also { Files.createDirectories(it.parent); Files.writeString(it, text) }
+        fun compile(output: Path, classpath: Path?, vararg sources: Path) {
+            val options = listOf("-d", output.toString()) + (classpath?.let { listOf("-cp", it.toString()) } ?: emptyList())
+            assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, *(options + sources.map(Path::toString)).toTypedArray()))
+        }
+        // 두 모듈에 package와 파일 이름이 같은 소스가 있다. 합친 소스에서는 이름만으로 고를 수 없다.
+        compile(libClasses, null,
+            write("lib/src/lib/Outer.java", "package lib; public class Outer { public static int limit() { return 3; } }"),
+            write("lib/src/shared/Names.java", "package shared; class LibNames { static String name() { return \"lib\"; } }"))
+        compile(appClasses, libClasses,
+            write("app/src/app/Client.java", "package app; import java.net.URL; public class Client {\n" +
+                "    public void load() {\n        try {\n            new URL(\"https://api.example.com/items\").openConnection();\n" +
+                "        } catch (Exception error) {\n            throw new IllegalStateException(error);\n        }\n    }\n" +
+                "    public static void main(String[] args) {\n        new Client().load();\n" +
+                "        System.out.println(lib.Outer.limit());\n    }\n}\n"),
+            write("app/src/shared/Names.java", "package shared; class AppNames { static String name() { return \"app\"; } }"))
+        fun snapshot(vararg arguments: String): String = run("snapshot", *arguments).also { assertEquals(0, it.first, it.second) }.stdout
+        val lib = root.resolve("lib/build/snapshot.json")
+        val app = root.resolve("app/build/snapshot.json")
+        val bindings = root.resolve("app/build/bindings.json")
+        val mergedBindings = root.resolve("out/bindings.json")
+        fun captureLib(vararg sourceRoot: String) = Files.writeString(lib, snapshot("--project", root.resolve("lib").toString(),
+            "--classes", libClasses.toString(), "--scope", ":lib:jvm", "--include-paths", *sourceRoot))
+        captureLib("--source-root", "src")
+        Files.writeString(app, snapshot("--project", root.resolve("app").toString(), "--classes", appClasses.toString(),
+            "--classpath", libClasses.toString(), "--scope", ":app:jvm", "--source-root", "src", "--include-paths"))
+        val slot = QuerySnapshotCodec.parse(Files.readString(app)).provenance!!.inputs.single { it.role == "classpath" }.path
+        Files.writeString(bindings, ExternalInputBindingsCodec.render(mapOf(slot to libClasses.toString())))
+        fun merge(): Outcome = run("snapshot", "merge", "--project", root.toString(), "--include-paths",
+            "--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString(),
+            "--module", "lib", "--graph-file", lib.toString(), "--input-bindings-output", mergedBindings.toString())
+        fun paths(snapshot: QuerySnapshot): Map<NodeId, String> = snapshot.graph.nodes.values
+            .filter { NodeAttribute.EXTERNAL_STUB !in it.attributes }.mapNotNull { node -> node.location?.let { node.id to it.path } }.toMap()
+        fun usrs(file: Path): List<String?> {
+            val routes = run("routes", "--role", "client", "--project", root.toString(), "--graph-file", file.toString(),
+                "--input-bindings", mergedBindings.toString())
+            assertEquals(0, routes.first, routes.second)
+            val document = McpJsonCodec.parse(routes.stdout) as Map<*, *>
+            assertTrue((document["limitations"] as List<*>).none { (it as String).startsWith("missing-route-usrs:") }, routes.stdout)
+            return (document["facts"] as List<*>).map { fact -> ((fact as Map<*, *>)["symbol"] as Map<*, *>?)?.get("usr") as String? }
+        }
+
+        // 단독 capture는 모듈 기준 경로를 확정했다.
+        assertEquals("src/lib/Outer.java", paths(QuerySnapshotCodec.parse(Files.readString(lib))).getValue(NodeId("class:lib/Outer")))
+        val merged = merge()
+        assertEquals(0, merged.first, merged.second)
+        // 수동 capture에는 build witness가 없다. 경로를 되찾아도 검증되지 않은 구성원이라는 경고는 그대로다.
+        assertContains(merged.second, "warning: merged snapshot includes unverified members")
+        val snapshot = QuerySnapshotCodec.parse(merged.stdout)
+        assertEquals(2, snapshot.limitations.count { it.startsWith("aggregate-member-unverified:") }, snapshot.limitations.toString())
+        assertFalse(snapshot.limitations.any { it.startsWith("aggregate-member-sources-missing:") })
+        val single = QuerySnapshotCodec.parse(snapshot("--project", root.toString(), "--classes", appClasses.toString(),
+            "--classes", libClasses.toString(), "--include-paths"))
+        val singlePaths = paths(single)
+        val mergedPaths = paths(snapshot)
+        assertEquals("lib/src/lib/Outer.java", mergedPaths.getValue(NodeId("class:lib/Outer")))
+        assertEquals("app/src/app/Client.java", mergedPaths.getValue(NodeId("method:app/Client#load()V")))
+        // 한 번에 캡처해 확정한 경로는 병합본에서도 같다.
+        singlePaths.filterValues { '/' in it }.forEach { (id, path) -> assertEquals(path, mergedPaths[id], id.value) }
+        // 같은 package·같은 이름의 파일은 한 번에 캡처하면 모호하다. 병합은 그 class를 캡처한 모듈의 검증된 소스로 좁힌다.
+        assertEquals("Names.java", singlePaths.getValue(NodeId("class:shared/LibNames")))
+        assertEquals("lib/src/shared/Names.java", mergedPaths.getValue(NodeId("class:shared/LibNames")))
+        assertEquals("app/src/shared/Names.java", mergedPaths.getValue(NodeId("class:shared/AppNames")))
+        // 선언 좌표 보강도 일반 capture와 같다.
+        assertEquals(single.graph.nodes.getValue(NodeId("class:lib/Outer")).sourceDeclaration,
+            snapshot.graph.nodes.getValue(NodeId("class:lib/Outer")).sourceDeclaration)
+
+        // 경로가 같으므로 routes가 붙이는 USR도 같다.
+        val mergedFile = root.resolve("out/merged.json").also { Files.writeString(it, merged.stdout) }
+        val singleFile = root.resolve("out/single.json").also { Files.writeString(it, QuerySnapshotCodec.render(single)) }
+        assertEquals(listOf<String?>("method:app/Client#load()V"), usrs(singleFile))
+        assertEquals(usrs(singleFile), usrs(mergedFile))
+        assertFalse(merged.second.contains(root.toString()))
+
+        // 소스 입력을 남기지 않은 구성원은 읽을 범위가 없다. 다른 디렉터리를 뒤지지 않고 그 사실을 한계로 알린다.
+        captureLib()
+        val partial = merge()
+        assertEquals(0, partial.first, partial.second)
+        val partialSnapshot = QuerySnapshotCodec.parse(partial.stdout)
+        assertContains(partialSnapshot.limitations.single { it.startsWith("aggregate-member-sources-missing:") }, ":lib:jvm")
+        assertEquals("Outer.java", paths(partialSnapshot).getValue(NodeId("class:lib/Outer")))
+        assertEquals("app/src/app/Client.java", paths(partialSnapshot).getValue(NodeId("method:app/Client#load()V")))
+    }
+
     /** `core` 라이브러리와 이를 호출하는 `app` 모듈을 각자 캡처한 두 snapshot이다. */
     private inner class Fixture(val root: Path) {
         val coreClasses: Path = Files.createDirectories(root.resolve("core/build/classes"))

@@ -3,6 +3,8 @@ package dev.kartograph.cli
 import dev.kartograph.analysis.DefaultRetention
 import dev.kartograph.core.CodeGraph
 import dev.kartograph.core.KartographVersion
+import dev.kartograph.core.NodeAttribute
+import dev.kartograph.core.NodeId
 import dev.kartograph.export.ExternalInputBindingsCodec
 import dev.kartograph.export.QuerySnapshot
 import dev.kartograph.export.QuerySnapshotCodec
@@ -11,6 +13,7 @@ import dev.kartograph.index.ClassFileIndexer
 import dev.kartograph.index.IndexedClasses
 import dev.kartograph.index.ProvenanceVerifier
 import dev.kartograph.index.RuntimeLimitationScanner
+import dev.kartograph.index.SourceDeclarationLocations
 import dev.kartograph.index.SourcePathIndex
 import java.io.PrintStream
 import java.nio.file.Files
@@ -94,11 +97,19 @@ internal object SnapshotMergeCommand {
         val before = ProvenanceVerifier.verify(provenance, project, label, bindings)
         if (before.status == "stale") throw MergeException("member inputs changed while merging; rebuild and recapture the member snapshots")
         val indexed = index(members)
-        val sources = sources(members)
-        val paths = if (includePaths) SourcePathIndex.resolve(indexed.graph, project, sources) else null
-        val graph = paths?.let { resolution -> relocate(indexed.graph, resolution.byNodeId) } ?: indexed.graph
+        val memberSources = members.map { member -> member to sources(member) }
+        val sources = memberSources.flatMap { it.second }.distinct()
+        val paths = if (includePaths) SourcePathIndex.resolve(indexed.graph, project, sources, capturedPaths(memberSources)) else null
+        // 일반 capture와 같은 순서다. 확정된 파일에서 선언 좌표를 보강한 뒤 경로를 project 기준으로 옮긴다.
+        val graph = paths?.let { resolution ->
+            relocate(SourceDeclarationLocations.enrich(indexed.graph, project, resolution.byNodeId, fillMissingLines = false), resolution.byNodeId)
+        } ?: indexed.graph
+        val unlocated = if (!includePaths) emptyList() else memberSources.filter { it.second.isEmpty() }.map { (member, _) ->
+            "aggregate-member-sources-missing: ${member.snapshot.scope}: the member records neither compiler witness sources nor a " +
+                "--source-root input, so its source paths were not resolved; recapture it with --source-root"
+        }
         val limitations = SnapshotAggregation.limitations(members,
-            RuntimeLimitationScanner.scan(indexed, sources) + paths?.limitations.orEmpty()) + unverified
+            RuntimeLimitationScanner.scan(indexed, sources) + paths?.limitations.orEmpty()) + unlocated + unverified
         // class와 source를 모두 읽은 뒤 다시 비교해, 결과가 provenance가 증명하는 바이트에서만 나왔음을 확인한다.
         val after = ProvenanceVerifier.verify(provenance, project, label, bindings)
         if (after != before) throw MergeException("member inputs changed while merging; rebuild and recapture the member snapshots")
@@ -165,14 +176,60 @@ internal object SnapshotMergeCommand {
             generated.filter(roots::contains))
     }
 
-    /** compiler witness가 기록한 Java/Kotlin 소스다. 경로 해석과 runtime 신선도 관측의 읽기 경계다. */
-    private fun sources(members: List<AggregateMember>): List<Path> = members.flatMap { member ->
-        requireNotNull(member.snapshot.provenance).witnesses.flatMap { it.inputs }.filter { it.role == "sources" }
-            .mapNotNull { member.locate(it.path) }
-            .filter { Files.isRegularFile(it) && it.fileName.toString().let { name -> name.endsWith(".kt") || name.endsWith(".java") } }
-    }.map { it.toRealPath() }.distinct()
+    /**
+     * 구성원의 Java/Kotlin 소스다. 경로 해석과 runtime 신선도 관측의 읽기 경계다.
+     *
+     * compiler witness가 소스를 기록한 구성원(자동 capture)은 그 파일만 읽는다. witness가 소스를 기록하지 않은 수동 capture는
+     * capture가 지문을 남긴 `--source-root` 입력에서 모은다. 어느 쪽이든 구성원 provenance가 해시로 검증하는 바이트이고, 합친
+     * provenance의 전후 검증([ProvenanceVerifier])도 같은 입력을 본다. 디렉터리 입력은 project source 탐색과 같은 가지치기로
+     * 걷는다(빌드 산출물·도구 디렉터리 제외, 밖을 가리키는 링크가 있으면 그 root는 비운다).
+     */
+    private fun sources(member: AggregateMember): List<Path> {
+        val provenance = requireNotNull(member.snapshot.provenance)
+        val witnessed = provenance.witnesses.flatMap { it.inputs }.filter { it.role == "sources" }
+        val recorded = witnessed.ifEmpty { provenance.inputs.filter { it.role == "sources" } }
+        return recorded.mapNotNull { member.locate(it.path) }.flatMap { input ->
+            when {
+                // witness는 파일을 하나씩 적는다. 디렉터리를 걷는 것은 witness가 없는 수동 capture의 --source-root뿐이다.
+                witnessed.isEmpty() && Files.isDirectory(input) -> SourcePathIndex.byFileName(input).values.flatten()
+                else -> listOf(input)
+            }
+        }.filter { Files.isRegularFile(it) && it.fileName.toString().let { name -> name.endsWith(".kt") || name.endsWith(".java") } }
+            .map { it.toRealPath() }.distinct()
+    }
 
-    private fun relocate(graph: CodeGraph, paths: Map<dev.kartograph.core.NodeId, String>): CodeGraph = CodeGraph(graph.nodes.values.map { node ->
+    /**
+     * 구성원 capture가 `--include-paths`로 이미 확정한 정점별 소스 파일이다. 그 구성원의 검증된 소스([sources]) 안에 실제로
+     * 있는 파일만 남긴다. 합친 소스에서 같은 package·같은 이름의 파일이 여러 모듈에 있을 때 [SourcePathIndex.resolve]가 이
+     * 파일로 좁힌다. class root처럼 앞선 구성원이 이긴다.
+     */
+    private fun capturedPaths(memberSources: List<Pair<AggregateMember, List<Path>>>): Map<NodeId, Path> {
+        val captured = mutableMapOf<NodeId, Path>()
+        memberSources.forEach { (member, files) ->
+            if (files.isEmpty()) return@forEach
+            val verified = files.toSet()
+            // 정점마다 파일 시스템을 다시 묻지 않도록 구성원 문서의 경로 문자열별로 한 번만 실제 경로를 구한다.
+            val located = mutableMapOf<String, Path?>()
+            member.snapshot.graph.nodes.values.forEach { node ->
+                val path = node.location?.path ?: return@forEach
+                if (NodeAttribute.EXTERNAL_STUB in node.attributes || node.id in captured) return@forEach
+                located.getOrPut(path) {
+                    try {
+                        member.directory.resolve(path).normalize().takeIf { Files.isRegularFile(it) }?.toRealPath()?.takeIf(verified::contains)
+                    } catch (_: InvalidPathException) {
+                        // 구성원 문서의 경로 문자열이 이 OS의 경로가 아니다. 확정에 쓰지 않는다.
+                        null
+                    } catch (_: java.io.IOException) {
+                        // 그 사이 파일이 사라졌거나 읽을 수 없다. 전후 provenance 검증이 stale로 알린다.
+                        null
+                    }
+                }?.let { file -> captured[node.id] = file }
+            }
+        }
+        return captured
+    }
+
+    private fun relocate(graph: CodeGraph, paths: Map<NodeId, String>): CodeGraph = CodeGraph(graph.nodes.values.map { node ->
         paths[node.id]?.let { path -> node.copy(location = node.location?.copy(path = path)) } ?: node
     }, graph.edges, graph.externalCalls, graph.serviceProviders, graph.enclosures, graph.callbackArguments, graph.parameterUses,
         graph.lambdaEscapes).preserveCompilerSourceUsesFrom(graph)
@@ -243,7 +300,8 @@ internal object SnapshotMergeCommand {
         so `verify-snapshot` and `routes --input-bindings` can re-check the merged snapshot against the written bindings.
         --input-bindings-output is required when members have inputs outside --project; the file holds absolute paths
         and must not be published. --scope defaults to aggregate:<variant> when all members share a variant.
-        --include-paths resolves node source paths against --project, as `snapshot --include-paths` does.
+        --include-paths resolves node source paths against --project, as `snapshot --include-paths` does. It reads only the
+        sources each member verifies: compiler witness sources, or the --source-root inputs of a manual capture.
         Members with captured generation evidence, including captures with zero admitted declarations, are refused.
         Query those original member snapshots separately; generation provenance is not rebased by this command.
         Retention evidence is combined per member; keep rules and manifests are not re-evaluated across modules.

@@ -75,15 +75,36 @@ public object SourcePathIndex {
 
     /** 선택된 compiler 소스만 대조한다. 생성 디렉터리도 명시됐으면 포함하고 외부 경로는 확정하지 않는다. */
     public fun resolve(graph: CodeGraph, projectRoot: Path, sourceFiles: Collection<Path>): SourcePathResolution =
-        resolvePaths(graph, projectRoot.toRealPath(), sourceInventoryFiles(sourceFiles)
-            .groupBy { it.fileName.toString() }.mapValues { it.value.toSet() })
+        resolve(graph, projectRoot, sourceFiles, emptyMap())
 
-    /** @param traversalFailed 참이면 [pathsByFileName]이 비어 있는 이유가 source 순회 실패다 */
+    /**
+     * 선택된 소스만 대조하되, 이름과 package가 맞는 후보가 여럿인 정점은 [preferred]가 가리킨 파일이 그 후보 중 하나일 때 그
+     * 파일로 확정한다.
+     *
+     * 모듈별 capture를 합칠 때 쓴다. 모듈마다 같은 package·같은 이름의 파일이 있으면 합친 소스 집합에서는 모호하지만, 그
+     * 정점을 캡처한 모듈은 자기 소스 안에서 이미 하나로 확정했다. [preferred]는 후보를 좁히기만 한다. [sourceFiles]에 없거나
+     * 이름·package가 맞지 않는 파일을 가리키면 무시하므로 검증되지 않은 경로가 결과에 들어가지 않는다.
+     *
+     * @param preferred 정점별로 먼저 확정됐던 소스 파일의 실제 경로([Path.toRealPath])
+     */
+    public fun resolve(
+        graph: CodeGraph,
+        projectRoot: Path,
+        sourceFiles: Collection<Path>,
+        preferred: Map<NodeId, Path>,
+    ): SourcePathResolution = resolvePaths(graph, projectRoot.toRealPath(), sourceInventoryFiles(sourceFiles)
+        .groupBy { it.fileName.toString() }.mapValues { it.value.toSet() }, preferred = preferred)
+
+    /**
+     * @param traversalFailed 참이면 [pathsByFileName]이 비어 있는 이유가 source 순회 실패다
+     * @param preferred 후보가 여럿일 때 그중에서 고를 파일이다
+     */
     private fun resolvePaths(
         graph: CodeGraph,
         root: Path,
         pathsByFileName: Map<String, Set<Path>>,
         traversalFailed: Boolean = false,
+        preferred: Map<NodeId, Path> = emptyMap(),
     ): SourcePathResolution {
         val byNodeId = mutableMapOf<NodeId, String>()
         val declaredPackages = mutableMapOf<Path, String?>()
@@ -109,7 +130,7 @@ public object SourcePathIndex {
                     declared == node.id.value.substringAfter(':').substringBefore('#').substringBeforeLast('/', "").replace('/', '.')
                 } ?: matchesPackage(node.id, root.relativize(candidate)))
             }
-            val match = candidates.singleOrNull()
+            val match = candidates.singleOrNull() ?: preferred[nodeId]?.takeIf(candidates::contains)
             if (match == null) {
                 unresolved++
                 if (candidates.size > 1) ambiguous++ else {
