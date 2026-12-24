@@ -114,7 +114,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             .joinToString("/")
         // FFI/JNI는 채널 조인 범위 밖의 interop다. 파일 수준으로만 관측해 한계 근거로 남긴다.
         val isJava = path.fileName.toString().endsWith(".java")
-        val strippedSource = StringBuilder()
         val flutterChannels = mutableListOf<ChannelBinding>()
         var pendingChainedChannel: Channel? = null
         var pendingChannel: PendingChannel? = null
@@ -126,18 +125,14 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         var expoScope: ExpoScope? = null
         var previousCode = ""
         var pendingExpoClass: PendingExpoClass? = null
-        var inBlockComment = false
         var braceDepth = 0
-        // Expo 게이트는 주석·문자열 내용을 제거한 전체 파일 뷰에서 한 번 판정한다 —
-        // 문자열 리터럴 안의 import 텍스트로 게이트가 켜지지 않게 하기 위함이다.
+        // 주석을 지운 뷰와 문자열까지 가린 뷰는 파일 전체에서 한 번만 만들고, 줄 단위로 읽는 아래 단계도 이 두 뷰를 잘라 쓴다.
+        // 줄마다 따로 지우면 앞줄에서 연 raw string·주석과 템플릿 안의 문자열을 몰라 뒤 코드를 주석으로 지운다.
         val sourceLines = ProjectTraversal.readSourceLines(projectRoot, path)
-        var sourceBlockComment = false
-        val sourceCode = sourceLines.map { line ->
-            val stripped = stripComments(line, sourceBlockComment)
-            sourceBlockComment = stripped.inBlockComment
-            stripped.code
-        }.joinToString("\n")
+        val sourceCode = stripComments(sourceLines.joinToString("\n"), templates = !isJava)
         val maskedSourceCode = maskStringContents(sourceCode, templates = !isJava)
+        val codeLines = sourceCode.split('\n')
+        val maskedLines = maskedSourceCode.split('\n')
         val guardedAssignments = mutableSetOf<Int>()
         val ordinaryBodies = mutableSetOf<Int>()
         CONTROL_CONDITION.findAll(maskedSourceCode).forEach { condition ->
@@ -384,7 +379,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 return
             }
             // 기존 when 경로는 줄별 깊이를 사용한다. 다음 줄에서 여는 lambda는 그 줄까지의 깊이를 반영한다.
-            val prefix = sourceCode.substring(lineStarts[lineNumber - 1], openingBrace + 1)
+            val prefix = maskedSourceCode.substring(lineStarts[lineNumber - 1], openingBrace + 1)
             val openingLine = lineStarts.binarySearch(openingBrace).let { if (it >= 0) it else -it - 2 } + 1
             handlerScopes.addLast(HandlerScope(channel, braceDepth + braceDelta(prefix), openingLine))
             val conditions = scanMethodChannelConditions(sourceCode, maskedSourceCode, openingBrace)
@@ -398,15 +393,8 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                     target = "flutter")
             }
         }
-        var gateBlockComment = false
-        val gateView = buildString {
-            sourceLines.forEach { line ->
-                val stripped = stripComments(line, gateBlockComment)
-                gateBlockComment = stripped.inBlockComment
-                append(maskStringContents(stripped.code, templates = !isJava)).append('\n')
-            }
-        }
-        val hasExpoModuleImport = EXPO_MODULE_GATE.containsMatchIn(gateView)
+        // 문자열 리터럴 안의 import 텍스트로 게이트가 켜지지 않게 가린 뷰에서 판정한다.
+        val hasExpoModuleImport = EXPO_MODULE_GATE.containsMatchIn(maskedSourceCode)
         fun recordChannel(
             pending: PendingChannel,
             completed: CompletedCall,
@@ -441,10 +429,10 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         }
         sourceLines.forEachIndexed { zeroBased, line ->
             val lineNumber = zeroBased + 1
-            val stripped = stripComments(line, inBlockComment)
-            inBlockComment = stripped.inBlockComment
-            val code = stripped.code
-            strippedSource.append(code).append('\n')
+            val maskedCode = maskedLines[zeroBased]
+            // 코드가 없는 줄은 주석이거나 여러 줄 문자열의 내용이다. 읽던 호출의 인자가 아니면 문자열 속 코드를 사실로 읽지 않는다.
+            val inArguments = pendingChannel != null || expoScope?.pendingCall != null
+            val code = if (maskedCode.isBlank() && !inArguments) maskedCode else codeLines[zeroBased]
             pendingChainedChannel?.let { channel ->
                 val handler = CHAINED_SUFFIX.find(code)
                 if (handler != null) {
@@ -452,7 +440,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 }
                 pendingChainedChannel = null
             }
-            val maskedCode = maskStringContents(code, templates = !isJava)
             CHANNEL_WRITE.findAll(maskedCode).forEach { match ->
                 val qualifier = match.groupValues[1].filterNot(Char::isWhitespace)
                 val offset = lineStarts[zeroBased] + match.range.first
@@ -539,7 +526,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             if (handler != null) {
                 METHOD_WHEN.findAll(code).forEach { match ->
                     val openingBrace = code.indexOf('{', match.range.first)
-                    val depth = braceDepth + braceDelta(code.substring(0, openingBrace + 1))
+                    val depth = braceDepth + braceDelta(maskedCode.substring(0, openingBrace + 1))
                     methodScopes.addLast(MethodScope(handler.channel, depth))
                     WHEN_METHOD.findAll(code.substring(openingBrace + 1)).forEach { methodMatch ->
                         val method = methodMatch.groupValues[1]
@@ -573,7 +560,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 if (openingBrace >= 0) {
                     reactScope = ReactScope(
                         requireNotNull(pendingReactModule),
-                        braceDepth + braceDelta(code.substring(0, openingBrace + 1)),
+                        braceDepth + braceDelta(maskedCode.substring(0, openingBrace + 1)),
                     )
                     pendingReactModule = null
                 }
@@ -609,7 +596,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                     if (openingBrace >= 0) {
                         expoScope = ExpoScope(
                             pending.className, pending.line, pending.source,
-                            braceDepth + braceDelta(code.substring(0, openingBrace + 1)),
+                            braceDepth + braceDelta(maskedCode.substring(0, openingBrace + 1)),
                         )
                         pendingExpoClass = null
                     } else if (CLASS_DECLARATION.containsMatchIn(code) || FUNCTION.containsMatchIn(code)) {
@@ -631,7 +618,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                         if (openingBrace >= 0) {
                             expoScope = ExpoScope(
                                 className, lineNumber, line,
-                                braceDepth + braceDelta(code.substring(0, openingBrace + 1)),
+                                braceDepth + braceDelta(maskedCode.substring(0, openingBrace + 1)),
                             )
                         } else {
                             pendingExpoClass = PendingExpoClass(className, lineNumber, line)
@@ -641,7 +628,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 expoScope?.let { scope -> scanExpoDslLine(code, braceDepth, lineNumber, line, scope) }
             }
 
-            braceDepth += braceDelta(code)
+            braceDepth += braceDelta(maskedCode)
             expoScope?.let { scope ->
                 if (braceDepth < scope.depth) {
                     emitExpoModule(scope, facts, relative)
@@ -658,9 +645,8 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         // JNI 표식은 문자열이 마스킹된 전체 뷰에서 판정한다 — 문자열 안의
         // "System.loadLibrary(...)" 같은 텍스트를 선언으로 오인하지 않고,
         // 여러 줄 `native` 시그니처도 잡기 위함이다.
-        val maskedSource = maskStringContents(strippedSource.toString(), templates = !isJava)
-        if (JNI_INTEROP_PATTERN.containsMatchIn(maskedSource) ||
-            (isJava && JAVA_NATIVE_METHOD_PATTERN.containsMatchIn(maskedSource))
+        if (JNI_INTEROP_PATTERN.containsMatchIn(maskedSourceCode) ||
+            (isJava && JAVA_NATIVE_METHOD_PATTERN.containsMatchIn(maskedSourceCode))
         ) stats.jniInteropSources++
         // Java에서는 receiver DSL을 쓸 수 없어 Expo 모듈 선언이 사실상 나타나지 않는다.
         // import만 보인 경우를 한계로 남긴다.
@@ -801,78 +787,8 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         }
     }
 
-    private fun stripComments(line: String, startsInBlockComment: Boolean): StrippedLine {
-        val result = StringBuilder(line.length)
-        var index = 0
-        var inBlockComment = startsInBlockComment
-        var quote: Char? = null
-        var escaped = false
-        while (index < line.length) {
-            val character = line[index]
-            val next = line.getOrNull(index + 1)
-            when {
-                inBlockComment && character == '*' && next == '/' -> {
-                    result.append("  ")
-                    inBlockComment = false
-                    index += 2
-                }
-                inBlockComment -> {
-                    result.append(' ')
-                    index++
-                }
-                quote != null -> {
-                    result.append(character)
-                    when {
-                        escaped -> escaped = false
-                        character == '\\' -> escaped = true
-                        character == quote -> quote = null
-                    }
-                    index++
-                }
-                character == '"' || character == '\'' -> {
-                    quote = character
-                    result.append(character)
-                    index++
-                }
-                character == '/' && next == '/' -> {
-                    result.append(" ".repeat(line.length - index))
-                    break
-                }
-                character == '/' && next == '*' -> {
-                    result.append("  ")
-                    inBlockComment = true
-                    index += 2
-                }
-                else -> {
-                    result.append(character)
-                    index++
-                }
-            }
-        }
-        return StrippedLine(result.toString(), inBlockComment)
-    }
-
-    private fun braceDelta(code: String): Int {
-        var delta = 0
-        var quote: Char? = null
-        var escaped = false
-        code.forEach { character ->
-            if (quote != null) {
-                when {
-                    escaped -> escaped = false
-                    character == '\\' -> escaped = true
-                    character == quote -> quote = null
-                }
-            } else {
-                when (character) {
-                    '"', '\'' -> quote = character
-                    '{' -> delta++
-                    '}' -> delta--
-                }
-            }
-        }
-        return delta
-    }
+    /** 문자열과 주석을 가린 [maskedCode]에서 열고 닫은 중괄호의 차다. */
+    private fun braceDelta(maskedCode: String): Int = maskedCode.count { it == '{' } - maskedCode.count { it == '}' }
 
     // 문자열 리터럴 해석은 ChannelBridgeScanner의 것을 공유한다 — 이스케이프·raw string·
     // 보간 판정이 Flutter 채널 경로와 Expo DSL 경로 사이에서 어긋나지 않게 하기 위함이다.
@@ -980,8 +896,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         val source: String,
         val token: String,
     )
-
-    private data class StrippedLine(val code: String, val inBlockComment: Boolean)
 
     private data class ScanStats(
         var unscannedHandlers: Int = 0,

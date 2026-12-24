@@ -15,7 +15,8 @@ internal object KeepRuleLayout {
 
     /**
      * `-if 조건 -keep…`을 조건 없는 `-keep…`으로 낮춘다. 조건이 참인지는 shrinker만 확정하므로 항상 참으로 보는 쪽이
-     * 과보존 방향이다. 조건이 잡은 이름을 가리키는 `<n>`은 어떤 이름이든 맞는 wildcard로 넓힌다.
+     * 과보존 방향이다. 조건이 잡은 이름을 가리키는 `<n>`은 어떤 이름이든 맞는 wildcard로 넓힌다. class를 적지 않은 조건은
+     * 문법 오류라 뒤의 규칙도 조건 없는 규칙으로 확정하지 않는다. 규칙을 `-if` 줄에 붙여 scanner가 한 선언으로 거부하게 한다.
      */
     private fun lowerConditions(texts: MutableList<String>) {
         var depth = 0
@@ -27,8 +28,16 @@ internal object KeepRuleLayout {
                 index++
                 continue
             }
-            for (line in index until target.line) texts[line] = ""
-            texts[target.line] = texts[target.line].substring(target.column)
+            val condition = conditionText(texts, index, target)
+            val rule = texts[target.line].substring(target.column)
+            for (line in index..target.line) texts[line] = ""
+            if (!CLASS_CONDITION.containsMatchIn(condition)) {
+                texts[index] = "-if $rule"
+                depth = maxOf(0, braceBalance(texts[index]))
+                index++
+                continue
+            }
+            texts[target.line] = rule
             index = widenReferences(texts, target.line)
         }
     }
@@ -54,6 +63,12 @@ internal object KeepRuleLayout {
         return null
     }
 
+    /** `-if`와 [target] 사이에 적힌 class specification이다. member block은 조건의 class가 아니므로 뺀다. */
+    private fun conditionText(texts: List<String>, conditionLine: Int, target: Position): String =
+        (conditionLine..target.line).joinToString(" ") { line ->
+            if (line == target.line) texts[line].substring(0, target.column) else texts[line]
+        }.substringBefore('{')
+
     /** [start]에서 시작하는 규칙 하나의 `<n>`을 넓히고 규칙 다음 줄의 번호를 반환한다. */
     private fun widenReferences(texts: MutableList<String>, start: Int): Int {
         var depth = 0
@@ -67,7 +82,7 @@ internal object KeepRuleLayout {
                     else -> if (depth > 0) widenMember(piece) else piece.replace(REFERENCE, "**")
                 }
             }
-            val blockFollows = !opened && texts.asSequence().drop(line + 1).firstOrNull(String::isNotBlank)?.trimStart()?.startsWith('{') == true
+            val blockFollows = !opened && nextLineStartsWith(texts, line, '{')
             if (depth <= 0 && !blockFollows) return line + 1
         }
         return texts.size
@@ -106,12 +121,19 @@ internal object KeepRuleLayout {
         }
     }
 
+    /** 주석을 지운 [texts]에서 [line] 다음의 빈 줄이 아닌 첫 줄이 [character]로 시작하는지다. */
+    fun nextLineStartsWith(texts: List<String>, line: Int, character: Char): Boolean {
+        val next = (line + 1 until texts.size).firstOrNull { texts[it].isNotBlank() } ?: return false
+        return texts[next].trimStart().startsWith(character)
+    }
+
     private fun braceBalance(text: String): Int = text.count { it == '{' } - text.count { it == '}' }
 
     private fun directiveOf(text: String): String = text.trimStart().split(WHITESPACE, limit = 2).first().substringBefore(',')
 
     private val WHITESPACE = Regex("\\s+")
     private val CONDITION = Regex("^\\s*-if(?=\\s|$)")
+    private val CLASS_CONDITION = Regex("\\s!?@?(?:class|interface|enum)\\s+\\S")
     private val REFERENCE = Regex("<\\d+>")
     private val PIECES = Regex("[{};]|[^{};]+")
     private val KEEP_DIRECTIVES = setOf("-keep", "-keepclassmembers", "-keepclasseswithmembers", "-keepnames",

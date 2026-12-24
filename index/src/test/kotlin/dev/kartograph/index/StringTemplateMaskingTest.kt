@@ -56,6 +56,24 @@ class StringTemplateMaskingTest {
     }
 
     @Test
+    fun `kotlin block comments nest and java or groovy ones do not`() {
+        val source = "/* outer /* inner */ fake() */ real()"
+        assertMasked(source, "# real()")
+        assertMasked("/* a /* b /* c */ */ x() */ y() /**/ z()", "# y() # z()")
+        assertMasked("/** 문서 /* 예 */ fake()\n still */ real()", "#\n# real()")
+        assertMasked("""val a = "§{x /* { /* " */ } */}"; val after = 1""", """val a = "#"; val after = 1""")
+        // 문자열 안의 여는 표시는 주석이 아니고, 닫히지 않은 주석은 파일 끝까지다.
+        assertMasked("""val a = "/*"; real() /* open /* inner */ fake()""", """val a = "#"; real() #""")
+        for (first in listOf(stripComments(source, templates = false), stripComments(source, nestedComments = false))) {
+            assertEquals("fake() */ real()", first.trimStart())
+            assertEquals(source.length, first.length)
+        }
+        // 여는 표시만 많은 입력도 한 번만 읽는다.
+        val hostile = "/*".repeat(200_000)
+        assertEquals(hostile.length, stripComments(hostile).length)
+    }
+
+    @Test
     fun `java strings have no templates`() {
         val source = """String a = "§{" + KEY + "}"; int after;""".kotlin()
         assertEquals("""String a = "  " + KEY + " "; int after;""", maskStringContents(source, templates = false))

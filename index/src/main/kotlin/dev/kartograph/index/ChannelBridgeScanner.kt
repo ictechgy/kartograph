@@ -238,8 +238,9 @@ internal class ChannelBridgeScanner(private val projectRoot: Path, private val s
  *
  * @param templates `${ … }`가 식 템플릿인 언어(Kotlin·Groovy)면 참이다. 템플릿은 안의 따옴표까지 통째로 문자열 내용으로
  *   가린다([templateEnd]). Java·SQL에서는 `"${"`가 그 자체로 끝난 문자열이라 거짓을 준다
+ * @param nestedComments 템플릿 안의 블록 주석이 중첩되는 언어(Kotlin)면 참이다. [stripComments]와 같은 값을 준다
  */
-internal fun maskStringContents(source: String, templates: Boolean = true): String {
+internal fun maskStringContents(source: String, templates: Boolean = true, nestedComments: Boolean = templates): String {
     val out = StringBuilder(source.length)
     var quote: Char? = null
     var rawQuote = false
@@ -248,7 +249,7 @@ internal fun maskStringContents(source: String, templates: Boolean = true): Stri
     var index = 0
     while (index < source.length) {
         if (templatesClose && quote == '"' && !escaped && source.startsWith("\${", index)) {
-            val end = templateEnd(source, index)
+            val end = templateEnd(source, index, nestedComments)
             if (end >= 0) {
                 while (index < end) out.append(if (source[index++] == '\n') '\n' else ' ')
                 continue
@@ -591,7 +592,7 @@ internal fun backtickNameEnd(source: String, start: Int): Int {
  * 바깥 문자열의 것으로 세면 `"${list.joinToString(", ")}"`가 중간에서 끝나고 뒤 코드의 가림이 뒤집힌다. 재귀 대신 열린 중괄호와
  * 문자열을 한 목록에 쌓아 깊은 중첩도 호출 스택을 쓰지 않고 한 번에 읽는다.
  */
-internal fun templateEnd(source: String, start: Int): Int {
+internal fun templateEnd(source: String, start: Int, nestedComments: Boolean = true): Int {
     val open = ArrayDeque(listOf(BRACE))
     var index = start + 2
     while (index < source.length) {
@@ -612,11 +613,26 @@ internal fun templateEnd(source: String, start: Int): Int {
             c == '\'' -> index = characterLiteralEnd(source, index)
             c == '`' -> index = backtickNameEnd(source, index)
             source.startsWith("//", index) -> index = source.indexOf('\n', index).let { if (it < 0) source.length else it }
-            source.startsWith("/*", index) -> index = source.indexOf("*/", index + 2).let { if (it < 0) source.length else it + 2 }
+            source.startsWith("/*", index) -> index = blockCommentEnd(source, index, nestedComments)
             else -> index++
         }
     }
     return -1
+}
+
+/**
+ * [start]에서 여는 블록 주석의 끝 다음 위치다. 닫히지 않으면 원문 끝이다. Kotlin은 안쪽에서 여는 표시마다 닫는 표시를 하나씩 더
+ * 요구하고([nested]), Java·Groovy는 처음 닫는 표시에서 끝난다.
+ */
+private fun blockCommentEnd(source: String, start: Int, nested: Boolean): Int {
+    var depth = 1
+    var index = start + 2
+    while (index < source.length) when {
+        source.startsWith("*/", index) -> { index += 2; if (--depth == 0) return index }
+        nested && source.startsWith("/*", index) -> { depth++; index += 2 }
+        else -> index++
+    }
+    return source.length
 }
 
 /** [start]의 `'`에서 시작하는 문자 리터럴의 끝 다음 위치다. 문자 하나로 닫히지 않으면 그 `'`만 건너뛴다. */
@@ -632,10 +648,9 @@ private const val RAW_STRING = "\"\"\""
 
 // 문자열을 거스르지 않고 주석만 공백으로 지우는 전체 파일 뷰다 — channel과
 // schema 스캐너가 같은 어휘 경계를 공유해 결과가 어긋나지 않게 한다. 백틱 이름은 [backtickNameEnd]로 건너뛴다.
-// [templates]의 뜻은 [maskStringContents]와 같다. 문자열 안의 템플릿은 그대로 옮긴다.
-internal fun stripComments(source: String, templates: Boolean = true): String {
+// [templates]·[nestedComments]의 뜻은 [maskStringContents]와 같다. 문자열 안의 템플릿은 그대로 옮긴다.
+internal fun stripComments(source: String, templates: Boolean = true, nestedComments: Boolean = templates): String {
     val out = StringBuilder(source.length)
-    var block = false
     var quote: Char? = null
     var rawQuote = false
     var escaped = false
@@ -643,17 +658,12 @@ internal fun stripComments(source: String, templates: Boolean = true): String {
     var index = 0
     while (index < source.length) {
         if (templatesClose && (rawQuote || quote == '"' && !escaped) && source.startsWith("\${", index)) {
-            val end = templateEnd(source, index)
+            val end = templateEnd(source, index, nestedComments)
             if (end >= 0) { out.append(source, index, end); index = end; continue }
             templatesClose = false
         }
         val c = source[index]
         val next = source.getOrNull(index + 1)
-        if (block) {
-            if (c == '*' && next == '/') { out.append("  "); block = false; index += 2 }
-            else { out.append(if (c == '\n') '\n' else ' '); index++ }
-            continue
-        }
         if (rawQuote && source.startsWith("\"\"\"", index)) {
             out.append("\"\"\""); rawQuote = false; index += 3; continue
         }
@@ -669,7 +679,10 @@ internal fun stripComments(source: String, templates: Boolean = true): String {
             }
             c == '`' -> backtickNameEnd(source, index).let { end -> out.append(source, index, end); index = end }
             c == '"' || c == '\'' -> { quote = c; out.append(c); index++ }
-            c == '/' && next == '*' -> { out.append("  "); block = true; index += 2 }
+            c == '/' && next == '*' -> {
+                val end = blockCommentEnd(source, index, nestedComments)
+                while (index < end) out.append(if (source[index++] == '\n') '\n' else ' ')
+            }
             c == '/' && next == '/' -> {
                 while (index < source.length && source[index] != '\n') { out.append(' '); index++ }
             }

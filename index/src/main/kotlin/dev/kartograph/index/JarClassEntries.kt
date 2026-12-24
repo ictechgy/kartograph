@@ -37,10 +37,13 @@ private fun classCandidate(entry: JarEntry, javaFeature: Int?): ClassCandidate? 
     if (!name.startsWith(MULTI_RELEASE_PREFIX)) return ClassCandidate(name, 0, entry)
     if (javaFeature == null) return null
     val versionAndName = name.removePrefix(MULTI_RELEASE_PREFIX)
-    val version = versionAndName.substringBefore('/').toIntOrNull()?.takeIf { it in 9..javaFeature } ?: return null
+    val version = versionNumber(versionAndName.substringBefore('/'))?.takeIf { it in 9..javaFeature } ?: return null
     val logicalName = versionAndName.substringAfter('/', missingDelimiterValue = "")
     return logicalName.takeIf(String::isNotEmpty)?.let { ClassCandidate(it, version, entry) }
 }
+
+/** JVM은 `META-INF/versions/17/`처럼 정규 십진 표기로만 entry를 찾는다. `017`·`+17`은 숫자로 읽혀도 버전 디렉터리가 아니다. */
+private fun versionNumber(directory: String): Int? = directory.toIntOrNull()?.takeIf { it.toString() == directory }
 
 /** 디렉터리 [root] 아래 [file]이 JVM이 class로 읽지 않는 버전 디렉터리 안에 있는지다. multi-release 선택은 JAR에만 있다. */
 internal fun isVersionedDirectoryClass(root: Path, file: Path): Boolean = root.relativize(file).startsWith(MULTI_RELEASE_PREFIX)

@@ -2,8 +2,16 @@ package dev.kartograph.index
 
 import java.nio.file.attribute.FileTime
 
-internal data class ClassInput(val bytes: ByteArray, val modified: FileTime)
+/** 읽은 class 바이트다. [path]는 class root 안의 물리 경로라 multi-release JAR에서는 고른 버전 entry를 가리킨다. */
+internal data class ClassInput(val bytes: ByteArray, val modified: FileTime, val path: String = "")
+
+/** 그래프의 사실이 나온 물리 class다. 내용이 같은 캐시 항목을 나눠 쓰므로 캐시에는 저장하지 않고 읽을 때마다 붙인다. */
+internal data class ClassOrigin(val path: String, val sha256: String)
 internal data class LoadedClassBatch(val facts: List<ClassFacts>, val statistics: IndexingStatistics)
+
+/** 파싱하거나 캐시에서 꺼낸 사실에 이번에 읽은 입력의 시각과 신원을 붙인다. */
+internal fun ClassFacts.readFrom(input: ClassInput, sha256: String): ClassFacts =
+    copy(runtime = runtime.copy(modified = input.modified), origin = ClassOrigin(input.path, sha256))
 
 /** 클래스별 작업만 제한된 묶음으로 실행하고, 각 단계와 입력 순서를 보존한다. */
 internal class CachedClassBatchLoader(
@@ -45,17 +53,14 @@ internal class CachedClassBatchLoader(
             unavailable += cached.count { it == CacheReadResult.Unavailable }
             if (missing.isEmpty()) {
                 cached.forEachIndexed { index, value ->
-                    val facts = (value as CacheReadResult.Hit).facts
-                    result += facts.copy(runtime = facts.runtime.copy(modified = observed[index].input.modified))
+                    result += (value as CacheReadResult.Hit).facts.readFrom(observed[index].input, observed[index].sha256)
                 }
                 continue
             }
 
             started = System.nanoTime()
             val parsed = workers.map(missing) { index ->
-                parse(observed[index].input.bytes).let { facts ->
-                    facts.copy(runtime = facts.runtime.copy(modified = observed[index].input.modified))
-                }
+                parse(observed[index].input.bytes).readFrom(observed[index].input, observed[index].sha256)
             }
             parseNanos += System.nanoTime() - started
 
@@ -70,7 +75,7 @@ internal class CachedClassBatchLoader(
             var nextParsed = 0
             cached.forEachIndexed { index, value ->
                 result += if (value is CacheReadResult.Hit) {
-                    value.facts.copy(runtime = value.facts.runtime.copy(modified = observed[index].input.modified))
+                    value.facts.readFrom(observed[index].input, observed[index].sha256)
                 } else parsed[nextParsed++]
             }
         }

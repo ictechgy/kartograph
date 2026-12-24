@@ -161,8 +161,8 @@ kartograph는 컴파일러 산출물에서 관찰한 dependency graph를 질의�
   root를 만들지 않는 지시자는 이 검사 대상이 아니다. unmatched는 규칙 삭제 승인이 아니며
   strict·종료 코드·finding 개수에도 영향을 주지 않는다.
 - `-if X -keep Y`는 `X`를 평가하지 않고 `-keep Y`로 받으며 역참조 `<n>`은 `**`로 넓힌다. 예를 들어 `-if interface * -keep interface <1>`은
-  모든 interface를 보존하므로 R8보다 적게 보고할 수 있다. `!`로 이름을 빼는 class 목록과 여러 줄에 나눈 class 목록은 해석하지 않으며
-  strict에서는 오류, lenient에서는 `UNKNOWN_KEEP_RULE`이다.
+  모든 interface를 보존하므로 R8보다 적게 보고할 수 있다. `!`로 이름을 빼는 class 목록, 쉼표 앞뒤에서 여러 줄로 나눈 class 목록과 class를
+  적지 않은 `-if`는 해석하지 않으며 strict에서는 오류, lenient에서는 `UNKNOWN_KEEP_RULE`이다. 읽은 앞부분만 확정 근거로 쓰지 않는다.
 - manifest `meta-data`의 class-like `android:name`/`android:value`는 보수적으로 보존한다. class 위치에
   unresolved placeholder가 남은 source manifest는 추측하지 않고 실패하므로 가능하면 merged manifest를 쓴다.
   점으로 구분된 일반 metadata 문자열도 존재하지 않는 class root가 될 수 있고, 실제 class 이름과 우연히
@@ -367,8 +367,12 @@ Retrofit 등) annotation도 같다. 이 annotation이 보존한 owner와 그 모
 callee, 쓰이지 않는 `@Component` 같은 owner도 보고하지 않는다. `dead`의 모든 형식은 이를 `FRAMEWORK_ANNOTATION_OWNERS`
 한계로 알린다. JUnit 생명주기·rule·parameter annotation은 owner 없이 그 member만 root로 만든다. 같은 이유로 `const val`
 등 compile-time constant의 owner도 사용처가 bytecode에서 사라지므로 보존하고 `INLINE_CONSTANT_REFERENCES`로 알린다.
-`private` 상수와 `serialVersionUID`는 같은 nest(Kotlin 파일 facade는 같은 파일) 밖에서 값으로 가져갈 수 없으므로 그 범위의 class가
-도달할 때만 보존한다. 범위를 class 파일에서 확정하지 못하면 다른 상수처럼 늘 보존한다.
+`private` 상수는 같은 nest(Kotlin 파일 facade는 같은 파일) 밖에서 값으로 가져갈 수 없으므로 그 범위의 class가 도달할 때만 보존한다.
+그 class가 값을 실제로 가져갔는지는 알 수 없어, 읽는 곳이 없는 중첩 class도 바깥 class가 도달하면 함께 보존된다. 범위를 class 파일에서
+확정하지 못하면 다른 상수처럼 늘 보존한다. `serialVersionUID`도 이름이 아니라 가시성으로 가른다. `private`이면 위 규칙을 따르고, `public`·
+`protected`·package 접근이면 다른 class가 값으로 읽어도 흔적이 없으므로 owner를 늘 보존한다.
+launcher 진입점은 `public static void main(String[])`와 compiler가 그 연결 메서드를 만든 Kotlin `main`만 root다. 다른 서명의 `main`은
+보고에서 빼되 root가 아니다. Java 25의 instance `main`·무인자 `main`은 launcher가 시작하더라도 인식하지 않으므로 keep rule로 보존한다.
 개별 판정은 `dead --explain`의 `DEPENDENCY_INJECTION`·`SERIALIZATION`·`RUNTIME_ENTRY_POINT`·`INLINE_CONSTANT` 근거로
 확인한다.
 

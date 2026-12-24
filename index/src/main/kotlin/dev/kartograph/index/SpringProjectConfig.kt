@@ -325,12 +325,12 @@ internal class SpringProjectConfig(
         /**
          * 빌드 파일 주석을 지운다 — 주석 처리한 옛 의존성이 스택·버전 표지로 읽히지 않게 한다. Gradle(Kotlin·Groovy DSL)은
          * 문자열을 건너뛰는 [stripComments]로 지운다(ant 패턴 문자열 안의 슬래시·별표를 블록 주석 시작으로 읽지 않는다). Maven은 `<!-- -->`,
-         * 버전 카탈로그·properties는 `#` 줄 주석이다.
+         * 버전 카탈로그·properties는 `#` 줄 주석이다. 블록 주석은 Kotlin DSL에서만 중첩된다.
          */
         internal fun withoutComments(fileName: String, text: String): String = when {
             fileName.endsWith(".xml") -> XML_COMMENT.replace(text, "")
             fileName.endsWith(".toml") || fileName.endsWith(".properties") -> HASH_COMMENT.replace(text, "")
-            else -> stripComments(text)
+            else -> stripComments(text, nestedComments = fileName.endsWith(".kts"))
         }
 
         private val XML_COMMENT = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)

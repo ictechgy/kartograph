@@ -476,7 +476,8 @@ class RetrofitBaseUrlTest {
 
     @Test
     fun `build config fields resolve only from literal definitions of the same module namespace`() {
-        write("lib/build.gradle", "android {\n  namespace 'dev.example.lib'\n  defaultConfig { buildConfigField 'String', 'BASE', '\"https://groovy.example.com/\"' }\n}")
+        // Groovy 블록 주석은 중첩되지 않는다. 안쪽 여는 표시를 세면 뒤 선언이 모두 주석이 된다.
+        write("lib/build.gradle", "/* 예전 /* 설정 */\nandroid {\n  namespace 'dev.example.lib'\n  defaultConfig { buildConfigField 'String', 'BASE', '\"https://groovy.example.com/\"' }\n}")
         write("lib/src/main/kotlin/dev/example/lib/Api.kt", service("dev.example.lib", "LibApi", "@GET(\"lib\") fun lib(): Any"))
         write(
             "lib/src/main/kotlin/dev/example/lib/Factory.kt",

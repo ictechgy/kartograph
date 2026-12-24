@@ -290,8 +290,11 @@ public class ClassHierarchyIndexer(private val cache: ClassIndexCache? = null) {
 
     private fun readJarFile(jar: Path, javaFeature: Int): List<HierarchyFact> = try {
         JarFile(jar.toFile(), false).use { archive ->
-            archive.classEntries { javaFeature }.map { entry -> archive.getInputStream(entry).use(::readClasspathClass) }
+            // SKIP_CODE는 방문할 내용만 줄인다. 풀어 읽는 크기는 class root와 같은 상한으로 따로 막는다.
+            archive.classEntries { javaFeature }.map { entry -> readClasspathClass(archive.readClassEntry(entry).inputStream()) }
         }
+    } catch (error: ClassIndexingException) {
+        throw ClassHierarchyIndexingException("classpath ${error.message}", error)
     } catch (error: IOException) {
         throw ClassHierarchyIndexingException("classpath JAR cannot be read", error)
     }

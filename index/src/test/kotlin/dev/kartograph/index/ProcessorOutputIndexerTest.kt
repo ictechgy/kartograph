@@ -51,6 +51,32 @@ class ProcessorOutputIndexerTest {
         assertEquals(emptyList(), ProcessorOutputIndexer.limitations(emptyList()))
     }
 
+    @Test fun `multi release attribution follows the entry the graph indexed`(@TempDir root: Path) {
+        val base = compile(root, "base", "return 1;").resolve("fixture/Generated.class")
+        val versioned = compile(root, "versioned", "return 2;").resolve("fixture/Generated.class")
+        val observations = listOf(observation(root, base), observation(root, versioned))
+        val cache = ClassIndexCache(root.resolve("cache"), "engine-a")
+
+        // 선언이 있으면 버전 entry가, 없으면 기본 entry가 그래프의 구현이다. 다른 쪽 출력은 이름이 같아도 귀속하지 않는다.
+        for ((multiRelease, attributed) in listOf(true to listOf(false, true), false to listOf(true, false))) {
+            val jar = root.resolve("classes-$multiRelease.jar")
+            JarOutputStream(Files.newOutputStream(jar)).use { out ->
+                val manifest = "Manifest-Version: 1.0\r\n" + (if (multiRelease) "Multi-Release: true\r\n" else "") + "\r\n"
+                for ((name, bytes) in listOf("META-INF/MANIFEST.MF" to manifest.toByteArray(), "fixture/Generated.class" to Files.readAllBytes(base),
+                    "META-INF/versions/17/fixture/Generated.class" to Files.readAllBytes(versioned))) {
+                    out.putNextEntry(JarEntry(name)); out.write(bytes); out.closeEntry()
+                }
+            }
+            for (indexer in listOf(ClassFileIndexer(), ClassFileIndexer(cache), ClassFileIndexer(cache))) {
+                val indexed = indexer.indexWithObservations(listOf(jar))
+                val results = ProcessorOutputIndexer.attribute(root, indexed, listOf(jar), observations)
+                assertEquals(attributed, results.map { it.declarations.isNotEmpty() }, "multi-release=$multiRelease")
+                assertEquals(listOf(JvmNodeId.classId("fixture/Generated")), results.flatMap { it.declarations }.map { it.owner })
+                assertTrue(ProcessorOutputIndexer.limitations(results).any { it.contains("unmapped-classes: 1") })
+            }
+        }
+    }
+
     @Test fun `changed truncated and oversized class bytes do not produce guessed JVM origins`(@TempDir root: Path) {
         val classes = compile(root, "generated", "return 1;"); val file = classes.resolve("fixture/Generated.class")
         val observed = observation(root, file); val indexed = ClassFileIndexer().indexWithObservations(listOf(classes))

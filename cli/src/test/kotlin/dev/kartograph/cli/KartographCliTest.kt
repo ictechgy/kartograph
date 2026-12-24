@@ -623,6 +623,33 @@ class KartographCliTest {
     }
 
     @Test
+    fun `bridges read code after a comment opener in a string template`(@TempDir root: Path) {
+        root.resolve("Plugin.kt").writeText(
+            """
+            /* 예전 구현 /* 안쪽 */
+            val old = MethodChannel(messenger, "old")
+            */
+            val glob = "§{"/*"}"
+            val channel = MethodChannel(messenger, "camera")
+            fun register() {
+              channel.setMethodCallHandler { call, _ -> when (call.method) { "hello" -> Unit } }
+              EventChannel(messenger, "frames").setStreamHandler(handler)
+              System.loadLibrary("camera")
+            }
+            """.trimIndent().replace('§', '$'),
+        )
+        val methods = execute("bridges", "--project", root.toString())
+        assertEquals(ExitStatus.SUCCESS.code, methods.status)
+        assertContains(methods.output, "\"channel\": \"camera\"")
+        assertContains(methods.output, "\"method\": \"hello\"")
+        assertContains(methods.output, "unscanned-ffi-interop: 1")
+        assertTrue(!methods.output.contains("\"channel\": \"old\""))
+        val events = execute("bridges", "--project", root.toString(), "--target", "flutter", "--events")
+        assertEquals(ExitStatus.SUCCESS.code, events.status)
+        assertContains(events.output, "\"channel\": \"frames\"")
+    }
+
+    @Test
     fun `bridges validates target against the selected event transport`(@TempDir root: Path) {
         for (options in listOf(
             arrayOf("--target", "unknown"),

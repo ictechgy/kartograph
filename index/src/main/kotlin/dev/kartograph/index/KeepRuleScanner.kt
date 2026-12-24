@@ -136,6 +136,10 @@ public class KeepRuleScanner @JvmOverloads constructor(
                     if (!insideMemberBlock && ruleLine.trim().startsWith('{')) {
                         throw unsupported("member block opening must be on the keep rule line", location)
                     }
+                    // 목록의 앞부분만 확정하면 나머지 class가 근거 없이 미도달로 보고된다. 첫 줄에서 선언 전체를 거부한다.
+                    if (!insideMemberBlock && isRetentionHeader(ruleLine) && KeepRuleLayout.nextLineStartsWith(lines, index, ',')) {
+                        throw unsupported("class name list must be on one line", location)
+                    }
                     val openingBraces = ruleLine.count { character -> character == '{' }
                     val closingBraces = ruleLine.count { character -> character == '}' }
                     when {
@@ -253,6 +257,11 @@ public class KeepRuleScanner @JvmOverloads constructor(
             active.remove(ruleFile)
         }
     }
+
+    /** root를 만드는 규칙의 첫 줄인지다. 축소를 허용한 규칙은 어떻게 읽어도 보존 근거가 아니다. */
+    private fun isRetentionHeader(rawLine: String): Boolean =
+        (isPlainKeepHeader(rawLine) || isConditionalKeepHeader(rawLine)) &&
+            "allowshrinking" !in rawLine.trim().split(WHITESPACE, limit = 2).first().split(',')
 
     private fun isConditionalKeepHeader(rawLine: String): Boolean =
         rawLine.trim().split(WHITESPACE, limit = 2).first().substringBefore(',') == "-keepclasseswithmembers"
@@ -518,7 +527,7 @@ public class KeepRuleScanner @JvmOverloads constructor(
         val declarationKind = tokens[declarationIndex].toDeclarationKind()
         var nameEnd = declarationIndex + 2
         var classNamePattern = tokens.getOrNull(declarationIndex + 1)
-        // `A, B`·`A ,B`처럼 쉼표 주변에서 나뉜 이름 목록을 한 패턴으로 모은다. 다음 줄로 이어지는 목록은 지원하지 않는다.
+        // `A, B`·`A ,B`처럼 쉼표 주변에서 나뉜 이름 목록을 한 패턴으로 모은다. 다음 줄로 이어지는 목록은 거부한다.
         while (classNamePattern != null && (classNamePattern.endsWith(',') || tokens.getOrNull(nameEnd)?.startsWith(',') == true)) {
             classNamePattern = tokens.getOrNull(nameEnd++)?.let { next -> classNamePattern + next }
         }

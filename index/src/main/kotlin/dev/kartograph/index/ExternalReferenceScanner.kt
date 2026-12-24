@@ -233,7 +233,7 @@ internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
                 addDescriptor(descriptor)
                 // 메서드 Signature는 visitMethod에서 읽었다. invokedynamic에는 별도 Signature가 없다.
                 addHandle(bootstrapMethodHandle)
-                bootstrapMethodArguments.forEach(::addConstant)
+                addConstants(bootstrapMethodArguments.asIterable())
             }
 
             override fun visitTypeInsn(opcode: Int, type: String) {
@@ -284,29 +284,18 @@ internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
             }
 
             override fun visitLdcInsn(value: Any?) {
-                addConstant(value)
+                addConstants(listOf(value))
             }
 
-            private fun addConstant(value: Any?) {
-                when (value) {
-                    is Type -> referenced += descriptorClassNames(value.descriptor)
-                    is Handle -> addHandle(value)
-                    is ConstantDynamic -> addDynamic(value)
-                    else -> Unit
-                }
+            private fun addConstants(values: Iterable<Any?>) {
+                val constants = ConstantReferences(values)
+                constants.descriptors.forEach { referenced += descriptorClassNames(it) }
+                (constants.bootstraps + constants.handles).forEach(::addHandle)
             }
 
             private fun addHandle(handle: Handle) {
                 add(handle.owner)
                 addDescriptor(handle.desc)
-            }
-
-            private fun addDynamic(dynamic: ConstantDynamic) {
-                referenced += descriptorClassNames(dynamic.descriptor)
-                addHandle(dynamic.bootstrapMethod)
-                (0 until dynamic.bootstrapMethodArgumentCount).forEach { index ->
-                    addConstant(dynamic.getBootstrapMethodArgument(index))
-                }
             }
         }
     }

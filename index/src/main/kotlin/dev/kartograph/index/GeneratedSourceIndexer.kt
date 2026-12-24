@@ -67,11 +67,18 @@ public object GeneratedSourceIndexer {
         }
         val headers = mutableMapOf<Pair<Path, String>, Header?>()
         var classBytes = 0L
-        fun header(directory: Path, path: String): Header? = headers.getOrPut(directory to path) {
+        fun header(directory: Path, name: String, path: String = "$name.class"): Header? = headers.getOrPut(directory to path) {
             val bytes = classBytes(directory, path) ?: return@getOrPut null
             classBytes += bytes.size
             require(classBytes <= MAX_TOTAL_BYTES) { "generated class bytes exceed generation budget" }
-            Header(bytes).also { require(it.name + ".class" == path) { "generated class path/header mismatch" } }
+            Header(bytes)
+        }?.also { require(it.name == name) { "generated class path/header mismatch" } }
+        // 선택된 root에서는 그래프가 읽은 물리 entry를 그 바이트 그대로일 때만 쓴다. multi-release JAR의 기본 entry는 다른 구현일 수 있다.
+        fun selectedHeader(position: Int, name: String): Header? {
+            val origin = indexed.selectedClasses[name]?.takeIf { it.root == position }?.origin ?: return null
+            return header(roots[position], name, origin.path)?.also {
+                require(it.hash == origin.sha256) { "generated compiler or selected class root changed" }
+            }
         }
         val declarations = ArrayList<GeneratedDeclaration>()
         var declaredSymbols = 0L
@@ -99,12 +106,12 @@ public object GeneratedSourceIndexer {
                 val selectedRoot = roots[position]
                 val selectedInput = selected[selectedRoot] ?: continue
                 verifyRoot(selectedInput)
-                val path = owner.value.removePrefix("class:") + ".class"
-                val actual = header(selectedRoot, path) ?: continue
+                val className = owner.value.removePrefix("class:")
+                val actual = selectedHeader(position, className) ?: continue
                 if (actual.source != file.fileName.toString()) continue
                 val originalCandidates = witness.outputs.filter { it.role == "classes" }.mapNotNull { input ->
                     verifyRoot(input)
-                    val old = header(locate(input), path)
+                    val old = locate(input).let { if (it == selectedRoot) actual else header(it, className) }
                     if (old != null && old.hash == actual.hash) input else null
                 }
                 val original = originalCandidates.singleOrNull() ?: continue
@@ -117,7 +124,7 @@ public object GeneratedSourceIndexer {
                 val visited = mutableSetOf<String>()
                 while (nested.name != name && visited.add(nested.name)) {
                     val parent = nested.innerOwner ?: nested.enclosingOwner ?: break
-                    val next = header(selectedRoot, "$parent.class") ?: break
+                    val next = selectedHeader(position, parent) ?: break
                     if (next.source != actual.source) break
                     nested = next
                 }
@@ -131,7 +138,7 @@ public object GeneratedSourceIndexer {
                     "generation declarations exceed limit"
                 }
                 declarations += GeneratedDeclaration(scope, receipt.task, receipt.attempt, witness.artifact, mapped.path,
-                    mapped.sha256, owner, symbols, original.path, selectedInput.path, path, actual.hash)
+                    mapped.sha256, owner, symbols, original.path, selectedInput.path, "$className.class", actual.hash)
             }
         }
         val admitted = declarations.flatMapTo(mutableSetOf()) { it.symbols }

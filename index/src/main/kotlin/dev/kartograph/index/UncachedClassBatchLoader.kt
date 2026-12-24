@@ -69,9 +69,7 @@ internal class UncachedClassBatchLoader(
                 readNanos += System.nanoTime() - readStarted
                 // 크기를 알기 위한 lookahead 하나 외의 미완료 byte는 같은 예산 이하다. 큰 class는 단독 허용한다.
                 while (pending.isNotEmpty() && input.bytes.size > maximumBatchBytes - pendingBytes) collectOne()
-                val future = completions.submit(Callable {
-                    parse(input.bytes).let { facts -> facts.copy(runtime = facts.runtime.copy(modified = input.modified)) }
-                })
+                val future = completions.submit(Callable { parse(input.bytes).readFrom(input, sha256(input.bytes)) })
                 pending[future] = Pending(index, input.bytes.size)
                 pendingBytes += input.bytes.size
             }

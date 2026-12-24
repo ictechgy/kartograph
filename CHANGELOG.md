@@ -116,31 +116,41 @@
   없다([LIMITATIONS](docs/LIMITATIONS.md)).
 - JVM launcher가 시작하는 `main`(Java `public static void main(String[])`, Kotlin `fun main`의 `main(String[])`·`main()`)을
   `RUNTIME_ENTRY_POINT` root로 보존한다. 전에는 `main`을 보고에서 빼기만 하고 root로 삼지 않아, `main`에서만 쓰는 class가 모두
-  `unreachable`로 보고됐다.
+  `unreachable`로 보고됐다. root는 launcher가 실제로 부르는 서명만이다. Kotlin의 무인자·`suspend` `main`은 compiler가 같은 facade에 만든
+  `main(String[])`이 부를 때만 인정한다. `public static int main(int)`처럼 이름만 같은 메서드는 전처럼 보고하지 않지만 root가 아니므로
+  그 메서드에서만 쓰는 class는 보고한다.
 - `dead --since`가 source 경로를 찾은 뒤에 변경 파일을 거른다. class 파일은 basename만 남기므로 전에는 같은 이름의 다른 파일이
   바뀌어도 finding을 보고했다. baseline 지문은 그대로다.
 - snapshot(CLI·Gradle)이 입력을 찾을 때 읽은 keep rule이 아니라 지문이 검증하는 구간 안에서 다시 읽은 keep rule로 그래프를
   만든다. 그 사이에 규칙이 바뀌면 새 규칙의 지문에 이전 규칙의 보존 근거가 붙었다. include 목록이 바뀌었으면 재시도를 요구하고 실패한다.
 - keep rule 해석을 고친다. 반환이나 매개변수 한쪽만 `***`·`...`인 member도 나머지 한쪽을 조건으로 지킨다. 쉼표로 나열한 class
   이름, 다음 줄에서 여는 `{`, 여는 줄에 함께 적은 member(전에는 조용히 버렸다)를 읽는다. `-if X -keep Y`는 조건 없는 `-keep Y`로
-  넓혀 받고 `<n>`은 `**`로 읽는다. project 밖의 같은 이름 규칙 파일은 `external/`·`external-2/`로 구분한다. lenient 모드의
+  넓혀 받고 `<n>`은 `**`로 읽는다. 다음 줄이 `,`로 이어지는 class 목록(사이의 빈 줄·주석 포함)과 class를 적지 않은 `-if`는 앞부분만
+  적용하지 않는다. strict에서는 오류, lenient에서는 규칙 전체가 `UNKNOWN_KEEP_RULE`이다. project 밖의 같은 이름 규칙 파일은 `external/`·`external-2/`로 구분한다. lenient 모드의
   미해석 규칙 근거는 정점마다 하나만 만든다(전에는 정점 수 × 규칙 수였다).
-- `private` 상수와 `serialVersionUID`가 쓰이지 않는 owner class를 영구히 보존하지 않는다. 같은 nest(파일 facade는 같은 파일)의
-  class가 도달할 때만 `INLINE_CONSTANT`로 보존한다. 보존이 좁아지는 방향이라 전에 숨던 class finding이 새로 나올 수 있다. 상수 때문에
+- `private` 상수가 쓰이지 않는 owner class를 영구히 보존하지 않는다. 같은 nest(파일 facade는 같은 파일)의 class가 도달할 때만
+  `INLINE_CONSTANT`로 보존한다. `serialVersionUID`도 이름이 아니라 가시성으로 가른다. `private`이면 이 규칙을 따르고, 다른 class가 값으로
+  읽을 수 있으면 다른 상수처럼 owner를 보존한다. 보존이 좁아지는 방향이라 전에 숨던 class finding이 새로 나올 수 있다. 상수 때문에
   우연히 보존되던 Data Binding의 `DataBinderMapper` 구현은 `RUNTIME_ENTRY_POINT`로 직접 보존한다.
 - `invokedynamic`의 descriptor와 bootstrap 인자(class·method type·동적 상수)에만 나오는 class로 `REFERENCE` 간선을 잇는다. lambda로만
-  만드는 functional interface가 `unreachable`로 보고되던 문제다. graph·snapshot·query와 `cycles`·`rules`·`metrics`가 읽는 의존 간선이
+  만드는 functional interface가 `unreachable`로 보고되던 문제다. 동적 상수(`CONSTANT_Dynamic`)를 만드는 부트스트랩 메서드와 그 인자에
+  중첩된 method handle, `ldc`로 읽는 동적 상수·method handle은 호출로도 잇는다. 전에는 JVM이 실제로 부르는 그 메서드의 class가
+  `unreachable`로 보고됐다. graph·snapshot·query와 `cycles`·`rules`·`metrics`가 읽는 의존 간선이
   늘어난다.
 - `impact --git-base`가 index·base tree 목록을 흘려 읽어, 추적 파일이 많아 목록이 4 MiB를 넘는 저장소에서도 동작한다. 변경 경로 출력이
   제한을 넘으면 Git 종료 코드 대신 그 제한을 알린다.
 - `cycles`가 대표 순환으로 두 정점의 상호 순환을 먼저 찾고, 없으면 제한된 수의 시작점에서 가장 짧은 순환을 고른다. 전에는 첫 정점을
   지나는 순환만 봐서 더 짧은 순환을 놓쳤다. 순환에 속한 정점 집합은 그대로다.
 - class root와 `ExternalReferenceScanner`가 multi-release JAR에서 dependency hierarchy와 같은 버전의 class를 읽는다(target JDK를 주면
-  그 버전, 아니면 실행 JVM 버전). JAR의 class entry는 32 MiB까지만 풀어 읽는다.
-- `--baseline`·`--suppress` 파일을 1024 MiB까지만 읽고, 만료일이 있는 suppression을 실행 환경의 시간대가 아니라 UTC 날짜로 판정한다.
+  그 버전, 아니면 실행 JVM 버전). 버전 디렉터리는 JVM처럼 정규 십진 표기만 받는다(`META-INF/versions/017/`은 자원이다). JAR의 class
+  entry는 class root든 dependency header든 32 MiB까지만 풀어 읽는다. processor·생성 source의 class 귀속도 이름으로 기본 entry를 다시 읽지
+  않고 그래프가 고른 entry의 바이트로 확인한다. 전에는 multi-release JAR에서 다른 버전의 구현에 귀속하거나 맞는 귀속을 놓쳤다.
+- `dead`의 `--baseline`·`--suppress` 파일을 64 MiB까지만 읽고, 만료일이 있는 suppression을 실행 환경의 시간대가 아니라 UTC 날짜로 판정한다.
   snapshot 크기 오류가 `--snapshot-max-mib`의 실제 최댓값(1024)을 알린다.
 - 소스 스캐너가 Kotlin 문자열 템플릿 안의 따옴표를 바깥 문자열의 끝으로 읽지 않는다. `"${x.replace("\"", "")}"`처럼 템플릿 안에
-  문자열이 있으면 가림이 파일 끝까지 뒤집혀 뒤 선언·호출을 놓치거나 문자열 안의 글자를 코드로 읽었다.
+  문자열이 있으면 가림이 파일 끝까지 뒤집혀 뒤 선언·호출을 놓치거나 문자열 안의 글자를 코드로 읽었다. Kotlin의 중첩 블록 주석은
+  짝이 맞는 끝까지 주석으로 읽는다(Java와 Groovy 빌드 파일은 중첩되지 않는다). `bridges`는 줄마다 따로 주석을 지우지 않아
+  `"${"/*"}"`나 raw string 안의 `/*` 뒤에 오는 채널·핸들러·JNI 사실을 놓치지 않는다.
 
 ### Added
 

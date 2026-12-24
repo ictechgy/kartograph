@@ -39,6 +39,32 @@ class FeedbackKeepCliTest {
         assertContains(why.second, "SHRINKING_DISABLED")
     }
 
+    @Test fun `partly readable keep declarations never confirm a dead class`(@TempDir root: Path) {
+        val classes = root.resolve("classes").createDirectories()
+        val source = root.resolve("First.java").also { it.writeText("public class First {} class Second {} class Entry {}") }
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-g", "-d", classes.toString(), source.toString()))
+        root.resolve("AndroidManifest.xml").writeText("<manifest package=\"example\"/>")
+        root.resolve("res").createDirectories()
+        val rules = root.resolve("keep.pro")
+        val args = listOf("--classes", classes.toString(), "--project", root.toString(), "--manifest", "AndroidManifest.xml",
+            "--resources", "res", "--namespace", "example", "--keep-rules", rules.toString())
+        for (declaration in listOf("-keep class First\n# 이어지는 목록\n, Second\n", "-if\n-keep class First\n")) {
+            rules.writeText(declaration + "-keep class Entry\n")
+            val strict = run(listOf("dead") + args)
+            assertEquals(2, strict.first, declaration)
+            assertContains(strict.third, "keep.pro:1")
+            val lenient = run(listOf("dead") + args + listOf("--keep-rule-mode", "lenient", "--report-format", "json"))
+            assertEquals(0, lenient.first, lenient.third)
+            assertContains(lenient.second, "unknown-keep-rules")
+            assertContains(lenient.second, "\"diagnostics\": []")
+            // 선언의 앞부분만 확정 근거로 쓰지 않는다. 규칙이 가리킨 class 모두 근거 미확정이다.
+            for (name in listOf("First", "Second")) {
+                val explained = run(listOf("dead") + args + listOf("--keep-rule-mode", "lenient", "--explain", "class:$name"))
+                assertContains(explained.second, "unknown\tclass:$name\tUNKNOWN_KEEP_RULE")
+            }
+        }
+    }
+
     private fun run(args: List<String>): Triple<Int, String, String> {
         val out = ByteArrayOutputStream(); val err = ByteArrayOutputStream()
         val status = KartographCli.run(args.toTypedArray(), PrintStream(out), PrintStream(err))

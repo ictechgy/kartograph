@@ -163,6 +163,61 @@ class KeepRuleGrammarTest {
     }
 
     @Test
+    fun `class name list continued by a leading comma is never applied in part`(@TempDir root: Path) {
+        val graph = compile(root, "public class First { int id; } class Second { int id; } class Third { }")
+        val layouts = listOf(
+            "-keep class First\n, Second",
+            "-keep class First # 첫 이름\n\n  # 쉼표 앞의 주석\n  , Second { int id; }",
+            "-keep class First\n, Second {\n  int id;\n}",
+            "-keepclasseswithmembers class First\n, Second { int id; }",
+            "-keep,allowobfuscation class First,Third\n,Second",
+            "-if class Third\n-keep class First\n,Second",
+        )
+        for (layout in layouts) {
+            val rules = layout + "\n-keep class Third\n"
+            val line = if (layout.startsWith("-if")) 2 else 1
+            // 앞부분만 확정하면 Second가 미도달로 확정 보고된다. strict는 실패하고 lenient는 규칙 전체를 미확정으로 남긴다.
+            assertEquals("class name list must be on one line at keep.pro:$line",
+                assertFailsWith<KeepRuleScanningException>(layout) { scan(root, rules) }.message)
+            val scanner = KeepRuleScanner(root, lenient = true)
+            val kept = scanner.scan(listOf(root.resolve("keep.pro").also { it.writeText(rules) }))
+            assertEquals(listOf("class name list must be on one line at keep.pro:$line"), scanner.diagnostics, layout)
+            assertEquals(listOf(true, false), kept.map { it.unresolved }, layout)
+            assertEquals("Third", kept.last().classNamePattern)
+            assertTrue(KeepRuleRetention.find(graph, kept).any { it.nodeId.value == "class:Second" }, layout)
+        }
+        // member 보존 모드도 같은 선언을 나눠 읽지 않는다.
+        root.resolve("keep.pro").writeText("-keepclassmembers class First\n, Second { int id; }")
+        assertFailsWith<KeepRuleScanningException> { KeepRuleScanner(root, retainClassMembers = true).scan(listOf(root.resolve("keep.pro"))) }
+        // root를 만들지 않는 규칙은 어떻게 이어져도 보존 결과가 같다.
+        assertEquals(emptyList(), scan(root, "-keep,allowshrinking class First\n-dontwarn sample.**"))
+    }
+
+    @Test
+    fun `condition without a class does not turn its rule into an unconditional one`(@TempDir root: Path) {
+        val layouts = listOf(
+            "-if\n-keep class Target",
+            "-if -keep class Target",
+            "-if # 조건이 빠졌다\n\n-keep class Target {\n  void load();\n}",
+            "-if public\n-keep class Target { void load(); }",
+            "-if { *; }\n-keep class Target",
+        )
+        for (layout in layouts) {
+            val rules = layout + "\n-keep class Later\n"
+            assertContains(assertFailsWith<KeepRuleScanningException>(layout) { scan(root, rules) }.message.orEmpty(), "at keep.pro:1")
+            val scanner = KeepRuleScanner(root, lenient = true)
+            val kept = scanner.scan(listOf(root.resolve("keep.pro").also { it.writeText(rules) }))
+            assertEquals(1, scanner.diagnostics.size, layout)
+            assertEquals(listOf(true, false), kept.map { it.unresolved }, layout)
+            assertEquals("Later", kept.last().classNamePattern, layout)
+        }
+        // class를 적은 조건은 여러 줄이어도 계속 받는다.
+        for (condition in listOf("-if\npublic class Condition\n", "-if @Marker class *\n", "-if !public @interface Condition { *; } ", "-if enum Condition ")) {
+            assertEquals(listOf("Target"), scan(root, "$condition-keep class Target").map { it.classNamePattern }, condition)
+        }
+    }
+
+    @Test
     fun `members on the opening line are kept with the following lines`(@TempDir root: Path) {
         val graph = compile(root, "public class Target { void load() {} void open() {} void close() {} }")
 

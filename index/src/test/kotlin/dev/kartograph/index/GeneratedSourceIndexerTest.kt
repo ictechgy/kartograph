@@ -3,6 +3,8 @@ package dev.kartograph.index
 import dev.kartograph.core.*
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
 import javax.tools.ToolProvider
 import kotlin.io.path.invariantSeparatorsPathString
 import kotlin.test.Test
@@ -62,6 +64,41 @@ class GeneratedSourceIndexerTest {
         val result = GeneratedSourceIndexer.attribute(root, indexed, indexed.graph, roots, provenance, SCOPE, listOf(fixture.receipt))
         assertFalse(result.graph.nodes.getValue(JvmNodeId.classId("p/Generated")).synthesized)
         assertTrue(result.declarations.none { it.owner == JvmNodeId.classId("p/Generated") })
+    }
+
+    @Test fun `multi-release JAR는 그래프가 고른 버전 entry로 생성 class를 확인한다`(@TempDir root: Path) {
+        val fixture = fixture(root)
+        val hand = root.resolve("hand/Generated.java"); Files.createDirectories(hand.parent)
+        Files.writeString(hand, "package p; public class Generated { public static int run() { return 90; } }")
+        val shadow = root.resolve("shadow"); Files.createDirectories(shadow)
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", shadow.toString(), hand.toString()))
+        val owner = JvmNodeId.classId("p/Generated")
+        val generated = Files.readAllBytes(fixture.classes.resolve("p/Generated.class"))
+        val other = Files.readAllBytes(shadow.resolve("p/Generated.class"))
+
+        // 기본 entry와 버전 entry 중 하나만 생성된 class다. 버전 entry가 그래프의 구현이므로 그쪽이 생성된 class일 때만 분류한다.
+        for ((base, versioned, classified) in listOf(Triple(other, generated, true), Triple(generated, other, false))) {
+            val jar = root.resolve("selected.jar")
+            JarOutputStream(Files.newOutputStream(jar)).use { out ->
+                val entries = listOf("META-INF/MANIFEST.MF" to "Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n".toByteArray(),
+                    "p/Generated.class" to base, "META-INF/versions/17/p/Generated.class" to versioned) +
+                    listOf("p/Generated\$Nested.class", "p/Handwritten.class").map { it to Files.readAllBytes(fixture.classes.resolve(it)) }
+                for ((name, bytes) in entries) { out.putNextEntry(JarEntry(name)); out.write(bytes); out.closeEntry() }
+            }
+            val selected = fingerprint(root, jar, "classes")
+            val transform = ClassTransformObservation(SCOPE, ":observeClasses", "hilt-superclass-v1", fixture.provenance.inputs, listOf(selected),
+                listOf(TransformedClass("other/Generated", HASH, "b".repeat(64))))
+            val provenance = fixture.provenance.copy(inputs = listOf(selected), transformations = listOf(transform))
+            val cache = ClassIndexCache(root.resolve("cache"), "engine-a")
+            for (indexer in listOf(ClassFileIndexer(), ClassFileIndexer(cache), ClassFileIndexer(cache))) {
+                val indexed = indexer.indexWithObservations(listOf(jar))
+                val result = GeneratedSourceIndexer.attribute(root, indexed, indexed.graph, listOf(jar), provenance, SCOPE, listOf(fixture.receipt))
+                assertEquals(classified, result.graph.nodes.getValue(owner).synthesized)
+                val declared = result.declarations.filter { it.owner == owner }
+                assertEquals(if (classified) listOf("p/Generated.class") else emptyList(), declared.map { it.classPath })
+                assertFalse(result.graph.nodes.getValue(JvmNodeId.classId("p/Handwritten")).synthesized)
+            }
+        }
     }
 
     @Test fun `mtime를 유지한 source 편집과 scope 불일치는 증거로 승격하지 않는다`(@TempDir root: Path) {

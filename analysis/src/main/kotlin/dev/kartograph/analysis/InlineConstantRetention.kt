@@ -13,7 +13,8 @@ import dev.kartograph.core.Visibility
 public object InlineConstantRetention {
     /**
      * 어느 class든 값으로 가져갈 수 있는 상수 선언과 직접 owner에 bytecode의 사용처 손실을 설명하는 보존 근거를 반환한다.
-     * private 상수와 `serialVersionUID`는 사용처가 될 수 있는 범위가 정해져 있어 여기서 root로 만들지 않고 [expandScoped]가 판단한다.
+     * private 상수는 사용처가 될 수 있는 범위가 정해져 있어 여기서 root로 만들지 않고 [expandScoped]가 판단한다. `serialVersionUID`도
+     * 이름이 아니라 가시성으로 가른다. 직렬화 runtime이 reflection으로 읽는다고 해서 소스가 그 상수를 직접 읽지 못하는 것은 아니다.
      */
     public fun find(graph: CodeGraph): List<RetentionEvidence> = graph.nodes.values
         .filter { node -> NodeAttribute.COMPILE_TIME_CONSTANT in node.attributes && scopeOf(graph, node) == null }
@@ -32,25 +33,26 @@ public object InlineConstantRetention {
      */
     internal fun expandScoped(graph: CodeGraph, evidence: List<RetentionEvidence>): List<RetentionEvidence> {
         val retained = evidence.mapTo(mutableSetOf(), RetentionEvidence::nodeId)
-        val pending = graph.nodes.values
+        // owner가 도달하면 그 범위도 도달하므로 범위마다 한 번만 꺼내면 된다. 남은 상수를 회차마다 다시 거르지 않는다.
+        val waiting = graph.nodes.values
             .filter { node -> NodeAttribute.COMPILE_TIME_CONSTANT in node.attributes && node.id !in retained }
             .mapNotNull { constant -> scopeOf(graph, constant)?.let { scope -> constant to scope } }
-            .toMutableList()
-        if (pending.isEmpty()) return evidence
+            .groupByTo(mutableMapOf()) { (_, scope) -> scope.key }
+        if (waiting.isEmpty()) return evidence
 
         val reached = ReachedScopes(graph)
         reached.follow(retained)
         val added = mutableListOf<RetentionEvidence>()
-        do {
-            val selected = pending.filter { (_, scope) -> scope.owner in reached.nodes || scope.key != null && scope.key in reached.keys }
-            pending.removeAll(selected)
+        while (true) {
+            val opened = reached.takeOpenedKeys().ifEmpty { break }
+            val selected = opened.flatMap { key -> waiting.remove(key).orEmpty() }
             selected.forEach { (constant, scope) ->
                 added += evidence(constant.id, constant)
                 if (scope.owner !in reached.nodes) added += evidence(scope.owner, constant)
             }
-            // 새로 살아난 owner가 다른 범위에 닿을 수 있으므로 더할 것이 없을 때까지 잇는다.
+            // 새로 살아난 owner가 다른 범위에 닿을 수 있으므로 새 범위가 없을 때까지 잇는다.
             selected.forEach { (constant, scope) -> reached.follow(listOf(constant.id, scope.owner)) }
-        } while (selected.isNotEmpty())
+        }
         return if (added.isEmpty()) evidence else evidence + added.distinct().sortedBy(RetentionEvidence::nodeId)
     }
 
@@ -60,16 +62,13 @@ public object InlineConstantRetention {
     private fun ownersOf(graph: CodeGraph, node: GraphNode): List<NodeId> =
         graph.incomingEdgesTo(node.id).filter { edge -> edge.kind == EdgeKind.MEMBER }.map { edge -> edge.source }
 
-    /** 상수를 값으로 가져갈 수 있는 범위다. [key]가 null이면 owner 자신만 읽는다. */
-    private data class ConstantScope(val owner: NodeId, val key: String?)
+    /** private 상수를 값으로 가져갈 수 있는 범위다. [owner]가 속한 nest나 파일 하나다. */
+    private data class ConstantScope(val owner: NodeId, val key: String)
 
-    /** 범위를 확정할 수 없으면 null을 반환해 기존처럼 영구 보존한다. */
+    /** private이 아니거나 범위를 확정할 수 없으면 null을 반환해 영구 보존한다. */
     private fun scopeOf(graph: CodeGraph, constant: GraphNode): ConstantScope? {
-        val serialVersion = constant.id.value.endsWith("#serialVersionUID:J")
-        if (!serialVersion && constant.jvmVisibility !in PRIVATE_VISIBILITIES) return null
+        if (constant.jvmVisibility !in PRIVATE_VISIBILITIES) return null
         val owner = ownersOf(graph, constant).singleOrNull()?.let(graph::node) ?: return null
-        // 직렬화 runtime은 이 값을 소유 class의 reflection으로만 읽는다.
-        if (serialVersion) return ConstantScope(owner.id, null)
         val key = if (NodeAttribute.FILE_FACADE in owner.attributes) fileKey(owner) else nestKey(owner)
         return key?.let { ConstantScope(owner.id, it) }
     }
@@ -90,13 +89,17 @@ public object InlineConstantRetention {
     /** root에서 usage 간선으로 닿은 정점과 그 class들이 속한 범위를 한 번씩만 방문하며 모은다. */
     private class ReachedScopes(private val graph: CodeGraph) {
         val nodes = mutableSetOf<NodeId>()
-        val keys = mutableSetOf<String>()
+        private val keys = mutableSetOf<String>()
+        private val opened = mutableListOf<String>()
+
+        /** 지난 호출 뒤 처음 도달한 범위다. 범위마다 한 번만 나온다. */
+        fun takeOpenedKeys(): List<String> = opened.toList().also { opened.clear() }
 
         fun follow(roots: Collection<NodeId>) {
             val queue = ArrayDeque(roots.filter { id -> graph.contains(id) && nodes.add(id) })
             while (queue.isNotEmpty()) {
                 val id = queue.removeFirst()
-                graph.node(id)?.let { node -> listOfNotNull(nestKey(node), fileKey(node)).forEach(keys::add) }
+                graph.node(id)?.let { node -> listOfNotNull(nestKey(node), fileKey(node)).filterTo(opened, keys::add) }
                 graph.outgoingEdgesFrom(id).forEach { edge ->
                     if (edge.kind.impliesUsage && nodes.add(edge.target)) queue.addLast(edge.target)
                 }

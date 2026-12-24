@@ -6,16 +6,19 @@ import dev.kartograph.analysis.ReachabilityAnalyzer
 import dev.kartograph.core.EdgeKind
 import dev.kartograph.core.GraphEdge
 import dev.kartograph.core.NodeId
+import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.tools.ToolProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.junit.jupiter.api.io.TempDir
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.ConstantDynamic
 import org.objectweb.asm.Handle
+import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
 
@@ -64,6 +67,155 @@ class InvokeDynamicTypeReferenceTest {
         // 문자열·숫자 상수는 class 이름처럼 생겼어도 타입 참조가 아니다.
         assertEquals(setOf("Argument", "Bootstrap", "Caller", "Captured", "Constant", "Element", "Literal", "Nested", "Produced"),
             facts.edges.references("method:demo/Caller#run()V").mapTo(mutableSetOf()) { it.removePrefix("demo/") })
+    }
+
+    @Test
+    fun `classes reached only through dynamic constants run and stay reachable`(@TempDir root: Path) {
+        // App의 bytecode에는 Link와 Loaded의 부트스트랩, 그 인자에 든 handle만 있고 나머지 class 이름은 어디에도 직접 나오지 않는다.
+        val source = root.resolve("Link.java")
+        Files.writeString(source, """
+            package demo;
+            import java.lang.invoke.*;
+            public class Link {
+                public static CallSite link(MethodHandles.Lookup lookup, String name, MethodType type, Object value) {
+                    return new ConstantCallSite(MethodHandles.constant(Object.class, value));
+                }
+            }
+            class ValueBootstrap {
+                static Object value(MethodHandles.Lookup lookup, String name, Class<?> type, MethodHandle supplier) throws Throwable {
+                    return "value:" + supplier.invoke();
+                }
+            }
+            class Supplier { static Object supply() { return new Payload(); } }
+            class Payload { public String toString() { return "payload"; } }
+            class Loaded { static Object load(MethodHandles.Lookup lookup, String name, Class<?> type) { return "loaded"; } }
+            class Direct { static void direct() { } }
+            class Unused { static Object value(MethodHandles.Lookup lookup, String name, Class<?> type) { return null; } }
+        """)
+        val classes = Files.createDirectories(root.resolve("classes"))
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", classes.toString(), source.toString()))
+        val supplier = Handle(Opcodes.H_INVOKESTATIC, "demo/Supplier", "supply", "()Ljava/lang/Object;", false)
+        val value = ConstantDynamic("value", "Ljava/lang/Object;", Handle(Opcodes.H_INVOKESTATIC, "demo/ValueBootstrap", "value",
+            "(${LOOKUP_ARGUMENTS}Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;", false), supplier)
+        val loaded = ConstantDynamic("load", "Ljava/lang/Object;",
+            Handle(Opcodes.H_INVOKESTATIC, "demo/Loaded", "load", "($LOOKUP_ARGUMENTS)Ljava/lang/Object;", false))
+        val app = ClassWriter(0).apply {
+            visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/App", null, "java/lang/Object", null)
+            constantMethod("linked") {
+                visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", Handle(Opcodes.H_INVOKESTATIC, "demo/Link", "link",
+                    "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+                    false), value)
+            }
+            constantMethod("loaded") { visitLdcInsn(loaded) }
+            constantMethod("direct") { visitLdcInsn(Handle(Opcodes.H_INVOKESTATIC, "demo/Direct", "direct", "()V", false)) }
+            visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "main", "([Ljava/lang/String;)V", null, null).apply {
+                visitCode()
+                for (method in listOf("linked", "loaded", "direct")) {
+                    visitMethodInsn(Opcodes.INVOKESTATIC, "demo/App", method, "()Ljava/lang/Object;", false)
+                    visitInsn(Opcodes.POP)
+                }
+                visitInsn(Opcodes.RETURN); visitMaxs(1, 1); visitEnd()
+            }
+            visitEnd()
+        }.toByteArray()
+        Files.write(classes.resolve("demo/App.class"), app)
+        // 실제 JVM도 이 class들을 실행한다. 미사용으로 보고하면 지웠을 때 깨진다.
+        URLClassLoader(arrayOf(classes.toUri().toURL()), null).use { loader ->
+            val type = loader.loadClass("demo.App")
+            assertEquals("value:payload", type.getMethod("linked").invoke(null))
+            assertEquals("loaded", type.getMethod("loaded").invoke(null))
+        }
+
+        val graph = ClassFileIndexer().index(listOf(classes))
+        val result = ReachabilityAnalyzer.analyze(graph, DefaultRetention.find(graph, emptyList(), emptyList()))
+
+        assertEquals(setOf("class:demo/Unused"), DeadFindings.collect(graph, result).mapTo(mutableSetOf()) { it.nodeId.value })
+        val onlyApp = Files.createDirectories(root.resolve("app")).also { Files.write(it.resolve("App.class"), app) }
+        assertEquals(setOf("demo/App", "demo/Link", "demo/ValueBootstrap", "demo/Supplier", "demo/Loaded", "demo/Direct"),
+            ExternalReferenceScanner().scan(listOf(onlyApp)).filterTo(mutableSetOf()) { it.startsWith("demo/") })
+    }
+
+    @Test
+    fun `dynamic constant calls share the ordinal of the instruction that resolves them`() {
+        val nested = handle("demo/Nested", "nested", "(Ldemo/NestedArgument;)V")
+        val inner = ConstantDynamic("inner", "Ldemo/Inner;", handle("demo/InnerBootstrap", "inner", "()Ldemo/Inner;"), nested)
+        val outer = ConstantDynamic("outer", "Ldemo/Outer;", handle("demo/OuterBootstrap", "outer", "()Ldemo/Outer;"), inner,
+            Handle(Opcodes.H_GETSTATIC, "demo/Holder", "field", "Ldemo/FieldType;", false))
+        val facts = facts {
+            visitInvokeDynamicInsn("make", "()V", handle("demo/Link", "link", "()V"), handle("demo/Direct", "direct", "()V"), outer, inner)
+            visitLdcInsn(outer)
+            visitMethodInsn(Opcodes.INVOKESTATIC, "demo/After", "after", "()V", false)
+        }
+
+        // 한 명령이 같은 동적 상수를 두 번 써도 한 번만 세고, 뒤 호출은 다음 순번을 쓴다.
+        assertEquals(listOf(
+            "0 BOOTSTRAP Link.link", "0 STATIC Direct.direct", "0 BOOTSTRAP OuterBootstrap.outer", "0 BOOTSTRAP InnerBootstrap.inner",
+            "0 STATIC Nested.nested", "1 BOOTSTRAP OuterBootstrap.outer", "1 BOOTSTRAP InnerBootstrap.inner", "1 STATIC Nested.nested",
+            "2 STATIC After.after",
+        ), facts.calls.map { "${it.ordinal} ${it.kind} ${it.owner.removePrefix("demo/")}.${it.name}" })
+        assertEquals(setOf("After", "Caller", "Direct", "FieldType", "Holder", "Inner", "InnerBootstrap", "Link", "Nested", "NestedArgument", "Outer", "OuterBootstrap"),
+            facts.edges.references("method:demo/Caller#run()V").mapTo(mutableSetOf()) { it.removePrefix("demo/") })
+        assertTrue(facts.edges.any { it.kind == EdgeKind.FIELD_ACCESS && it.target.value == "field:demo/Holder#field:Ldemo/FieldType;" })
+    }
+
+    @Test
+    fun `runtime models stay on their own call after a dynamic constant`(@TempDir root: Path) {
+        val constant = ConstantDynamic("value", "Ljava/lang/Object;", handle("demo/Bootstrap", "value", "()Ljava/lang/Object;"))
+        val caller = classWithRun {
+            for (value in listOf(constant, handle("demo/Bootstrap", "value", "()Ljava/lang/Object;"))) { visitLdcInsn(value); visitInsn(Opcodes.POP) }
+            visitLdcInsn("demo.Named")
+            visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", false)
+            visitInsn(Opcodes.POP)
+            visitMethodInsn(Opcodes.INVOKESTATIC, "demo/Other", "other", "()V", false)
+        }
+        val named = ClassWriter(0).apply { visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/Named", null, "java/lang/Object", null); visitEnd() }.toByteArray()
+        Files.write(root.resolve("Caller.class"), caller); Files.write(root.resolve("Named.class"), named)
+
+        val calls = ClassFileIndexer().index(listOf(root)).externalCalls
+
+        // 상수 명령을 세지 않으면 forName의 해석이 앞 순번의 부트스트랩 호출에 붙는다.
+        assertEquals(mapOf("java/lang/Class" to listOf(NodeId("class:demo/Named"))),
+            calls.filter { it.resolvedTargets.isNotEmpty() }.associate { it.owner to it.resolvedTargets })
+        assertEquals(listOf(2), calls.filter { it.owner == "java/lang/Class" }.map { it.ordinal })
+    }
+
+    @Test
+    fun `shared dynamic constants are expanded once`() {
+        // 단계마다 앞 상수를 두 번 쓰면 펼친 경로는 2^64개다. 상수마다 한 번만 읽어야 끝난다.
+        var constant = ConstantDynamic("leaf", "Ldemo/Leaf;", handle("demo/LeafBootstrap", "leaf", "()Ldemo/Leaf;"), Type.getObjectType("demo/Literal"))
+        repeat(64) { level -> constant = ConstantDynamic("level$level", "Ldemo/Level;", handle("demo/LevelBootstrap", "level", "()Ldemo/Level;"), constant, constant) }
+        val visitor = FactsVisitor()
+        visitor.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/Caller", null, "java/lang/Object", emptyArray())
+        requireNotNull(visitor.visitMethod(Opcodes.ACC_STATIC, "run", "()V", null, null)).apply { visitLdcInsn(constant); visitEnd() }
+        visitor.visitEnd()
+
+        val facts = visitor.facts()
+
+        assertEquals(listOf("demo/LevelBootstrap", "demo/LeafBootstrap"), facts.calls.map { it.owner })
+        assertEquals(setOf("demo/Caller", "demo/Leaf", "demo/LeafBootstrap", "demo/Level", "demo/LevelBootstrap", "demo/Literal"),
+            facts.edges.references("method:demo/Caller#run()V"))
+    }
+
+    private fun handle(owner: String, name: String, descriptor: String) = Handle(Opcodes.H_INVOKESTATIC, owner, name, descriptor, false)
+
+    private fun facts(body: MethodVisitor.() -> Unit): ClassFacts = FactsVisitor().also { ClassReader(classWithRun(body)).accept(it, 0) }.facts()
+
+    private fun classWithRun(body: MethodVisitor.() -> Unit): ByteArray = ClassWriter(0).apply {
+        visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/Caller", null, "java/lang/Object", null)
+        visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "run", "()V", null, null).apply {
+            visitCode(); body(); visitInsn(Opcodes.RETURN); visitMaxs(4, 0); visitEnd()
+        }
+        visitEnd()
+    }.toByteArray()
+
+    private fun ClassWriter.constantMethod(name: String, constant: MethodVisitor.() -> Unit) {
+        visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, name, "()Ljava/lang/Object;", null, null).apply {
+            visitCode(); constant(); visitInsn(Opcodes.ARETURN); visitMaxs(1, 0); visitEnd()
+        }
+    }
+
+    private companion object {
+        const val LOOKUP_ARGUMENTS = "Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/Class;"
     }
 
     private fun Iterable<GraphEdge>.references(source: String): Set<String> =

@@ -41,7 +41,7 @@ import org.objectweb.asm.tree.MethodNode
 
 /**
  * b7ab3e9의 raw visitor를 고정한 test oracle다. 최적화 구현을 호출하지 않는다.
- * 그 뒤 의도적으로 더한 사실(invokedynamic의 타입 참조)만 같은 뜻으로 따로 옮겨 적었다.
+ * 그 뒤 의도적으로 더한 사실(invokedynamic의 타입 참조, 동적 상수의 부트스트랩·handle)만 같은 뜻으로 따로 옮겨 적었다.
  */
 internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
     private lateinit var internalName: String
@@ -268,21 +268,43 @@ internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
                     EdgeKind.CALL,
                 )
                 edges += GraphEdge(methodId, JvmNodeId.classId(bootstrapMethodHandle.owner), EdgeKind.REFERENCE)
-                val constants = ArrayDeque(bootstrapMethodArguments.toList())
-                val constantDescriptors = mutableListOf(descriptor)
-                while (constants.isNotEmpty()) when (val constant = constants.removeFirst()) {
-                    is Type -> constantDescriptors += constant.descriptor
-                    is ConstantDynamic -> {
-                        constantDescriptors += constant.descriptor
-                        constants.addAll(0, List(constant.bootstrapMethodArgumentCount, constant::getBootstrapMethodArgument))
-                    }
-                }
-                (constantDescriptors.flatMap(::legacyParseDescriptorClassNames).distinct() - internalName).forEach { target ->
-                    edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
-                }
                 calls += ExternalCall(methodId, bootstrapMethodHandle.owner, bootstrapMethodHandle.name,
                     bootstrapMethodHandle.desc, InvocationKind.BOOTSTRAP, sourceLocation(currentLine), ordinal)
-                bootstrapMethodArguments.filterIsInstance<Handle>().forEach { handle ->
+                constantReferences(listOf(descriptor), bootstrapMethodArguments.toList(), ordinal)
+            }
+
+            private fun constantReferences(own: List<String>, arguments: List<Any?>, ordinal: Int) {
+                val constants = arguments.toMutableList()
+                val descriptors = own.toMutableList()
+                val opened = mutableListOf<ConstantDynamic>()
+                val nested = mutableListOf<Handle>()
+                var position = 0
+                while (position < constants.size) {
+                    val constant = constants[position++]
+                    if (constant is Type) descriptors += constant.descriptor
+                    if (constant is Handle && constant !in arguments && constant !in nested) nested += constant
+                    if (constant is ConstantDynamic && opened.none { it === constant }) {
+                        opened += constant
+                        descriptors += constant.descriptor
+                        constants.addAll(List(constant.bootstrapMethodArgumentCount, constant::getBootstrapMethodArgument))
+                    }
+                }
+                val bootstraps = opened.map(ConstantDynamic::getBootstrapMethod).distinct()
+                descriptors += (bootstraps + nested).map(Handle::getDesc)
+                (descriptors.flatMap(::legacyParseDescriptorClassNames).distinct() - internalName).forEach { target ->
+                    edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
+                }
+                handleReferences(arguments.filterIsInstance<Handle>(), ordinal)
+                bootstraps.forEach { handle ->
+                    calls += ExternalCall(methodId, handle.owner, handle.name, handle.desc, InvocationKind.BOOTSTRAP, sourceLocation(currentLine), ordinal)
+                    edges += GraphEdge(methodId, JvmNodeId.methodId(handle.owner, handle.name, handle.desc), EdgeKind.CALL)
+                    edges += GraphEdge(methodId, JvmNodeId.classId(handle.owner), EdgeKind.REFERENCE)
+                }
+                handleReferences(nested, ordinal)
+            }
+
+            private fun handleReferences(handles: List<Handle>, ordinal: Int) {
+                handles.forEach { handle ->
                     when (handle.tag) {
                         Opcodes.H_GETFIELD, Opcodes.H_GETSTATIC, Opcodes.H_PUTFIELD, Opcodes.H_PUTSTATIC -> {
                             edges += GraphEdge(
@@ -341,6 +363,7 @@ internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
                         edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
                     }
                 }
+                if (value is Handle || value is ConstantDynamic) constantReferences(emptyList(), listOf(value), callOrdinal++)
             }
 
             override fun visitEnd() {

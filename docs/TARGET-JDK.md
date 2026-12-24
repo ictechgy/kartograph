@@ -24,7 +24,9 @@ of the host feature version. The same selection applies to dependency headers an
 JARs supplied as class roots, so a class body and its hierarchy come from one version.
 Without an explicit SDK the host feature version decides. `META-INF/versions/` inside
 a class directory, or in a JAR whose manifest does not declare `Multi-Release: true`,
-is not read as classes. A class entry that expands beyond 32 MiB fails indexing.
+is not read as classes. Like the JVM, only canonical decimal version directories count:
+`META-INF/versions/017/` is a resource. A class entry that expands beyond 32 MiB fails
+indexing, both in a class root and in a dependency JAR, with or without a cache.
 
 `targetJdkFingerprint` is non-null after a successful explicit indexing operation
 and resets before the next operation. It binds sorted relative JMOD names, every

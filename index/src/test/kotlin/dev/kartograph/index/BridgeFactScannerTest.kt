@@ -1298,6 +1298,58 @@ class BridgeFactScannerTest {
     }
 
     @Test
+    fun `comment openers inside a template do not hide the following bridge code`(@TempDir project: Path) {
+        project.resolve("Plugin.kt").writeText(
+            """
+            class Plugin {
+              val glob = "§{"/*"}"
+              val help = §Q
+                see http://example.com/*
+              §Q
+              fun register(messenger: BinaryMessenger) {
+                val channel = MethodChannel(messenger, "com.example/camera")
+                channel.setMethodCallHandler { call, _ ->
+                  when (call.method) { "hello" -> Unit }
+                }
+                EventChannel(messenger, "com.example/events").setStreamHandler(handler)
+                System.loadLibrary("camera")
+              }
+            }
+            """.trimIndent().replace("§Q", "\"\"\"").replace('§', '$'),
+        )
+        val scanner = BridgeFactScanner(project)
+
+        val methods = scanner.scan()
+        assertEquals(listOf("channel-register" to null, "method-handle" to "hello"), methods.facts.map { it.kind to it.method })
+        assertEquals(listOf(8, 9), methods.facts.map { it.location.line })
+        assertTrue(methods.limitations.any { it.startsWith("unscanned-ffi-interop: 1") }, methods.limitations.toString())
+        assertEquals(listOf("com.example/events"), scanner.scanEvents().facts.map { it.channel }.distinct())
+    }
+
+    @Test
+    fun `code between nested comment ends is not a bridge fact`(@TempDir project: Path) {
+        val body = """
+            /* outer /* inner */
+            val old = MethodChannel(messenger, "com.example/old")
+            old.setMethodCallHandler(handler)
+            fun load() { System.loadLibrary("old") }
+            */
+            val current = MethodChannel(messenger, "com.example/current")
+            current.setMethodCallHandler(handler)
+            """.trimIndent()
+        project.resolve("Plugin.kt").writeText(body)
+
+        val document = BridgeFactScanner(project).scan()
+
+        assertEquals(listOf("com.example/current"), document.facts.map { it.channel })
+        assertTrue(document.limitations.none { it.startsWith("unscanned-ffi-interop:") }, document.limitations.toString())
+        // Java의 블록 주석은 처음 닫는 표시에서 끝나므로 그 뒤는 코드다.
+        project.resolve("Plugin.kt").toFile().delete()
+        project.resolve("Plugin.java").writeText("/* outer /* inner */\nclass Plugin { void load() { System.loadLibrary(\"camera\"); } }\n")
+        assertTrue(BridgeFactScanner(project).scan().limitations.any { it.startsWith("unscanned-ffi-interop: 1") })
+    }
+
+    @Test
     fun `reports Java native methods with generics multiline and default-package JNI names`(@TempDir project: Path) {
         project.resolve("Native.java").writeText(
             """
