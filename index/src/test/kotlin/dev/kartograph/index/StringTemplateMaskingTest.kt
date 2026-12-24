@@ -1,5 +1,6 @@
 package dev.kartograph.index
 
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -64,7 +65,7 @@ class StringTemplateMaskingTest {
         assertMasked("""val a = "§{x /* { /* " */ } */}"; val after = 1""", """val a = "#"; val after = 1""")
         // 문자열 안의 여는 표시는 주석이 아니고, 닫히지 않은 주석은 파일 끝까지다.
         assertMasked("""val a = "/*"; real() /* open /* inner */ fake()""", """val a = "#"; real() #""")
-        for (first in listOf(stripComments(source, templates = false), stripComments(source, nestedComments = false))) {
+        for (first in listOf(stripComments(source, templates = false), stripComments(source, kotlin = false))) {
             assertEquals("fake() */ real()", first.trimStart())
             assertEquals(source.length, first.length)
         }
@@ -78,6 +79,89 @@ class StringTemplateMaskingTest {
         val source = """String a = "§{" + KEY + "}"; int after;""".kotlin()
         assertEquals("""String a = "  " + KEY + " "; int after;""", maskStringContents(source, templates = false))
         assertEquals(source, stripComments(source, templates = false))
+    }
+
+    @Test
+    fun `escaped delimiter does not close a java text block or a groovy string`() {
+        val source = """
+            String doc = §Q
+              escaped \§Q
+              description: "a\
+              b" \\§Q; int after = 1; // done
+            String next = "§{";
+            """.trimIndent().replace("§Q", "\"\"\"").kotlin()
+        for (templates in listOf(false, true)) {
+            val input = if (templates) source.replace("\${", "{") else source
+            val code = stripComments(input, templates, kotlin = false)
+            assertEquals(input.replace("// done", "       "), code)
+            val masked = maskStringContents(code, templates, kotlin = false)
+            assertEquals(listOf("String doc =", "", "", " ".repeat(10) + "; int after = 1;"), masked.lines().take(4).map(String::trimEnd))
+            assertTrue(masked.lines().last().startsWith("String next = \""), masked)
+            assertSameLines(input, masked)
+        }
+        // Kotlin raw string에는 이스케이프가 없어 `\` 바로 뒤의 구분자도 문자열을 닫는다.
+        val raw = "val path = §QC:\\§Q; val after = 1".replace("§Q", "\"\"\"")
+        assertEquals("val path = " + " ".repeat(9) + "; val after = 1", maskStringContents(stripComments(raw)))
+    }
+
+    @Test
+    fun `groovy template text blocks share the escape rule`() {
+        val source = "def a = \"§{§Qx \\§Q }§Q}\"; def after = 1".replace("§Q", "\"\"\"").kotlin()
+        val masked = maskStringContents(stripComments(source, kotlin = false), kotlin = false)
+        assertTrue(Regex("def a = \" +\"; def after = 1").matches(masked), masked)
+        // `\§{`는 템플릿을 열지 않는다.
+        val escaped = "def a = §Q\\§{ §Q; def after = 1".replace("§Q", "\"\"\"").kotlin()
+        assertEquals("def a = " + " ".repeat(10) + "; def after = 1", maskStringContents(stripComments(escaped, kotlin = false), kotlin = false))
+    }
+
+    @Test
+    fun `line breaks survive every string and comment state`() {
+        for (source in listOf(
+            "val a = \"editing\\\nstill\"; val after = 1", "val a = \"editing\\\r\nstill\"; val after = 1", "val a = '\\\n'; val after = 1",
+            "val a = \"\"\"x\\\ny\"\"\"; val after = 1", "val a = \"\"\"x\r\ny\"\"\"; val after = 1", "/* a\r\nb */ val after = 1", "// a\r\nval after = 1",
+        )) eachLanguage(source) { code, masked ->
+            assertSameLines(source, code)
+            assertSameLines(source, masked)
+            assertTrue(masked.endsWith("val after = 1"), masked)
+        }
+        assertSameLines("val a = \"§{f(\"x\\\ny\")}\"".kotlin(), maskStringContents("val a = \"§{f(\"x\\\ny\")}\"".kotlin()))
+    }
+
+    @Test
+    fun `line strings end where the line ends`() {
+        val source = "val a = \"it's\\\nval b = '\\\n'x' // \"\nval c = \"\"\"raw\nit's\"\"\"; val after = 1"
+        for (kotlin in listOf(true, false)) {
+            val code = stripComments(source, templates = kotlin, lineStrings = true)
+            val masked = maskStringContents(code, templates = kotlin, lineStrings = true)
+            assertEquals(listOf("val a = \"     ", "val b = ' ", "' '     ", "val c =       ", "       ; val after = 1"), masked.split('\n'))
+        }
+    }
+
+    @Test
+    fun `views keep length and line breaks of any source`() {
+        // 온전하지 않은 편집 중 소스도 줄 단위 스캐너가 같은 줄 번호로 읽는다. 난수 씨앗을 고정해 실패를 재현할 수 있다.
+        val random = Random(63)
+        val pieces = listOf("\"", "\"\"\"", "'", "\\", "\n", "\r\n", "\r", "\${", "{", "}", "`", "/*", "*/", "//", "$", "a", " ")
+        repeat(20_000) {
+            val source = List(random.nextInt(1, 14)) { pieces[random.nextInt(pieces.size)] }.joinToString("")
+            for (lineStrings in listOf(false, true)) eachLanguage(source, lineStrings) { code, masked ->
+                assertSameLines(source, code)
+                assertSameLines(source, masked)
+            }
+        }
+    }
+
+    /** Kotlin, Java·SQL, Groovy 순서로 두 뷰를 만든다. */
+    private fun eachLanguage(source: String, lineStrings: Boolean = false, check: (code: String, masked: String) -> Unit) {
+        for ((templates, kotlin) in listOf(true to true, false to false, true to false)) {
+            val code = stripComments(source, templates, kotlin, lineStrings)
+            check(code, maskStringContents(code, templates, kotlin, lineStrings))
+        }
+    }
+
+    private fun assertSameLines(source: String, view: String) {
+        assertEquals(source.length, view.length, source)
+        assertEquals(source.map { if (it == '\n' || it == '\r') it else ' ' }, view.map { if (it == '\n' || it == '\r') it else ' ' }, source)
     }
 
     /** `§`는 `$`다. 기대값의 `#`는 그 자리의 가린 구간 전체이며 원문과 길이·줄 위치가 같아야 한다. */

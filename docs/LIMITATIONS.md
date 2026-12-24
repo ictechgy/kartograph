@@ -371,7 +371,8 @@ callee, 쓰이지 않는 `@Component` 같은 owner도 보고하지 않는다. `d
 그 class가 값을 실제로 가져갔는지는 알 수 없어, 읽는 곳이 없는 중첩 class도 바깥 class가 도달하면 함께 보존된다. 범위를 class 파일에서
 확정하지 못하면 다른 상수처럼 늘 보존한다. `serialVersionUID`도 이름이 아니라 가시성으로 가른다. `private`이면 위 규칙을 따르고, `public`·
 `protected`·package 접근이면 다른 class가 값으로 읽어도 흔적이 없으므로 owner를 늘 보존한다.
-launcher 진입점은 `public static void main(String[])`와 compiler가 그 연결 메서드를 만든 Kotlin `main`만 root다. 다른 서명의 `main`은
+launcher 진입점은 `public static void main(String[])`(compiler가 만든 synthetic 메서드 포함)와, 그 연결 메서드나 compiler가 만든 suspend
+어댑터가 부르는 Kotlin `main` 본문만 root다. 한 파일에 둘 이상의 `main`이 있으면 연결 메서드가 고르지 않은 것과 다른 서명의 `main`은
 보고에서 빼되 root가 아니다. Java 25의 instance `main`·무인자 `main`은 launcher가 시작하더라도 인식하지 않으므로 keep rule로 보존한다.
 개별 판정은 `dead --explain`의 `DEPENDENCY_INJECTION`·`SERIALIZATION`·`RUNTIME_ENTRY_POINT`·`INLINE_CONSTANT` 근거로
 확인한다.

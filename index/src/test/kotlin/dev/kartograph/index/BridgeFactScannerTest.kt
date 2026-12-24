@@ -1327,6 +1327,67 @@ class BridgeFactScannerTest {
     }
 
     @Test
+    fun `escaped delimiter in a java text block keeps the following lines in place`(@TempDir project: Path) {
+        project.resolve("Test.java").writeText(
+            """
+            class Test {
+              static String doc = §Q
+                multiline example with an escaped delimiter \§Q
+                description: "a\
+                b"
+                §Q;
+              void load() { System.loadLibrary("demo"); }
+            }
+            """.trimIndent().replace("§Q", "\"\"\""),
+        )
+        project.resolve("Plugin.kt").writeText(
+            "val channel = MethodChannel(messenger, \"com.example/camera\")\nchannel.setMethodCallHandler(handler)\n",
+        )
+
+        val document = BridgeFactScanner(project).scan()
+
+        assertEquals(listOf(Triple("com.example/camera", "Plugin.kt", 2)), document.facts.map { Triple(it.channel, it.location.path, it.location.line) })
+        assertTrue(document.limitations.any { it.startsWith("unscanned-ffi-interop: 1") }, document.limitations.toString())
+        // 텍스트 블록 안의 JNI 표식은 코드가 아니다.
+        project.resolve("Test.java").writeText("class Test {\n  String doc = \"\"\"\n    \\\"\"\" System.loadLibrary(\"demo\");\n    \"\"\";\n}\n")
+        assertTrue(BridgeFactScanner(project).scan().limitations.none { it.startsWith("unscanned-ffi-interop:") })
+    }
+
+    @Test
+    fun `string ending in a backslash keeps the lines of the file being edited`(@TempDir project: Path) {
+        val source = """
+            class Plugin(messenger: BinaryMessenger) {
+              val draft = "editing\
+                still"
+              val channel = MethodChannel(messenger, "com.example/camera")
+              fun register() {
+                channel.setMethodCallHandler { call, _ -> when (call.method) { "hello" -> Unit } }
+              }
+            }
+            """.trimIndent()
+        for (text in listOf(source, source.replace("\n", "\r\n"))) {
+            project.resolve("Plugin.kt").writeText(text)
+            val facts = BridgeFactScanner(project).scan().facts
+            assertEquals(listOf("channel-register" to 6, "method-handle" to 6), facts.map { it.kind to it.location.line })
+        }
+    }
+
+    @Test
+    fun `unclosed string hides only its own line`(@TempDir project: Path) {
+        // 편집하다 만 문자열이다. 다음 줄부터는 다시 코드라 뒤의 사실을 잃지 않는다.
+        for (draft in listOf("\"editing\\", "\"editing", "\"\${name(\"editing", "'\\", "'")) {
+            project.resolve("Plugin.kt").writeText("val draft = $draft\nval channel = MethodChannel(messenger, \"camera\")\n" +
+                "channel.setMethodCallHandler(handler)\n")
+            project.resolve("Native.java").writeText("class Native {\n  String draft = $draft\n  void load() { System.loadLibrary(\"demo\"); }\n}\n")
+
+            val document = BridgeFactScanner(project).scan()
+
+            assertEquals(listOf("camera" to 3), document.facts.map { it.channel to it.location.line }, draft)
+            assertTrue(document.limitations.any { it.startsWith("unscanned-ffi-interop: 1") }, "$draft ${document.limitations}")
+        }
+    }
+
+    @Test
     fun `code between nested comment ends is not a bridge fact`(@TempDir project: Path) {
         val body = """
             /* outer /* inner */

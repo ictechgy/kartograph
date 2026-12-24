@@ -97,8 +97,8 @@ internal class BuildConfigFields(private val projectRoot: Path) {
         // 깨진 UTF-8도 예외 없이 읽는다(대체 문자) — 빌드 파일 하나 때문에 스캔 전체가 실패하지 않게 한다.
         // Groovy(`build.gradle`)의 블록 주석은 Kotlin과 달리 중첩되지 않는다.
         val kotlin = file.fileName.toString().endsWith(".kts")
-        val content = stripComments(String(Files.readAllBytes(real), Charsets.UTF_8), nestedComments = kotlin)
-        return BuildFile(content, maskStringContents(content, nestedComments = kotlin))
+        val content = stripComments(String(Files.readAllBytes(real), Charsets.UTF_8), kotlin = kotlin)
+        return BuildFile(content, maskStringContents(content, kotlin = kotlin))
     }
 
     private companion object {

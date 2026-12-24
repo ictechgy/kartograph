@@ -330,7 +330,7 @@ internal class SpringProjectConfig(
         internal fun withoutComments(fileName: String, text: String): String = when {
             fileName.endsWith(".xml") -> XML_COMMENT.replace(text, "")
             fileName.endsWith(".toml") || fileName.endsWith(".properties") -> HASH_COMMENT.replace(text, "")
-            else -> stripComments(text, nestedComments = fileName.endsWith(".kts"))
+            else -> stripComments(text, kotlin = fileName.endsWith(".kts"))
         }
 
         private val XML_COMMENT = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)

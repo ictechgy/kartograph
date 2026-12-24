@@ -650,6 +650,30 @@ class KartographCliTest {
     }
 
     @Test
+    fun `bridges survive an escaped delimiter in a java text block`(@TempDir root: Path) {
+        root.resolve("Test.java").writeText(
+            """
+            class Test {
+              static String doc = §Q
+                multiline example with an escaped delimiter \§Q
+                description: "a\
+                b"
+                §Q;
+              void load() { System.loadLibrary("demo"); }
+            }
+            """.trimIndent().replace("§Q", "\"\"\""),
+        )
+        root.resolve("Plugin.kt").writeText("val channel = MethodChannel(messenger, \"camera\")\nchannel.setMethodCallHandler(handler)\n")
+
+        val flutter = execute("bridges", "--project", root.toString(), "--target", "flutter")
+
+        assertEquals(ExitStatus.SUCCESS.code, flutter.status)
+        assertContains(flutter.output, "\"channel\": \"camera\"")
+        assertContains(flutter.output, "\"line\": 2")
+        assertContains(flutter.output, "unscanned-ffi-interop: 1")
+    }
+
+    @Test
     fun `bridges validates target against the selected event transport`(@TempDir root: Path) {
         for (options in listOf(
             arrayOf("--target", "unknown"),

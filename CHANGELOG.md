@@ -116,9 +116,11 @@
   없다([LIMITATIONS](docs/LIMITATIONS.md)).
 - JVM launcher가 시작하는 `main`(Java `public static void main(String[])`, Kotlin `fun main`의 `main(String[])`·`main()`)을
   `RUNTIME_ENTRY_POINT` root로 보존한다. 전에는 `main`을 보고에서 빼기만 하고 root로 삼지 않아, `main`에서만 쓰는 class가 모두
-  `unreachable`로 보고됐다. root는 launcher가 실제로 부르는 서명만이다. Kotlin의 무인자·`suspend` `main`은 compiler가 같은 facade에 만든
-  `main(String[])`이 부를 때만 인정한다. `public static int main(int)`처럼 이름만 같은 메서드는 전처럼 보고하지 않지만 root가 아니므로
-  그 메서드에서만 쓰는 class는 보고한다.
+  `unreachable`로 보고됐다. root는 launcher가 실제로 부르는 `public static void main(String[])`이고, compiler가 만든 synthetic
+  메서드(`private fun main()`의 연결 메서드)와 `@JvmSynthetic fun main(args)`도 포함한다. Kotlin의 무인자·`suspend` 본문은 그 연결
+  메서드가 직접 부르거나 compiler가 만든 suspend 어댑터가 부를 때만 함께 인정하므로, 한 파일에 `fun main()`과
+  `suspend fun main(args)`가 있으면 실행되지 않는 `main()`은 root가 아니다. `public static int main(int)`처럼 이름만 같은 메서드는
+  전처럼 보고하지 않지만 root가 아니므로 그 메서드에서만 쓰는 class는 보고한다.
 - `dead --since`가 source 경로를 찾은 뒤에 변경 파일을 거른다. class 파일은 basename만 남기므로 전에는 같은 이름의 다른 파일이
   바뀌어도 finding을 보고했다. baseline 지문은 그대로다.
 - snapshot(CLI·Gradle)이 입력을 찾을 때 읽은 keep rule이 아니라 지문이 검증하는 구간 안에서 다시 읽은 keep rule로 그래프를
@@ -134,7 +136,8 @@
   우연히 보존되던 Data Binding의 `DataBinderMapper` 구현은 `RUNTIME_ENTRY_POINT`로 직접 보존한다.
 - `invokedynamic`의 descriptor와 bootstrap 인자(class·method type·동적 상수)에만 나오는 class로 `REFERENCE` 간선을 잇는다. lambda로만
   만드는 functional interface가 `unreachable`로 보고되던 문제다. 동적 상수(`CONSTANT_Dynamic`)를 만드는 부트스트랩 메서드와 그 인자에
-  중첩된 method handle, `ldc`로 읽는 동적 상수·method handle은 호출로도 잇는다. 전에는 JVM이 실제로 부르는 그 메서드의 class가
+  중첩된 method handle, `ldc`로 읽는 동적 상수·method handle은 호출로도 잇고, 상수로 넘기는 모든 method handle의 signature에 나오는
+  타입도 참조로 잇는다. 전에는 JVM이 실제로 부르는 그 메서드의 class와 외부 메서드의 signature에만 나오는 class가
   `unreachable`로 보고됐다. graph·snapshot·query와 `cycles`·`rules`·`metrics`가 읽는 의존 간선이
   늘어난다.
 - `impact --git-base`가 index·base tree 목록을 흘려 읽어, 추적 파일이 많아 목록이 4 MiB를 넘는 저장소에서도 동작한다. 변경 경로 출력이
@@ -149,8 +152,9 @@
   snapshot 크기 오류가 `--snapshot-max-mib`의 실제 최댓값(1024)을 알린다.
 - 소스 스캐너가 Kotlin 문자열 템플릿 안의 따옴표를 바깥 문자열의 끝으로 읽지 않는다. `"${x.replace("\"", "")}"`처럼 템플릿 안에
   문자열이 있으면 가림이 파일 끝까지 뒤집혀 뒤 선언·호출을 놓치거나 문자열 안의 글자를 코드로 읽었다. Kotlin의 중첩 블록 주석은
-  짝이 맞는 끝까지 주석으로 읽는다(Java와 Groovy 빌드 파일은 중첩되지 않는다). `bridges`는 줄마다 따로 주석을 지우지 않아
-  `"${"/*"}"`나 raw string 안의 `/*` 뒤에 오는 채널·핸들러·JNI 사실을 놓치지 않는다.
+  짝이 맞는 끝까지 주석으로 읽는다(Java와 Groovy 빌드 파일은 중첩되지 않는다). Java 텍스트 블록과 Groovy 문자열 안의 `\"""`는
+  블록의 끝으로 읽지 않고, 문자열 안에서 `\` 뒤에 오는 줄바꿈도 지우지 않아 뒤의 줄 번호가 어긋나지 않는다. `bridges`는 줄마다 따로
+  주석을 지우지 않아 `"${"/*"}"`나 raw string 안의 `/*` 뒤에 오는 채널·핸들러·JNI 사실을 놓치지 않는다.
 
 ### Added
 

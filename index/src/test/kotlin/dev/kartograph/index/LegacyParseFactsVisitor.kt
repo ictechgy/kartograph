@@ -290,7 +290,7 @@ internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
                     }
                 }
                 val bootstraps = opened.map(ConstantDynamic::getBootstrapMethod).distinct()
-                descriptors += (bootstraps + nested).map(Handle::getDesc)
+                descriptors += (bootstraps + arguments.filterIsInstance<Handle>() + nested).map(Handle::getDesc)
                 (descriptors.flatMap(::legacyParseDescriptorClassNames).distinct() - internalName).forEach { target ->
                     edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE)
                 }

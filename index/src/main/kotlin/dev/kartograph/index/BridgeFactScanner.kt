@@ -129,8 +129,8 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         // 주석을 지운 뷰와 문자열까지 가린 뷰는 파일 전체에서 한 번만 만들고, 줄 단위로 읽는 아래 단계도 이 두 뷰를 잘라 쓴다.
         // 줄마다 따로 지우면 앞줄에서 연 raw string·주석과 템플릿 안의 문자열을 몰라 뒤 코드를 주석으로 지운다.
         val sourceLines = ProjectTraversal.readSourceLines(projectRoot, path)
-        val sourceCode = stripComments(sourceLines.joinToString("\n"), templates = !isJava)
-        val maskedSourceCode = maskStringContents(sourceCode, templates = !isJava)
+        val sourceCode = stripComments(sourceLines.joinToString("\n"), templates = !isJava, lineStrings = true)
+        val maskedSourceCode = maskStringContents(sourceCode, templates = !isJava, lineStrings = true)
         val codeLines = sourceCode.split('\n')
         val maskedLines = maskedSourceCode.split('\n')
         val guardedAssignments = mutableSetOf<Int>()

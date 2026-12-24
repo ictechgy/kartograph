@@ -64,8 +64,7 @@ class RetentionRootsTest {
         """)
         val result = analyze(graph)
 
-        assertEquals(listOf("method:App#main([Ljava/lang/String;)V"), graph.nodes.keys
-            .filter { id -> result.retentionEvidenceFor(id).any { it.reason == RetentionReason.RUNTIME_ENTRY_POINT } }.map { it.value })
+        assertEquals(setOf("method:App#main([Ljava/lang/String;)V"), entryPoints(graph, result))
         // overload 자체는 이름만 보고 보고에서 빼지만, 그 메서드가 부르는 class까지 숨기지는 않는다.
         assertEquals(setOf("class:OnlyFromNoArgument", "class:OnlyFromOrdinaryMethod", "class:OnlyFromReturning",
             "class:OnlyFromTwoArguments", "class:Returning"), dead(graph, result))
@@ -74,7 +73,8 @@ class RetentionRootsTest {
     @Test
     fun `kotlin suspend main keeps the classes it starts`(@TempDir root: Path) {
         val launcher = "$PACKAGE/suspended/SuspendMainKt"
-        val graph = kotlinFixture(root, "suspended/SuspendMainKt", "suspended/StartedFromSuspendMain", "suspended/OnlyFromOverload")
+        val graph = kotlinFixture(root, "suspended/SuspendMainKt", "suspended/SuspendMainKt\$main\$2",
+            "suspended/StartedFromSuspendMain", "suspended/OnlyFromOverload")
         val result = analyze(graph)
 
         val main = JvmNodeId.methodId(launcher, "main", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;")
@@ -91,6 +91,39 @@ class RetentionRootsTest {
         assertEquals(listOf(RetentionReason.RUNTIME_ENTRY_POINT), result.retentionEvidenceFor(main).map { it.reason })
         assertEquals(setOf("class:$PACKAGE/OnlyFromUnusedFunction", "method:$PACKAGE/LauncherMainKt#neverCalledFromMain()V"),
             dead(graph, result))
+    }
+
+    @Test
+    fun `kotlin mains started by a synthetic launcher keep their classes`(@TempDir root: Path) {
+        // 본문이 private이거나(연결 메서드가 직접 부른다) launcher가 부르는 메서드 자체가 synthetic이다.
+        val launcher = "main([Ljava/lang/String;)V"
+        val suspended = "main(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;"
+        for ((name, expected) in listOf(
+            listOf("privatemain/PrivateMainKt", "privatemain/StartedFromPrivateMain") to setOf(launcher, "main()V"),
+            listOf("syntheticmain/SyntheticMainKt", "syntheticmain/StartedFromSyntheticMain") to setOf(launcher),
+            listOf("privatesuspended/PrivateSuspendMainKt", "privatesuspended/PrivateSuspendMainKt\$main\$2",
+                "privatesuspended/StartedFromPrivateSuspendMain") to setOf(launcher, suspended),
+        )) {
+            val graph = kotlinFixture(root.resolve(name.first().substringBefore('/')), *name.toTypedArray())
+            val result = analyze(graph)
+
+            assertEquals(emptySet(), dead(graph, result), name.first())
+            assertEquals(expected.mapTo(sortedSetOf()) { "method:$PACKAGE/${name.first()}#$it" }, entryPoints(graph, result))
+        }
+    }
+
+    @Test
+    fun `kotlin launcher starts only one of two mains in a file`(@TempDir root: Path) {
+        val graph = kotlinFixture(root, "mixedmain/MixedMainKt", "mixedmain/MixedMainKt\$main\$2",
+            "mixedmain/OnlyFromUnselectedMain", "mixedmain/StartedFromSelectedMain")
+        val result = analyze(graph)
+
+        val facade = "method:$PACKAGE/mixedmain/MixedMainKt#main"
+        assertEquals(setOf("$facade([Ljava/lang/String;)V", "$facade([Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;"),
+            entryPoints(graph, result))
+        // 이름만 보고 보고에서 뺀 `main()`도 실행되지 않으므로 그 메서드에서만 쓰는 class는 보고한다.
+        assertFalse(NodeId("$facade()V") in result.reachableNodeIds)
+        assertEquals(setOf("class:$PACKAGE/mixedmain/OnlyFromUnselectedMain"), dead(graph, result))
     }
 
     @Test
@@ -239,6 +272,9 @@ class RetentionRootsTest {
 
     private fun analyze(graph: CodeGraph, vararg kept: String): ReachabilityResult = ReachabilityAnalyzer.analyze(graph,
         DefaultRetention.find(graph, kept.map { RetentionEvidence(NodeId(it), RetentionReason.KEEP_RULE, null) }, emptyList()))
+
+    private fun entryPoints(graph: CodeGraph, result: ReachabilityResult): Set<String> = graph.nodes.keys
+        .filter { id -> result.retentionEvidenceFor(id).any { it.reason == RetentionReason.RUNTIME_ENTRY_POINT } }.mapTo(sortedSetOf()) { it.value }
 
     private fun dead(graph: CodeGraph, result: ReachabilityResult): Set<String> =
         DeadFindings.collect(graph, result).mapTo(sortedSetOf()) { it.nodeId.value }

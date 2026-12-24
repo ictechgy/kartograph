@@ -738,14 +738,15 @@ internal class FactsVisitor : ClassVisitor(Opcodes.ASM9) {
 
             /**
              * [arguments]를 해석할 때 쓰이는 타입과 메서드를 이 명령의 참조로 잇는다. [types]에는 명령 자체의 타입을 미리 담는다.
-             * 동적 상수의 부트스트랩과 그 안쪽 handle은 이 명령에만 남으므로 descriptor의 타입도 함께 잇는다.
+             * JVM은 method handle을 해석할 때 descriptor의 타입까지 읽는다. 호출은 직접 인자와 안쪽 handle을 나눠 한 번씩만 세지만,
+             * 타입은 부트스트랩과 모든 handle에서 모은다. 외부 class의 메서드라면 그 타입은 이 명령에만 남는다.
              */
             private fun addConstants(arguments: List<Any?>, types: MutableSet<String>, ordinal: Int) {
                 val constants = ConstantReferences(arguments)
                 val direct = arguments.filterIsInstance<Handle>()
                 val nested = constants.handles - direct.toSet()
                 constants.descriptors.forEach { addDescriptorClassNames(it, types) }
-                (constants.bootstraps + nested).forEach { addDescriptorClassNames(it.desc, types) }
+                (constants.bootstraps + constants.handles).forEach { addDescriptorClassNames(it.desc, types) }
                 types.remove(internalName)
                 types.forEach { target -> edges += GraphEdge(methodId, JvmNodeId.classId(target), EdgeKind.REFERENCE) }
                 direct.forEach { handle -> addHandle(handle, ordinal) }

@@ -6,12 +6,14 @@ import dev.kartograph.analysis.ReachabilityAnalyzer
 import dev.kartograph.core.EdgeKind
 import dev.kartograph.core.GraphEdge
 import dev.kartograph.core.NodeId
+import java.lang.reflect.InvocationTargetException
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.tools.ToolProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.io.TempDir
 import org.objectweb.asm.ClassReader
@@ -136,6 +138,74 @@ class InvokeDynamicTypeReferenceTest {
     }
 
     @Test
+    fun `types of an external method handle stay reachable however the handle is passed`(@TempDir root: Path) {
+        // Helper는 dependency라 그 signature의 Payload는 App의 handle에만 나온다. 받는 쪽은 Object로만 다룬다.
+        val payload = "package demo; public class Payload { }"
+        val classes = compileJava(root.resolve("app"), "Payload" to payload, "Unused" to "package demo; class Unused { }")
+        val library = compileJava(root.resolve("library"), "Helper" to """
+            package demo;
+            import java.lang.invoke.*;
+            public class Helper {
+                public static Object receive(Payload value) { return "received"; }
+                public static CallSite link(MethodHandles.Lookup lookup, String name, MethodType type, Object first, Object second) {
+                    return new ConstantCallSite(MethodHandles.constant(Object.class, String.valueOf(first != null && second != null)));
+                }
+                public static Object same(MethodHandles.Lookup lookup, String name, Class<?> type, Object value) { return value; }
+            }
+        """, "Payload" to payload)
+        Files.delete(library.resolve("demo/Payload.class"))
+        val receive = handle("demo/Helper", "receive", "(Ldemo/Payload;)Ljava/lang/Object;")
+        val other = Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Object", "toString", "()Ljava/lang/String;", false)
+        val constant = ConstantDynamic("same", "Ljava/lang/Object;",
+            handle("demo/Helper", "same", "(${LOOKUP_ARGUMENTS}Ljava/lang/Object;)Ljava/lang/Object;"), receive)
+        val link = handle("demo/Helper", "link", "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;" +
+            "Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+        val passed = mapOf<String, MethodVisitor.() -> Unit>(
+            "constant and direct" to { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link, constant, receive) },
+            "direct twice" to { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link, receive, receive) },
+            "constant only" to { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link, constant, other) },
+            "loaded handle" to { visitLdcInsn(receive) },
+            "loaded constant" to { visitLdcInsn(constant) },
+        )
+        for ((name, instruction) in passed) {
+            val app = ClassWriter(0).apply {
+                visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/App", null, "java/lang/Object", null)
+                constantMethod("run", instruction)
+                visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "main", "([Ljava/lang/String;)V", null, null).apply {
+                    visitCode(); visitMethodInsn(Opcodes.INVOKESTATIC, "demo/App", "run", "()Ljava/lang/Object;", false)
+                    visitInsn(Opcodes.POP); visitInsn(Opcodes.RETURN); visitMaxs(1, 1); visitEnd()
+                }
+                visitEnd()
+            }.toByteArray()
+            Files.write(classes.resolve("demo/App.class"), app)
+
+            val graph = ClassFileIndexer().indexWithObservations(listOf(classes), listOf(library)).graph
+            val result = ReachabilityAnalyzer.analyze(graph, DefaultRetention.find(graph, emptyList(), emptyList()))
+            assertEquals(setOf("class:demo/Unused"), DeadFindings.collect(graph, result).mapTo(mutableSetOf()) { it.nodeId.value }, name)
+
+            // Payload를 지우면 JVM이 handle을 해석하다 실패한다.
+            runApp(classes, library)
+            val stripped = Files.createDirectories(root.resolve("stripped/demo")).also { Files.write(it.resolve("App.class"), app) }.parent
+            val failure = assertFailsWith<InvocationTargetException>(name) { runApp(stripped, library) }
+            assertTrue(generateSequence(failure as Throwable) { it.cause }.any { "demo/Payload" in it.message.orEmpty() }, "$name: ${failure.cause}")
+        }
+    }
+
+    @Test
+    fun `handle shared by a dynamic constant and an argument is one call with its types`() {
+        val shared = handle("demo/Shared", "shared", "(Ldemo/SharedArgument;)Ldemo/SharedResult;")
+        val constant = ConstantDynamic("value", "Ldemo/Value;", handle("demo/Bootstrap", "value", "(Ldemo/BootstrapArgument;)Ldemo/Value;"), shared)
+        val facts = facts {
+            visitInvokeDynamicInsn("make", "()V", handle("demo/Link", "link", "()V"), constant, shared)
+            visitLdcInsn(Handle(Opcodes.H_GETSTATIC, "demo/Holder", "field", "Ldemo/FieldType;", false))
+        }
+
+        assertEquals(listOf("BOOTSTRAP Link", "STATIC Shared", "BOOTSTRAP Bootstrap"), facts.calls.map { "${it.kind} ${it.owner.removePrefix("demo/")}" })
+        assertEquals(setOf("Bootstrap", "BootstrapArgument", "Caller", "FieldType", "Holder", "Link", "Shared", "SharedArgument", "SharedResult", "Value"),
+            facts.edges.references("method:demo/Caller#run()V").mapTo(mutableSetOf()) { it.removePrefix("demo/") })
+    }
+
+    @Test
     fun `dynamic constant calls share the ordinal of the instruction that resolves them`() {
         val nested = handle("demo/Nested", "nested", "(Ldemo/NestedArgument;)V")
         val inner = ConstantDynamic("inner", "Ldemo/Inner;", handle("demo/InnerBootstrap", "inner", "()Ldemo/Inner;"), nested)
@@ -195,6 +265,16 @@ class InvokeDynamicTypeReferenceTest {
         assertEquals(setOf("demo/Caller", "demo/Leaf", "demo/LeafBootstrap", "demo/Level", "demo/LevelBootstrap", "demo/Literal"),
             facts.edges.references("method:demo/Caller#run()V"))
     }
+
+    private fun compileJava(directory: Path, vararg sources: Pair<String, String>): Path {
+        val files = sources.map { (name, text) -> Files.createDirectories(directory).resolve("$name.java").also { Files.writeString(it, text) }.toString() }
+        val classes = Files.createDirectories(directory.resolve("classes"))
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", classes.toString(), *files.toTypedArray()))
+        return classes
+    }
+
+    private fun runApp(vararg roots: Path): Any? = URLClassLoader(roots.map { it.toUri().toURL() }.toTypedArray(), null)
+        .use { loader -> loader.loadClass("demo.App").getMethod("run").invoke(null) }
 
     private fun handle(owner: String, name: String, descriptor: String) = Handle(Opcodes.H_INVOKESTATIC, owner, name, descriptor, false)
 
