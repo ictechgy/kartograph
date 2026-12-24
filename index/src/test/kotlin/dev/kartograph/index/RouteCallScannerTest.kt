@@ -758,9 +758,8 @@ class RouteCallScannerTest {
         )
     }
 
-    @Test
-    fun `an invoke that is not visible, not for the type or only called does not make a value callable`() {
-        val wrappers = shadowingWrappers()
+    /** 보이지 않거나, 타입이 다르거나, 부르기만 한 `invoke`의 표본이다. [wrapperImports]는 `Feature.kt`가 래퍼를 가져오는 import다. */
+    private fun writeInvokeVisibilitySample(wrapperImports: String) {
         write(
             "src/main/kotlin/dev/example/different/Ticket.kt",
             """
@@ -785,8 +784,7 @@ class RouteCallScannerTest {
             "src/main/kotlin/dev/example/feature/Feature.kt",
             """
             package dev.example.feature
-            import dev.example.net.Endpoint
-            import dev.example.net.call
+            $wrapperImports
             import dev.example.shared.Marker
             import dev.example.shared.Ops.invoke
             import dev.example.shared.Token
@@ -805,8 +803,8 @@ class RouteCallScannerTest {
             class Derived : Base() { override fun invoke(path: String) = path }
             class UseCaseUse(val call: UseCase) { fun use() = call("/shadowed-operator") }
             class DerivedUse(val call: Derived) { fun use() = call("/shadowed-override") }
-            class MarkerUse(val call: Marker) { fun use() = call("/shadowed-imported-extension") }
-            class TokenUse(val call: Token) { fun use() = call("/shadowed-imported-object-extension") }
+            class MarkerUse(val call: Marker) { fun use() = call("/imported-extension") }
+            class TokenUse(val call: Token) { fun use() = call("/imported-object-extension") }
             """,
         )
         write(
@@ -820,15 +818,473 @@ class RouteCallScannerTest {
             class TokenUse(val call: Token) { fun use() = call("/real-unimported-object-extension") }
             """,
         )
+    }
+
+    @Test
+    fun `an invoke that is not visible, not for the type or only called does not make a value callable`() {
+        val wrappers = shadowingWrappers()
+        writeInvokeVisibilitySample("import dev.example.net.Endpoint\n            import dev.example.net.call")
         val document = scan(wrappers)
 
         // 다른 파일의 `private` 확장 함수, import하지 않은 다른 패키지의 확장 함수, 수신 타입이 다른 확장 함수, 메서드 몸체의
-        // `fn.invoke()` 호출, `operator`가 없는 `invoke`는 값을 부를 수 있게 하지 않는다.
+        // `fn.invoke()` 호출, `operator`가 없는 `invoke`는 값을 부를 수 있게 하지 않는다. 이름을 적어 import한 래퍼는 import한 확장
+        // `invoke`보다 먼저다 — 같은 자리(명시 import)에서는 함수가 값의 `invoke`를 이긴다. 컴파일한 두 호출은 `HttpKt.call`이다.
+        assertEquals(
+            listOf(
+                "/imported-extension", "/imported-object-extension",
+                "/real-callback", "/real-constructor", "/real-noncallable", "/real-not-operator", "/real-parameter",
+                "/real-unimported-extension", "/real-unimported-object-extension",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an explicitly imported extension invoke takes the call from a star-imported wrapper`() {
+        val wrappers = shadowingWrappers()
+        writeInvokeVisibilitySample("import dev.example.net.*")
+        val document = scan(wrappers)
+
+        // `*` import는 명시 import보다 멀다. 같은 표본에서 래퍼만 `*`로 가져오면 `call(…)`은 `MarkerKt.invoke`와 `Ops.invoke`다.
         assertEquals(
             listOf(
                 "/real-callback", "/real-constructor", "/real-noncallable", "/real-not-operator", "/real-parameter",
                 "/real-unimported-extension", "/real-unimported-object-extension",
             ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an extension invoke takes the call only from a nearer scope than the wrapper`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/shared/Marker.kt",
+            """
+            package dev.example.shared
+            class Marker
+            operator fun Marker.invoke(path: String) = path
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/explicit/Explicit.kt",
+            """
+            package dev.example.explicit
+            import dev.example.net.call
+            operator fun String.invoke(path: String) = this + path
+            class Member(val call: String) { fun use() = call("/real-explicit-over-package-extension") }
+            fun local() {
+                val call = "text"
+                call("/real-explicit-over-package-extension-local")
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/star/Star.kt",
+            """
+            package dev.example.star
+            import dev.example.net.*
+            operator fun String.invoke(path: String) = this + path
+            class Member(val call: String) { fun use() = call("/shadowed-package-extension-over-star") }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/both/Both.kt",
+            """
+            package dev.example.both
+            import dev.example.net.*
+            import dev.example.shared.*
+            class Member(val call: Marker) { fun use() = call("/real-star-tie") }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/net/Inside.kt",
+            """
+            package dev.example.net
+            import dev.example.shared.Marker
+            import dev.example.shared.invoke
+            operator fun Int.invoke(path: String) = path
+            class Imported(val call: Marker) { fun use() = call("/shadowed-explicit-extension-over-package") }
+            class SamePackage(val call: Int) { fun use() = call("/real-package-tie") }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // Kotlin은 명시 import, 같은 패키지, `*` import 순으로 후보를 찾고 같은 자리에서는 함수가 값의 `invoke`를 이긴다. 확장
+        // `invoke`는 래퍼보다 가까운 자리에서 보일 때만 호출을 가져간다(컴파일한 호출 대상과 맞춘 기대값이다).
+        assertEquals(
+            listOf(
+                "/real-explicit-over-package-extension", "/real-explicit-over-package-extension-local", "/real-package-tie", "/real-star-tie",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a member extension invoke is visible only where its owner is an implicit receiver`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class WithCompanion {
+                companion object {
+                    operator fun String.invoke(path: String) = this + path
+                }
+                val call: String = "test"
+                fun use() = call("/shadowed-companion-typed")
+                fun useLocal(): String {
+                    val call = "other"
+                    return call("/shadowed-companion-local")
+                }
+                class Nested {
+                    fun use(call: String) = call("/shadowed-companion-from-nested")
+                }
+            }
+            class Separate {
+                val call = "test"
+                fun use() = call("/real-other-class-companion")
+            }
+            class WithNestedObject {
+                object Nested {
+                    operator fun String.invoke(path: String) = this + path
+                }
+                val call: String = "test"
+                fun use() = call("/real-nested-object")
+            }
+            class Outer {
+                operator fun String.invoke(path: String) = this + path
+                class Nested {
+                    val call = "test"
+                    fun use() = call("/real-static-nested")
+                }
+                inner class Inner {
+                    val call = "test"
+                    fun use() = call("/shadowed-inner")
+                }
+            }
+            open class Base {
+                operator fun String.invoke(path: String) = this + path
+            }
+            class Sub : Base() {
+                val call = "test"
+                fun use() = call("/shadowed-inherited")
+            }
+            open class PrivateBase {
+                private operator fun String.invoke(path: String) = this + path
+                fun own(call: String) = call("/shadowed-private-in-owner")
+            }
+            class PrivateSub : PrivateBase() {
+                val call = "test"
+                fun use() = call("/real-private-not-inherited")
+            }
+            open class CompanionBase {
+                companion object {
+                    operator fun String.invoke(path: String) = this + path
+                }
+            }
+            class CompanionSub : CompanionBase() {
+                val call = "test"
+                fun use() = call("/shadowed-superclass-companion")
+            }
+            interface CompanionContract {
+                companion object {
+                    operator fun String.invoke(path: String) = this + path
+                }
+            }
+            class CompanionImpl : CompanionContract {
+                val call = "test"
+                fun use() = call("/real-interface-companion")
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/other/ExternalOp.kt",
+            """
+            package dev.example.other
+            open class ExternalOp {
+                private operator fun String.invoke(path: String) = this + path
+                protected operator fun Int.invoke(path: String) = path
+                operator fun Long.invoke(path: String) = path
+                class Friend {
+                    fun use(op: ExternalOp, call: String) = with(op) { call("/shadowed-private-inside-owner") }
+                }
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/internal/Internal.kt",
+            """
+            package dev.example.internal
+            import dev.example.net.call
+            import dev.example.other.ExternalOp
+            class Bare
+            class Internal {
+                val call = "text"
+                fun Bare.fetch() = call("/real-extension-receiver")
+                fun viaWith() = with(Bare()) { call("/real-with-receiver") }
+                fun plain() = call("/real-plain")
+                fun ExternalOp.viaPrivate() = call("/real-private-through-receiver")
+                fun viaPrivateWith(op: ExternalOp) = with(op) { call("/real-private-through-with") }
+            }
+            fun ExternalOp.viaProtected(call: Int) = call("/real-protected-through-receiver")
+            fun ExternalOp.viaPublic(call: Long) = call("/shadowed-public-through-receiver")
+            fun viaPublicWith(op: ExternalOp, call: Long) = with(op) { call("/shadowed-public-through-with") }
+            fun Bare.unrelated(call: Long) = call("/real-unrelated-receiver")
+            class Heir : ExternalOp() {
+                fun use(call: Int) = call("/shadowed-protected-inherited")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체일 때만 보인다. 동반 객체(상위 클래스의 것 포함)와 `inner` 클래스의
+        // 바깥 인스턴스, 물려받은 멤버, 수신 타입이 그 타입인 확장 함수와 `with`가 그렇다. `inner`가 아닌 중첩 클래스에는 바깥 인스턴스가
+        // 없고, 중첩 `object`와 인터페이스의 동반 객체는 수신 객체가 아니며, `private`·`protected` 멤버는 수신 객체로 밖에서 부르지 못한다.
+        assertEquals(
+            listOf(
+                "/real-extension-receiver", "/real-interface-companion", "/real-nested-object", "/real-other-class-companion", "/real-plain",
+                "/real-private-not-inherited", "/real-private-through-receiver", "/real-private-through-with", "/real-protected-through-receiver",
+                "/real-static-nested", "/real-unrelated-receiver", "/real-with-receiver",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an extension invoke applies to the value's type, its supertypes and import aliases`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            import java.io.Serializable
+            class WithList(val call: MutableList<String>) {
+                operator fun List<String>.invoke(path: String) = this.size + path.length
+                fun use() = call("/shadowed-mutable-list")
+            }
+            class WithIterable(val call: Set<String>) {
+                operator fun Iterable<String>.invoke(path: String) = path
+                fun use() = call("/shadowed-iterable")
+            }
+            class NumberOperator {
+                operator fun Number.invoke(path: String) = path
+                val call = "text"
+                fun use() = call("/real-number-on-string")
+                fun useInt(call: Int) = call("/shadowed-number-on-int")
+            }
+            class CollectionOperator {
+                operator fun Collection<String>.invoke(path: String) = path
+                val call = "text"
+                fun use() = call("/real-collection-on-string")
+                fun useList(call: List<String>) = call("/shadowed-collection-on-list")
+            }
+            class SerializableOperator {
+                operator fun Serializable.invoke(path: String) = path
+                val call = "text"
+                fun use() = call("/shadowed-serializable")
+            }
+            class ComparableOperator {
+                operator fun Comparable<*>.invoke(path: String) = path
+                val call = 1
+                fun use() = call("/shadowed-comparable")
+            }
+            class AnyOperator {
+                operator fun Any?.invoke(path: String) = path
+                val call = 1
+                fun use() = call("/shadowed-any")
+            }
+            class Scope<T> {
+                operator fun T.invoke(path: String) = path
+                val call = 1
+                fun use() = call("/real-class-type-parameter")
+            }
+            class GenericOperator {
+                operator fun <T> T.invoke(path: String) = path
+                val call = 1
+                fun use() = call("/shadowed-function-type-parameter")
+            }
+            class Ticket
+            class ProjectOperator {
+                operator fun Ticket.invoke(path: String) = path
+                val call = "text"
+                fun use() = call("/real-project-receiver")
+                fun useTicket(call: Ticket) = call("/shadowed-project-receiver")
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/Alias.kt",
+            """
+            package dev.example.alias
+            import dev.example.net.call
+            import kotlin.String as Text
+            class AliasReceiver {
+                operator fun Text.invoke(path: kotlin.String) = path
+                val call: kotlin.String = "test"
+                fun use() = call("/shadowed-alias-receiver")
+            }
+            class AliasValue {
+                operator fun kotlin.String.invoke(path: kotlin.String) = path
+                val call: Text = "test"
+                fun use() = call("/shadowed-alias-value")
+            }
+            class AliasOther {
+                operator fun kotlin.Int.invoke(path: kotlin.String) = path
+                val call: Text = "test"
+                fun use() = call("/real-alias-other-type")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 수신 타입은 이름이 아니라 타입 관계로 맞춘다: `List`의 확장 함수는 `MutableList` 값을, 별칭 `Text`의 확장 함수는 `String` 값을
+        // 받는다. `Any`와 함수 자신의 타입 매개변수만 모든 값을 받고, `Number`와 `Collection`의 확장 함수는 `String` 값을, 클래스의 타입
+        // 매개변수 `T`의 확장 함수는 `Int` 값을 받지 않는다.
+        assertEquals(
+            listOf(
+                "/real-alias-other-type", "/real-class-type-parameter", "/real-collection-on-string", "/real-number-on-string",
+                "/real-project-receiver",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an invoke that cannot take the call's arguments does not shadow the wrapper`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class WrongArity {
+                operator fun String.invoke() = this.length
+                val call = "text"
+                fun use() = call("/real-no-parameter")
+            }
+            class WrongType {
+                operator fun String.invoke(n: Int) = n
+                val call = "text"
+                fun use() = call("/real-int-parameter")
+            }
+            class Action { operator fun invoke() = 1 }
+            class ActionUse(val call: Action) { fun use() = call("/real-member-arity") }
+            class OneParameter {
+                operator fun String.invoke(arg: String) = this + arg
+                val call = "text"
+                fun use() = call("/shadowed-matching")
+                fun two() = call("/real-two-arguments", "POST")
+                fun named() = call(arg = "/shadowed-named")
+                fun otherName() = call(path = "/real-other-name")
+            }
+            class Defaults {
+                operator fun String.invoke(path: String, retries: Int = 1, vararg tags: String) = path + retries + tags.size
+                val call = "text"
+                fun use() = call("/shadowed-default")
+            }
+            class Varargs {
+                operator fun String.invoke(vararg parts: String) = parts.size
+                val call = "text"
+                fun use() = call("/shadowed-vararg", "POST")
+            }
+            class Widening {
+                operator fun String.invoke(value: Any) = value
+                operator fun Int.invoke(value: CharSequence?) = value
+                operator fun Long.invoke(count: Long, path: String) = path + count
+                val call = "text"
+                fun use() = call("/shadowed-any-parameter")
+                fun nullable(call: Int) = call("/shadowed-charsequence-parameter")
+                fun integer(call: Long) = call(1, "/shadowed-integer-literal-as-long")
+            }
+            class ProjectParameter {
+                operator fun String.invoke(value: Action) = value
+                val call = "text"
+                fun use() = call("/real-project-parameter")
+            }
+            class FunctionParameter {
+                operator fun String.invoke(block: () -> Unit) = block()
+                val call = "text"
+                fun use() = call("/real-function-parameter")
+            }
+            class GenericParameter {
+                operator fun <T> String.invoke(value: T) = value
+                val call = "text"
+                fun use() = call("/shadowed-generic-parameter")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 받지 못하는 `invoke`는 후보가 아니어서 컴파일러가 import한 래퍼로 넘어간다: 인자 수가 다르거나(기본값과 `vararg`는 센다),
+        // 이름 붙인 인자의 이름이 없거나, 리터럴의 타입이 매개변수 타입에 들지 않는다. 멤버 `invoke`도 같다.
+        assertEquals(
+            listOf(
+                "/real-function-parameter", "/real-int-parameter", "/real-member-arity", "/real-no-parameter", "/real-other-name",
+                "/real-project-parameter", "/real-two-arguments",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an integer literal beyond the Int range is a Long value`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class WithImplicitLong {
+                operator fun Long.invoke(path: String) = this + path.length
+                fun use(): Long {
+                    val call = 3_000_000_000
+                    return call("/shadowed-implicit-long")
+                }
+                fun hex(): Long {
+                    val call = 0xFFFF_FFFF
+                    return call("/shadowed-hex-long")
+                }
+                fun binary(): Long {
+                    val call = 0b1000_0000_0000_0000_0000_0000_0000_0000
+                    return call("/shadowed-binary-long")
+                }
+                fun negative(): Long {
+                    val call = -3_000_000_000
+                    return call("/shadowed-negative-long")
+                }
+                fun small(): String {
+                    val call = 2_147_483_647
+                    return call("/real-int-max")
+                }
+                fun smallHex(): String {
+                    val call = 0x7FFF_FFFF
+                    return call("/real-hex-int")
+                }
+                fun smallBinary(): String {
+                    val call = 0b0111
+                    return call("/real-binary-int")
+                }
+            }
+            class MemberLong {
+                operator fun Long.invoke(path: String) = path
+                val call = 3_000_000_000
+                fun use() = call("/shadowed-member-implicit-long")
+            }
+            class MemberInt {
+                operator fun Long.invoke(path: String) = path
+                val call = 3_000
+                fun use() = call("/real-member-int")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 접미사 없는 정수는 `Int`에 들지 않으면 `Long`이다. 밑줄과 진법을 풀어 크기를 본다. 가려진 호출의 대상은 `Long.invoke`다.
+        assertEquals(
+            listOf("/real-binary-int", "/real-hex-int", "/real-int-max", "/real-member-int"),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
     }

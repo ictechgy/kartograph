@@ -139,7 +139,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                     val initializer = file.masked.substring(local.initializerOffset,
                         (local.initializerOffset + local.initializer.length).coerceAtMost(file.masked.length))
                     return typed(annotated?.let(::plainTypeName)
-                        ?: (constructedTypeName(initializer) ?: literalTypeName(initializer.trim())).takeIf { annotated == null }, local.offset)
+                        ?: (constructedTypeName(initializer) ?: kotlinLiteralTypeName(initializer.trim())).takeIf { annotated == null }, local.offset)
                 }
                 val scope = binding.parameterOf ?: return NearestType.Unknown
                 return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start)
@@ -258,29 +258,17 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     }
 
     /**
-     * [member]의 값을 [use]에서 함수처럼 부를 수 있는지 본다(`name(…)`). 함수 타입이거나 `invoke`가 있을 수 있는 타입이면 참이다
-     * ([SourceDeclarations.mayBeInvocable]). 타입 표기가 없으면 초기식에서 타입을 읽는다 — 생성자 호출 하나이거나 리터럴 하나다. 리터럴도
-     * 타입을 적은 선언과 같은 검사를 받는다: `val call = "test"`는 `String`이고, 거기서 보이는 `operator fun String.invoke`가 있으면
-     * 부를 수 있다. 타입을 읽지 못하면 부를 수 있다고 본다 — 가리지 않는다고 읽으면 `Function1.invoke`를 래퍼 호출로 낸다.
+     * [member]의 값을 부르는 [call]이 그 값의 `invoke`로 풀릴 수 있는지 본다(`name(…)`). 함수 타입이거나, [call]을 받는 `invoke`가 있을 수
+     * 있는 타입이면 참이다([SourceDeclarations.mayBeInvocable]). 타입 표기가 없으면 초기식에서 타입을 읽는다 — 생성자 호출 하나이거나
+     * 리터럴 하나다([kotlinLiteralTypeName]). 리터럴도 타입을 적은 선언과 같은 검사를 받는다: `val call = "test"`는 `String`이고, 거기서
+     * 보이는 `operator fun String.invoke`가 있으면 부를 수 있다. 타입을 읽지 못하면 부를 수 있다고 본다 — 가리지 않는다고 읽으면
+     * `Function1.invoke`를 래퍼 호출로 낸다.
      */
-    fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, use: Int): Boolean {
-        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset, use) } != false }
+    fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, call: InvokeCall): Boolean {
+        member.type?.let { type -> return "->" in type || plainTypeName(type)?.let { declarations.mayBeInvocable(file, it, member.offset, call) } != false }
         val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        val typeName = literalTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
-        return declarations.mayBeInvocable(file, typeName, member.offset, use)
-    }
-
-    /** 문자열 내용을 가린 식이 리터럴 하나일 때 그 Kotlin 타입 이름이다. 접미사(`1L`, `1f`)와 소수점을 따른다. 리터럴이 아니면 null이다. */
-    private fun literalTypeName(masked: String): String? = when {
-        STRING_LITERAL.matches(masked) -> "String"
-        CHAR_LITERAL.matches(masked) -> "Char"
-        masked == "true" || masked == "false" -> "Boolean"
-        !NUMBER_LITERAL.matches(masked) -> null
-        masked.startsWith("0x", ignoreCase = true) || masked.startsWith("-0x", ignoreCase = true) -> if (masked.endsWith('L')) "Long" else "Int"
-        masked.endsWith('f', ignoreCase = true) -> "Float"
-        '.' in masked || 'e' in masked.lowercase() -> "Double"
-        masked.endsWith('L') -> "Long"
-        else -> "Int"
+        val typeName = kotlinLiteralTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
+        return declarations.mayBeInvocable(file, typeName, member.offset, call)
     }
 
     /**
@@ -364,11 +352,6 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
         /** 초기식 없는 속성 선언에서 타입 표기를 찾는 문자 수다. */
         const val DECLARATION_WINDOW = 400
-
-        /** 문자열 내용을 가린 식이 문자열·문자·수 리터럴 하나인지 본다([literalTypeName]). 부호 없는 수(`1u`)는 읽지 않는다. */
-        val STRING_LITERAL = Regex("\"{1,3}[^\"]*\"{1,3}")
-        val CHAR_LITERAL = Regex("'[^']*'")
-        val NUMBER_LITERAL = Regex("-?(?:0[xX][0-9a-fA-F_]+L?|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?[fFL]?)")
     }
 }
 
@@ -450,3 +433,49 @@ private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl):
     val open = primaryConstructorOpen(file.masked, type) ?: return null
     return balancedEnd(file, open).takeIf { it > open }?.let { open to it }
 }
+
+/**
+ * 문자열 내용을 가린 식이 리터럴 하나일 때 그 Kotlin 타입의 한정 이름이다(`kotlin.String`, `kotlin.Int`). 리터럴이 아니거나 타입을 정하지
+ * 못하면 null이다. 한정 이름으로 돌려주므로 파일이 같은 단순 이름을 다르게 묶어도(프로젝트의 `class String`, 별칭 import) 표준 타입이다.
+ *
+ * 수는 접미사(`1L`, `1f`)와 소수점·지수를 따르고, 접미사 없는 정수는 값의 크기를 본다 — `3_000_000_000`과 `0xFFFFFFFF`는 `Int`에 들지
+ * 않아 `Long`이다. 밑줄과 진법(`0x`, `0b`)을 풀어 판정한다. 부호 없는 수(`1u`)와 `Long`에도 들지 않는 수는 읽지 않는다.
+ */
+internal fun kotlinLiteralTypeName(masked: String): String? = when {
+    STRING_LITERAL.matches(masked) -> "kotlin.String"
+    CHAR_LITERAL.matches(masked) -> "kotlin.Char"
+    masked == "true" || masked == "false" -> "kotlin.Boolean"
+    NUMBER_LITERAL.matches(masked) -> numberLiteralTypeName(masked)
+    else -> null
+}
+
+private fun numberLiteralTypeName(text: String): String? {
+    val negative = text.startsWith('-')
+    val body = text.removePrefix("-").replace("_", "")
+    val radix = when {
+        body.startsWith("0x", ignoreCase = true) -> 16
+        body.startsWith("0b", ignoreCase = true) -> 2
+        else -> 10
+    }
+    if (radix == 10) {
+        if (body.endsWith('f', ignoreCase = true)) return "kotlin.Float"
+        if ('.' in body || 'e' in body.lowercase()) return "kotlin.Double"
+    }
+    if (body.endsWith('L')) return "kotlin.Long"
+    val magnitude = body.drop(if (radix == 10) 0 else 2).toBigIntegerOrNull(radix) ?: return null
+    return when {
+        // `-2147483648`은 컴파일러 판에 따라 `Int`(K2)이거나 `Long`(K1)이다.
+        negative && magnitude == INT_BOUND -> null
+        magnitude < INT_BOUND -> "kotlin.Int"
+        magnitude < LONG_BOUND -> "kotlin.Long"
+        else -> null
+    }
+}
+
+private val STRING_LITERAL = Regex("\"{1,3}[^\"]*\"{1,3}")
+private val CHAR_LITERAL = Regex("'[^']*'")
+private val NUMBER_LITERAL = Regex("-?(?:0[xX][0-9a-fA-F_]+L?|0[bB][01_]+L?|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?[fFL]?)")
+
+/** `Int`와 `Long`이 담는 값의 크기 상한(미포함)이다: 2^31, 2^63. */
+private val INT_BOUND = java.math.BigInteger.ONE.shiftLeft(31)
+private val LONG_BOUND = java.math.BigInteger.ONE.shiftLeft(63)

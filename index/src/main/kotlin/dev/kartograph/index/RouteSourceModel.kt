@@ -1208,7 +1208,9 @@ internal class RouteSourceFile(
         /** 함수 머리의 이름 낱말 문자다. Kotlin 이름은 ASCII 밖 글자(`fun 임시()`)도 쓴다. */
         private const val NAME_HEAD = "[\\p{L}_]"
         private const val NAME_PART = "[\\p{L}\\p{N}_]"
-        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:$NAME_HEAD(?:$NAME_PART|[.<>?, ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
+
+        /** `fun`과 매개변수 목록 사이의 머리다: (타입 매개변수) (수신 타입`.`) 이름. 수신 타입의 타입 인자는 별표(`Comparable<*>`)도 된다. */
+        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:$NAME_HEAD(?:$NAME_PART|[.<>?,* ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
         val FUN_NAME_TAIL = Regex("$NAME_HEAD$NAME_PART*$")
         val LINE_CONTINUATION_WORD = Regex("(?:else|as|catch|finally)\\b")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")

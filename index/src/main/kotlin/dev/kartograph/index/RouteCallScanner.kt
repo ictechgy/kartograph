@@ -416,7 +416,7 @@ private class RouteFileScan(
                 .findAll(file.masked).forEach { match ->
                     if (isDeclarationSite(match.range.first)) return@forEach
                     val qualifier = match.groupValues[1].replace(QUALIFIER_NOISE, "")
-                    if (acceptsCall(wrapper, alias, qualifier, match.range.first)) calls += match.range.first to match.range.last
+                    if (acceptsCall(wrapper, alias, qualifier, match.range.first, match.range.last)) calls += match.range.first to match.range.last
                 }
         }
         return calls.distinct()
@@ -425,16 +425,19 @@ private class RouteFileScan(
     /**
      * 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. 호출 위치에서 더 가까운 선언(지역 이름, 매개변수, 지역 함수,
      * 감싸는 타입의 멤버 함수와 속성, 중첩 타입)이 호출 이름이나 한정자의 첫 이름을 가리면 래퍼 호출이 아니다. 가림은 호출 위치에서 보이는
-     * 선언만 센다 — 같은 함수의 다른 블록에서 묶은 이름은 그 블록 밖의 호출을 가리지 않는다.
+     * 선언만 센다 — 같은 함수의 다른 블록에서 묶은 이름은 그 블록 밖의 호출을 가리지 않는다. [open]은 인자 목록을 여는 `(`다.
      */
-    private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
+    private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int, open: Int): Boolean {
         val decl = wrapper.declaration
         val owner = decl.owner
         return when {
-            decl.kind == "constructor" -> constructorVisible(wrapper, alias, qualifier, offset)
+            decl.kind == "constructor" -> constructorVisible(wrapper, alias, qualifier, offset, open)
             // 별칭 import로 찾은 이름은 그 import가 곧 가시성 근거다.
-            !wrapper.isMember -> (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper)) && !calleeShadowed(alias, offset)) ||
-                (qualifier == "${wrapper.ownerPackage}." && alias == decl.name && !headShadowed(qualifier, offset))
+            !wrapper.isMember -> {
+                val rank = if (alias != decl.name) InvokeCall.EXPLICIT else importRank("${wrapper.ownerPackage}.${decl.name}")
+                (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper)) && !calleeShadowed(alias, invokeCall(offset, open, rank))) ||
+                    (qualifier == "${wrapper.ownerPackage}." && alias == decl.name && !headShadowed(qualifier, offset))
+            }
             qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset) && (qualifier.isNotEmpty() || !file.isBoundAt(alias, offset))
             else -> {
                 val receiver = qualifier.removeSuffix(".")
@@ -445,30 +448,34 @@ private class RouteFileScan(
         }
     }
 
-    private fun constructorVisible(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
+    private fun constructorVisible(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int, open: Int): Boolean {
         val owner = wrapper.declaration.owner
         if (qualifier.isNotEmpty()) return "$qualifier${wrapper.ownerSimple}" == owner && alias == wrapper.ownerSimple && !headShadowed(qualifier, offset)
-        if (calleeShadowed(alias, offset) || typeShadowed(alias, owner, offset)) return false
+        // 감싸는 타입 안에서 이름만으로 보이는 중첩 타입은 import한 이름보다 가깝다.
+        val rank = if (file.visibleNameOf(owner) == alias) importRank(owner) else InvokeCall.EXPLICIT
+        if (calleeShadowed(alias, invokeCall(offset, open, rank)) || typeShadowed(alias, owner, offset)) return false
         return file.visibleNameOf(owner) == alias || insideOwner(owner.substringBeforeLast('.'), offset) ||
             insideOwner(owner, offset)
     }
 
     /**
-     * 한정자 없는 호출 이름 [name]을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
+     * 한정자 없는 호출 [call]의 이름 [name]을 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
      * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수와 속성(`class Holder(val call: (String) -> String)`의 `call(…)`은
      * `Function1.invoke`다)이다. 멤버는 import한 함수와 최상위 함수보다 먼저다. Java에서는 필드가 메서드 이름을 가리지 않는다.
      *
-     * 값은 부를 수 있을 때만 호출을 가린다([SourceScopes.mayBeInvoked]). `class Data(val call: String)`의 `call(…)`은 속성이 아니라 같은
-     * 이름의 함수다. 멤버는 호출 위치에서 인스턴스가 보이는 타입의 것만 센다([RouteSourceFile.instanceScopeTypes]) — `inner`가 아닌 중첩
-     * 타입 안에서는 바깥 클래스의 속성과 멤버 함수가 보이지 않는다.
+     * 값은 그 호출을 받는 `invoke`가 있을 때만 호출을 가린다([SourceScopes.mayBeInvoked]). `class Data(val call: String)`의 `call(…)`은
+     * 속성이 아니라 같은 이름의 함수다. 부르지 못하는 가까운 값은 건너뛰고 더 먼 값을 본다 — `Int` 매개변수 `call` 뒤의 `String` 속성
+     * `call`이 그 호출을 받을 수도 있다. 멤버는 호출 위치에서 인스턴스가 보이는 타입의 것만 센다
+     * ([RouteSourceFile.instanceScopeTypes]) — `inner`가 아닌 중첩 타입 안에서는 바깥 클래스의 속성과 멤버 함수가 보이지 않는다.
      */
-    private fun calleeShadowed(name: String, offset: Int): Boolean {
+    private fun calleeShadowed(name: String, call: InvokeCall): Boolean {
+        val offset = call.use
         if (file.isBoundAt(name, offset)) {
             // 타입을 적은 지역 이름·매개변수만 부를 수 없다고 증명한다. 람다 매개변수처럼 타입을 모르면 가린다고 본다.
             val declared = if (file.isJava) null else scopes.nearestType(file, name, offset) as? NearestType.Known
-            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset, offset)) return true
+            if (declared == null || scopes.declarations.mayBeInvocable(file, declared.name, declared.offset, call)) return true
         }
-        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it, offset) }) return true
+        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it, call) }) return true
         val scopeTypes = (file.instanceScopeTypes(offset) + file.memberScopeTypes(offset).mapNotNull { file.companions[it.start] }).distinct()
         return file.functions.any { function ->
             if (function.name != name) return@any false
@@ -507,6 +514,32 @@ private class RouteFileScan(
             val parent = file.enclosingTypes(type.start).lastOrNull()
             parent != null && parent in chain
         }
+    }
+
+    /**
+     * [offset]에서 인자 목록 [open]으로 부르는 호출을 값의 `invoke`와 견줄 모양으로 읽는다. [rank]는 그 호출이 가리킬 래퍼가 보이는 자리의
+     * 순위다([importRank]). 인자는 이름과 리터럴 타입만 읽는다. 끝 람다나 펼친 인자(`*values`)가 있으면 인자를 모른다고 둔다.
+     */
+    private fun invokeCall(offset: Int, open: Int, rank: Int): InvokeCall {
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return InvokeCall(offset, rank, null)
+        if (file.isJava || file.masked.getOrNull(skipSpaces(file.masked, close + 1)) == '{') return InvokeCall(offset, rank, null)
+        val arguments = callArguments(file.masked, open, close).let { values -> if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values }
+        if (arguments.any { it.startsWith("*") }) return InvokeCall(offset, rank, null)
+        return InvokeCall(offset, rank, arguments.map { text ->
+            val label = NAMED_ARGUMENT.find(text)
+            InvokeArgument(label?.groupValues?.get(1), kotlinLiteralTypeName(if (label == null) text else text.substring(label.range.last + 1).trim()))
+        })
+    }
+
+    /**
+     * 이 파일에서 선언 [fqn]이 단순 이름으로 보이는 자리의 순위다. Kotlin은 명시 import, 같은 패키지, `*` import 순으로 찾는다. 값의 확장
+     * `invoke`는 이보다 먼저 보일 때만 그 이름의 함수 호출을 이긴다 — `import dev.example.net.call`로 가져온 래퍼는 import한 확장
+     * `invoke`에 가려지지 않고, `import dev.example.net.*`로 가져온 래퍼는 가려진다.
+     */
+    private fun importRank(fqn: String): Int = when {
+        file.imports.any { it.path == fqn } -> InvokeCall.EXPLICIT
+        fqn.substringBeforeLast('.', "") == file.packageName -> InvokeCall.PACKAGE
+        else -> InvokeCall.STAR
     }
 
     private fun topLevelVisible(wrapper: ResolvedWrapper): Boolean {
