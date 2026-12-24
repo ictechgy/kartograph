@@ -34,13 +34,13 @@ internal fun primaryConstructorOpen(text: String, type: RouteTypeDecl): Int? {
 }
 
 /**
- * [at]의 `@`에서 시작하는 어노테이션(`@[A B]` 묶음 포함)이 타입 인자와 인자 목록까지 포함해 끝나는 위치다. 이름, 타입 인자, 인자 목록
+ * [at]의 `@`에서 시작하는 어노테이션(`@[A B]`·`@field:[A B]` 묶음 포함)이 타입 인자와 인자 목록까지 포함해 끝나는 위치다. 이름, 타입 인자, 인자 목록
  * 사이에는 공백과 줄바꿈이 올 수 있다. 다만 공백 뒤의 괄호는 뒤에 이름이 이어질 때만 인자 목록이다 — 타입 앞에서는 함수 타입의 괄호일 수
  * 있다(`content: @Composable () -> Unit`).
  */
 internal fun annotationEnd(text: String, at: Int, limit: Int): Int {
     var end = annotationNameEnd(text, at, limit)
-    if (end == at + 1 && end < limit && text[end] == '[') return skipBalanced(text, end, limit)
+    if (end < limit && text[end] == '[' && text.substring(at + 1, end).trimEnd().let { it.isEmpty() || it.endsWith(':') }) return skipBalanced(text, end, limit)
     for (open in "<(") {
         val next = skipSpaces(text, end)
         if (next >= limit || text[next] != open) continue

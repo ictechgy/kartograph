@@ -17,10 +17,10 @@
 - `routes --role client`가 틀린 주소를 확정하던 두 경우를 고친다. 명시 import가 있어도 범위 밖의 같은 파일 상수를 먼저 골랐고,
   상수 식을 선언 위치가 아니라 호출 위치에서 풀어 호출자의 지역 `val`이 섞였다. 바깥 함수에서 캡처한 지역 `val`의 초기식도 선언 위치에서
   읽는다. 더 가까운 선언의 값을 모르면 이제 다른 후보로 넘어가지
-  않고 dynamic이다: 풀지 못한 명시 import, 매개변수·지역 변수(바깥 함수에서 캡처한 것, 초기화 블록·생성자의 것, `routes.path`의 첫
-  이름 포함), 상수가 아닌 멤버, 스캔하지 않은 상위 타입이 물려줄 수 있는 이름. 마지막 경우는 명시·static import, 같은 패키지의 다른 파일,
+  않고 dynamic이다: 풀지 못한 명시 import, 매개변수·지역 변수(람다·반복 변수, 바깥 함수에서 캡처한 것, 초기화 블록·생성자의 것,
+  `routes.path`의 첫 이름 포함), 상수가 아닌 멤버, 스캔하지 않은 상위 타입이 물려줄 수 있는 이름. 마지막 경우는 명시·static import, 같은 패키지의 다른 파일,
   `*` import에 적용한다. 같은 파일의 선언과 대문자로 시작하는 타입 한정자(`Urls.USERS`)는 계속 확정한다. 그래서 확정되던 일부 사실이
-  dynamic으로 바뀔 수 있다. Retrofit·Spring base URL의 상수도 같은 규칙을 쓰며, build flavor마다 선언한 base를 속성으로 다시 찾아
+  dynamic으로 바뀔 수 있다. Retrofit·Spring base URL의 상수와 지역 이름도 같은 규칙을 쓰며, build flavor마다 선언한 base를 속성으로 다시 찾아
   한쪽 값으로 확정하지 않는다.
 - `routes`·`bridges`·`schema`가 64 MiB를 넘는 `--graph-file`을 원인 없이 거부하던 문제를 고친다. 세 명령도 `--snapshot-max-mib`
   (1..1024, `--graph-file` 필요)를 받고, `query`를 포함해 snapshot이 없음·상한 초과(실제 크기와 상한)·형식 오류·읽기 실패(접근이
@@ -30,7 +30,7 @@
 - 소스 스캐너가 Kotlin 주 생성자의 함수 타입 `->`나 비교 연산을 타입 매개변수의 닫는 꺾쇠로 세지 않는다. `class A(val f: () -> Unit = {}) {`
   처럼 기본값까지 있으면 클래스 몸체를 놓쳐, 그 안의 선언 줄과 `routes`가 쓰는 상수의 소유 타입이 빠졌다. Java `enum`·`record`와 머리가
   여러 줄인 Java 타입, 다른 코드와 한 줄에 쓴 `package`·`import`, 백틱으로 감싼 패키지 이름(`` package app.`when` ``)도 읽는다. 백틱 안의
-  공백은 이름의 일부로 두어 `` app.`a b` ``와 `app.ab`를 구분한다. 어노테이션의 이름과 인자 사이 공백(`@Named ("api")`), 앞줄에 쓴
+  공백은 이름의 일부로 두어 `` app.`a b` ``와 `app.ab`를 구분한다. 어노테이션 이름의 점 주변과 인자 앞의 공백(`@javax . inject . Named ("api")`), 앞줄에 쓴
   수식어, `where`라는 패키지 이름(`app.where.Root()`)도 읽는다.
 - 라이브러리 body가 부르는 재정의(`Thread`가 부르는 `Runnable.run`, `sortedWith`가 부르는 `Comparator.compare`, 외부 abstract
   callback, `java.lang.Object`의 `equals`·`hashCode`·`toString`·`finalize`·`clone`)를 소유 project 타입이 도달할 때만

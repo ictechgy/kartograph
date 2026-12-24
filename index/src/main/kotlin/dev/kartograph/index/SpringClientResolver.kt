@@ -181,9 +181,13 @@ internal class SpringClientResolver(
     /** 참조 `qualifier.name`을 지역 선언·매개변수·속성·주 생성자 매개변수로 따라간다. */
     private fun reference(file: RouteSourceFile, qualifier: String, name: String, offset: Int, ref: String?, budget: Budget): SpringClientInstance? {
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                val resolved = instance(file, range.first, range.last + 1, ref, budget) ?: return null
-                return if (isVal) resolved else resolved.copy(bases = listOf(SpringClientBase.unknown(ref)))
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared -> {
+                    val resolved = instance(file, local.initializer.first, local.initializer.last + 1, ref, budget) ?: return null
+                    return if (local.isVal) resolved else resolved.copy(bases = listOf(SpringClientBase.unknown(ref)))
+                }
+                LocalName.Hidden -> return null
+                null -> Unit
             }
             scopes.parameter(file, name, offset)?.let { (function, parameter) -> return parameterInstance(file, function, parameter, budget) }
         }
@@ -416,8 +420,11 @@ internal class SpringClientResolver(
         val name = expression.substringAfterLast('.')
         val qualifier = expression.substringBeforeLast('.', "")
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                return if (isVal) stringValue(file, file.code.substring(range), range.first, budget) else SpringStringValue(null)
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared ->
+                    return if (local.isVal) stringValue(file, file.code.substring(local.initializer), local.initializer.first, budget) else SpringStringValue(null)
+                LocalName.Hidden -> return SpringStringValue(null)
+                null -> Unit
             }
             scopes.parameter(file, name, offset)?.let { (_, parameter) -> return placeholder(file, parameter.annotations, null) ?: SpringStringValue(null) }
         }

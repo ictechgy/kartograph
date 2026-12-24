@@ -196,7 +196,7 @@ internal class SpringExchangeIndex(files: List<RouteSourceFile>, private val res
 
     /** 이름 하나를 지역 `val`·읽기 전용 속성 초기식으로 따라간 (파일, 식 범위)다. */
     private fun referenceRange(file: RouteSourceFile, name: String, offset: Int): Pair<RouteSourceFile, IntRange>? {
-        resolver.scopes.localInitializer(file, name, offset)?.let { (isVal, range) -> return if (isVal) file to range else null }
+        resolver.scopes.local(file, name, offset)?.let { local -> return (local as? LocalName.Declared)?.takeIf { it.isVal }?.let { file to it.initializer } }
         val (owner, property) = resolver.scopes.propertyInScope(file, name, offset) ?: return null
         val initializer = property.initializer?.takeUnless { property.mutable } ?: return null
         return owner to initializer

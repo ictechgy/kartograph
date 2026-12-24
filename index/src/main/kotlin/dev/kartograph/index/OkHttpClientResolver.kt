@@ -273,8 +273,8 @@ internal class OkHttpClientResolver(files: List<RouteSourceFile>, declarations: 
         declarations.resolveType(file, single.name)?.takeIf { fqn ->
             declarations.type(fqn)?.let { (owner, type) -> owner.masked.startsWith("object", type.start) } == true
         }?.let { return typeClean(it, visiting) && (!authenticator || typeReturnsResponseRequest(it)) }
-        scopes.localInitializer(file, single.name, from)?.let { (isVal, range) ->
-            return isVal && implementationClean(file, range.first, range.last + 1, visiting, authenticator)
+        scopes.local(file, single.name, from)?.let { local ->
+            return local is LocalName.Declared && local.isVal && implementationClean(file, local.initializer.first, local.initializer.last + 1, visiting, authenticator)
         }
         val (owner, property) = scopes.propertyInScope(file, single.name, from) ?: declarations.findTopLevelProperty(file, single.name) ?: return false
         val initializer = property.initializer?.takeUnless { property.mutable } ?: return false

@@ -775,6 +775,151 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `retrofit and spring do not look past a nearer binding for an outer local`() {
+        // 수정 전에는 URL과 달리 두 클라이언트가 지역 이름을 따로 찾아, 람다 매개변수를 지나쳐 바깥 root의 wrong.example을 확정했다.
+        fun calls(api: String) = """RestTemplate().getForObject(full, String::class.java)
+                Retrofit.Builder().baseUrl(full + "/").build().create($api::class.java)
+                URL(full).openConnection()"""
+        write(
+            "src/main/kotlin/app/Client.kt",
+            """
+            package app
+
+            import java.net.URL
+            import org.springframework.web.client.RestTemplate
+            import retrofit2.Retrofit
+            import retrofit2.http.GET
+
+            interface HiddenApi { @GET("users") fun hidden(): Any }
+            interface PlainApi { @GET("users") fun plain(): Any }
+            interface LoopApi { @GET("users") fun loop(): Any }
+            interface OuterApi { @GET("users") fun outer(): Any }
+            class Client {
+                private val defaultRoot = "https://wrong.example"
+                private val root = "https://wrong.example"
+                fun hiddenCalls(endpoints: List<String>) {
+                    val root = defaultRoot
+                    endpoints.filterNot { it == root }.forEach { root ->
+                        val full = root + "/v1"
+                        fun sendHidden() {
+                            ${calls("HiddenApi")}
+                        }
+                    }
+                }
+                fun loopCalls(endpoints: List<String>) {
+                    val root = defaultRoot
+                    for (root in endpoints) {
+                        val full = root + "/v1"
+                        ${calls("LoopApi")}
+                    }
+                }
+                fun parameterCalls(root: String) {
+                    val full = root + "/v1"
+                    fun sendCaptured() {
+                        ${calls("OuterApi")}
+                    }
+                }
+                fun plainCalls(endpoints: List<String>) {
+                    val root = "https://right.example"
+                    endpoints.forEach { other ->
+                        val full = root + "/v1"
+                        fun sendPlain() {
+                            ${calls("PlainApi")}
+                        }
+                    }
+                }
+            }
+            """,
+        )
+        val facts = RouteCallScanner(project).scan(generatedAt = "2026-01-01T00:00:00Z").facts
+        fun authorities(vararg names: String) = facts.filter { it.symbol!!.qualifiedName.substringAfterLast('.') in names }.map { it.route?.authority to it.channel }
+        // 람다·반복 변수와 캡처한 매개변수는 호스트를 모른다. 세 클라이언트가 같은 답을 낸다.
+        assertEquals(setOf(null to "/users", null to "/v1"), (authorities("hidden", "sendHidden") + authorities("loop", "loopCalls") + authorities("outer", "sendCaptured")).toSet())
+        assertEquals(3, authorities("hidden", "sendHidden").size)
+        // 대조: 가림이 없는 리터럴은 호스트를 유지한다.
+        assertEquals(listOf("right.example" to "/v1", "right.example" to "/v1", "right.example" to "/v1/users"), authorities("plain", "sendPlain").sortedBy { it.second })
+    }
+
+    @Test
+    fun `a client bound by a lambda is not replaced by a property of the same name`() {
+        write(
+            "src/main/kotlin/app/Client.kt",
+            """
+            package app
+
+            import org.springframework.boot.web.client.RestTemplateBuilder
+            import org.springframework.web.client.RestTemplate
+
+            class Client {
+                private val rest: RestTemplate = RestTemplateBuilder().rootUri("https://wrong.example").build()
+                fun lambda(all: List<RestTemplate>) { all.forEach { rest -> rest.getForObject("/lambda", String::class.java) } }
+                fun after(all: List<RestTemplate>) { all.forEach { rest -> println(rest) }; rest.getForObject("/after", String::class.java) }
+                fun captured() { val rest = RestTemplate(); fun nested() { rest.getForObject("https://right.example/nested", String::class.java) } }
+            }
+            """,
+        )
+        val facts = scan()
+        assertNull(facts["lambda"])
+        assertEquals("wrong.example", facts.getValue("after").route?.authority)
+        assertEquals("right.example" to "/nested", facts.getValue("nested").let { it.route?.authority to it.channel })
+    }
+
+    @Test
+    fun `names bound in a loop, catch, when or constructor header end with its body`() {
+        fun call(name: String) = "URL($name).openConnection()"
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun afterFor(all: List<String>) {
+                val url = "https://h.example/done"
+                for (url in all) { fun insideFor() { ${call("url")} } }
+                ${call("url")}
+            }
+            fun afterCatch() {
+                val url = "https://h.example/done"
+                try { println(url) } catch (url: Exception) { fun insideCatch() { ${call("url")} } }
+                ${call("url")}
+            }
+            fun afterWhen() {
+                val url = "https://h.example/done"
+                when (val url = compute()) { else -> { fun insideWhen() { ${call("url")} } } }
+                ${call("url")}
+            }
+            fun afterFunction() {
+                val url = "https://h.example/done"
+                val block = fun(url: String): Unit { println(url) }
+                ${call("url")}
+            }
+            fun afterDefault() {
+                val url = "https://h.example/done"
+                class Local(val url: String = "https://h.example/wrong") { init { ${call("url")} } }
+                ${call("url")}
+            }
+            fun afterPlain() {
+                val url = "https://h.example/done"
+                class Plain(url: String, val eager: Any = ${call("url")})
+                ${call("url")}
+            }
+            // 중괄호가 없는 몸체의 끝은 읽지 않으므로 감싼 블록 끝까지 가려진 것으로 본다.
+            fun withoutBraces(all: List<String>) {
+                val url = "https://h.example/done"
+                for (url in all) ${call("url")}
+            }
+            """,
+        )
+        val facts = scan()
+        val outer = listOf("afterFor", "afterCatch", "afterWhen", "afterFunction", "afterDefault", "afterPlain")
+        assertEquals(outer.map { "/done" }, facts.channels(*outer.toTypedArray()))
+        facts.assertDynamic("insideFor", "insideCatch", "insideWhen", "withoutBraces")
+        // 타입 안의 사실은 바깥 함수의 답과 섞이지 않게 줄로 본다: 기본값과 초기화 블록은 생성자 매개변수를 읽는다.
+        assertTrue(RouteCallScanner(project).scan(generatedAt = "2026-01-01T00:00:00Z").facts.none { it.channel == "/wrong" })
+    }
+
+    @Test
     fun `spaces after an annotation name do not hide a parameter or a getter`() {
         // 수정 전에는 `@Named ("api")`의 괄호를 매개변수 이름 자리로 읽어, 같은 이름의 패키지 상수 /wrong을 확정했다.
         write(
@@ -895,6 +1040,22 @@ class RouteConstantResolutionTest {
             object Open { const val PATH = "package/open" }
             """,
         )
+        // 어노테이션 이름의 점과 사용 지점 대상의 `:` 주변에는 공백이 올 수 있다. 앞에서 읽을 때와 뒤에서 읽을 때의 답이 같아야 한다.
+        val annotations = listOf("@kotlin.Suppress(\"unused\")", "@kotlin . Suppress(\"unused\")", "@kotlin\n. Suppress (\"unused\")", "@`kotlin` . Suppress(\"unused\")", "@[Suppress (\"unused\") Deprecated(\"x\")]")
+        write("src/main/kotlin/lib/Spaced.kt", "package lib\n" + annotations.indices.joinToString("\n") { "object Type$it { const val PATH = \"star/type$it\" }\nconst val VALUE$it = \"star/value$it\"" } +
+            "\nobject Neighbour { const val PATH = \"wrong/neighbour\" }")
+        write(
+            "src/main/kotlin/app/Spaced.kt",
+            "package app\n" + annotations.withIndex().joinToString("\n") { (index, annotation) ->
+                "private $annotation object Type$index { const val PATH = \"wrong/type$index\" }\nprivate $annotation const val VALUE$index = \"wrong/value$index\""
+            // 대조: 앞 선언의 private은 타입 표기와 어노테이션을 지나 넘어오지 않는다.
+            } + "\nprivate val before: @Suppress(\"unused\") String\n    get() = \"x\"\nprivate val shown: kotlin . String\n@kotlin . Suppress(\"unused\") object Neighbour { const val PATH = \"package/neighbour\" }\n",
+        )
+        write(
+            "src/main/kotlin/app/SpacedApi.kt",
+            "package app\nimport lib.*\nimport retrofit2.http.GET\ninterface SpacedApi {\n" +
+                annotations.indices.joinToString("\n") { "    @GET(Type$it.PATH) fun type$it(): Any\n    @GET(VALUE$it) fun value$it(): Any" } + "\n    @GET(Neighbour.PATH) fun neighbour(): Any\n}",
+        )
         write(
             "src/main/kotlin/app/Api.kt",
             """
@@ -915,6 +1076,8 @@ class RouteConstantResolutionTest {
         )
         val facts = scan()
         assertEquals(listOf("/star/urls", "/star/line", "/star/marked", "/package/open"), facts.channels("star", "nextLine", "marked", "open"))
+        annotations.indices.forEach { index -> assertEquals(listOf("/star/type$index", "/star/value$index"), facts.channels("type$index", "value$index"), annotations[index]) }
+        assertEquals(listOf("/package/neighbour"), facts.channels("neighbour"))
         facts.assertDynamic("alias")
     }
 

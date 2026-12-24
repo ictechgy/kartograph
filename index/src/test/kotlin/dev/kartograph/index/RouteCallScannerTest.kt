@@ -1124,7 +1124,7 @@ class RouteCallScannerTest {
             val parts = RoutePathResolver(file).parts(expression, offset)
             val bytes = threads.currentThreadAllocatedBytes - before
             // 예산을 다 쓴 식은 식 전체가 값 조각 하나다(`retrofit constant fan-out beyond the per-call budget stays dynamic`).
-            assertEquals(listOf<UrlPart>(UrlPart.Value(expression, offset)), parts)
+            assertEquals(listOf<UrlPart>(UrlPart.Value(expression)), parts)
             return bytes
         }
         // 첫 실행의 클래스 적재 할당을 빼려고 한 번 먼저 푼다.
@@ -1189,14 +1189,17 @@ class RouteCallScannerTest {
         assertTrue(found > 5_000 && hidden > 5_000, "found $found, hidden $hidden")
     }
 
-    /** 안쪽 범위부터 [regexLocalDeclaration]으로 찾고, 값을 모르는 모양으로 묶은 자리가 더 가깝거나 그런 범위를 만나면 멈춘다. */
+    /** 안쪽 범위부터 [regexLocalDeclaration]으로 찾고, 값을 모르는 모양으로 묶은 자리나 매개변수(머리의 `이름:`)가 더 가까우면 멈춘다. */
     private fun regexLocalDeclaration(file: RouteSourceFile, name: String, offset: Int): RouteLocal? {
         val uninitialized = Regex("\\b(?:val|var)\\s+${Regex.escape(name)}\\b(?!\\s*(?::[^=\\n]+)?=(?!=))")
+        val parameter = Regex("\\b${Regex.escape(name)}\\s*:")
         for (scope in file.localScopes(offset)) {
             val nearest = uninitialized.findAll(file.masked.substring(0, scope.end.coerceAtMost(file.masked.length)), scope.start)
                 .lastOrNull { it.range.last < offset && file.inScope(it.range.first, offset) }
             regexLocalDeclaration(file, scope, name, offset)?.let { local -> return local.takeIf { nearest == null || nearest.range.first < it.offset } }
-            if (file.binds(scope, name)) return null
+            val header = file.masked.substring(0, scope.bodyStart.coerceAtLeast(scope.start))
+            val named = parameter.findAll(header, scope.start).any { it.range.first < offset && file.inScope(it.range.first, offset) }
+            if (nearest != null || named || scope.parameters.any { it.name == name }) return null
         }
         return null
     }

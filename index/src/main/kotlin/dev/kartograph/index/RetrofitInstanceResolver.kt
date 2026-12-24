@@ -192,8 +192,10 @@ internal class RetrofitInstanceResolver(
             return buildConfig.values(file, name, referencePackage)
         }
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                return if (isVal) baseValues(file, file.code.substring(range), range.first, budget) else null
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared -> return if (local.isVal) baseValues(file, file.code.substring(local.initializer), local.initializer.first, budget) else null
+                LocalName.Hidden -> return null
+                null -> Unit
             }
             if (scopes.parameter(file, name, offset) != null) return null
         }

@@ -91,22 +91,33 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     }
 
     /**
-     * 같은 함수에서 [offset] 앞에 선언된 지역 변수의 (val 여부, 초기식 범위)다. Kotlin `val`·`var`, Java `Retrofit x =`·`var x =`·
-     * `String x =`를 본다.
+     * [offset]에서 쓴 이름 [name]의 가장 가까운 지역 선언이다. 지역 이름이 아니거나 감싸는 함수의 매개변수([parameter])면 null이고, 그때만
+     * 호출자가 매개변수·상수·속성으로 넘어간다.
      */
-    fun localInitializer(file: RouteSourceFile, name: String, offset: Int): Pair<Boolean, IntRange>? {
+    fun local(file: RouteSourceFile, name: String, offset: Int): LocalName? {
+        if (file.isJava) return javaInitializer(file, name, offset)
+        val binding = file.localBinding(name, offset) ?: return null
+        binding.declaration?.let { return LocalName.Declared(it.isVal, it.initializerOffset until it.initializerOffset + it.initializer.length) }
+        val own = binding.parameterOf != null && binding.parameterOf === file.enclosingFunction(offset) && parameter(file, name, offset) != null
+        return if (own) null else LocalName.Hidden
+    }
+
+    /** [local]이 초기식 있는 선언일 때 그 (val 여부, 초기식 범위)다. 가려진 이름도 null이므로 다른 후보로 넘어가는 호출자는 [local]을 쓴다. */
+    fun localInitializer(file: RouteSourceFile, name: String, offset: Int): Pair<Boolean, IntRange>? =
+        (local(file, name, offset) as? LocalName.Declared)?.let { it.isVal to it.initializer }
+
+    /** 같은 함수에서 [offset] 앞에 선언된 Java 지역 변수(`Retrofit x =`·`var x =`·`String x =`)다. */
+    private fun javaInitializer(file: RouteSourceFile, name: String, offset: Int): LocalName.Declared? {
         val function = file.enclosingFunction(offset) ?: return null
         val escaped = Regex.escape(name)
-        val pattern = if (file.isJava) Regex("\\b(final\\s+)?(?:[A-Za-z_][\\w.]*(?:<[^;=()]*>)?)\\s+$escaped\\s*=(?!=)")
-        else Regex("\\b(val|var)\\s+$escaped\\b\\s*(?::[^=\\n]+)?=(?!=)")
+        val pattern = Regex("\\b(final\\s+)?(?:[A-Za-z_][\\w.]*(?:<[^;=()]*>)?)\\s+$escaped\\s*=(?!=)")
         val searchStart = function.bodyStart.coerceAtLeast(function.start)
         val match = pattern.findAll(file.masked.substring(0, offset.coerceAtMost(file.masked.length)), searchStart)
             .lastOrNull { file.inScope(it.range.first, offset) } ?: return null
         val start = match.range.last + 1
         // Java 지역 변수는 다시 대입되지 않았을 때만(사실상 final) 값으로 본다.
-        val isVal = if (file.isJava) !Regex("(?<![\\w.])$escaped\\s*=(?![=>])").containsMatchIn(file.masked.substring(start, offset.coerceAtLeast(start)))
-        else match.groupValues[1] == "val"
-        return isVal to (start until file.statementEnd(start))
+        val isVal = !Regex("(?<![\\w.])$escaped\\s*=(?![=>])").containsMatchIn(file.masked.substring(start, offset.coerceAtLeast(start)))
+        return LocalName.Declared(isVal, start until file.statementEnd(start))
     }
 
     /** [offset]을 감싸는 함수의 [name] 매개변수다. */
@@ -148,6 +159,15 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     private companion object {
         val RETURN = Regex("\\breturn\\b(?!@)")
     }
+}
+
+/** 지역 이름 하나를 찾은 결과다([SourceScopes.local]). */
+internal sealed interface LocalName {
+    /** 초기식 있는 지역 선언이다. [isVal]이 거짓이면 값을 증명하지 않는다. */
+    class Declared(val isVal: Boolean, val initializer: IntRange) : LocalName
+
+    /** 더 가까운 람다·반복 변수나 캡처한 매개변수가 이름을 묶었고 값은 모른다. 같은 이름의 다른 선언으로 넘어가면 안 된다. */
+    data object Hidden : LocalName
 }
 
 /** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
