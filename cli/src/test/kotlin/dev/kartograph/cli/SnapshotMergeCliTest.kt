@@ -222,41 +222,71 @@ class SnapshotMergeCliTest {
         assertContains(rejected.second, "merged snapshot exceeds 1 MiB; use --compact or increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}")
     }
 
+    /**
+     * `lib`의 `Outer`가 중첩 class의 private 상수를 읽고 `app`의 `Main`이 `Outer`를 부르는 두 모듈을 만든다. 같은 class root를 한 번에
+     * 캡처한 snapshot과, 모듈별로 캡처해 합친 snapshot을 돌려준다.
+     *
+     * javac는 Keys.LIMIT 읽기를 iconst_3으로 바꿔 field 읽기 간선을 남기지 않는다. lib만 캡처하면 진입점이 없어 Outer가 도달하지 않고,
+     * 합친 그래프에서 app의 main이 Outer에 닿은 뒤에야 중첩 범위가 열린다.
+     */
+    private fun captureSplitConstant(project: Path, entry: Boolean, keyName: Boolean = false, vararg options: String): Pair<QuerySnapshot, QuerySnapshot> {
+        val libClasses = Files.createDirectories(project.resolve("lib/build/classes"))
+        val appClasses = Files.createDirectories(project.resolve("app/build/classes"))
+        fun write(relative: String, text: String) = project.resolve(relative).also { Files.createDirectories(it.parent); Files.writeString(it, text) }
+        fun compile(output: Path, classpath: Path?, source: Path) {
+            val arguments = listOf("-d", output.toString()) + (classpath?.let { listOf("-cp", it.toString()) } ?: emptyList())
+            assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, *(arguments + source.toString()).toTypedArray()))
+        }
+        // [keyName]이면 Keys에 실제 호출로도 닿는다. 그때 Keys는 인라인 상수 근거 없이 도달한다.
+        val named = if (keyName) " public static String name() { return Keys.keyName(); }" else ""
+        compile(libClasses, null, write("lib/src/lib/Outer.java", "package lib; public class Outer { " +
+            "static class Keys { private static final int LIMIT = 3; static String keyName() { return \"limit\"; } } " +
+            "public static int limit() { return Keys.LIMIT; }$named }"))
+        // 대조군의 Main은 진입점(public static main)이 아니라 어디서도 Outer에 닿지 않는다.
+        val method = if (entry) "public static void main(String[] args)" else "static void start()"
+        compile(appClasses, libClasses, write("app/src/app/Main.java",
+            "package app; public class Main { $method { System.out.println(lib.Outer.limit()${if (keyName) " + lib.Outer.name()" else ""}); } }"))
+        fun snapshot(vararg arguments: String): String =
+            run("snapshot", *arguments, *options).also { assertEquals(0, it.first, it.second) }.stdout
+        val single = snapshot("--project", project.toString(), "--classes", appClasses.toString(), "--classes", libClasses.toString())
+        val lib = project.resolve("lib/build/snapshot.json")
+        val app = project.resolve("app/build/snapshot.json")
+        val bindings = project.resolve("app/build/bindings.json")
+        Files.writeString(lib, snapshot("--project", project.resolve("lib").toString(), "--classes", libClasses.toString(), "--scope", ":lib:jvm"))
+        Files.writeString(app, snapshot("--project", project.resolve("app").toString(), "--classes", appClasses.toString(),
+            "--classpath", libClasses.toString(), "--scope", ":app:jvm"))
+        val slot = QuerySnapshotCodec.parse(Files.readString(app)).provenance!!.inputs.single { it.role == "classpath" }.path
+        Files.writeString(bindings, ExternalInputBindingsCodec.render(mapOf(slot to libClasses.toString())))
+        val merged = run("snapshot", "merge", "--project", project.toString(),
+            "--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString(),
+            "--module", "lib", "--graph-file", lib.toString(), "--input-bindings-output", project.resolve("out/bindings.json").toString())
+        assertEquals(0, merged.first, merged.second)
+        return QuerySnapshotCodec.parse(single) to QuerySnapshotCodec.parse(merged.stdout)
+    }
+
+    @Test
+    fun `merge with private members derives each external member entry once at the place one capture reports`(@TempDir root: Path) {
+        val (single, merged) = captureSplitConstant(root.resolve("entry"), entry = true, keyName = true, "--include-private-members")
+        assertTrue(single.includePrivateMembers && merged.includePrivateMembers)
+        fun entries(snapshot: QuerySnapshot) = snapshot.retention.filter { it.reason == RetentionReason.EXTERNAL_MEMBER_ENTRY }
+        assertTrue(entries(single).any { it.nodeId.value.startsWith("method:app/Main#main") }, single.retention.toString())
+        // 구성원 근거에 구성원 경로를 붙인 것과 합친 그래프에서 다시 넓힌 것이 같은 정점에 둘 남지 않는다.
+        assertEquals(single.retention.size, merged.retention.size, merged.retention.joinToString("\n"))
+        assertEquals(merged.retention.size, merged.retention.map { it.nodeId to it.reason }.distinct().size, merged.retention.joinToString("\n"))
+        assertEquals(single.retention.map { it.nodeId to it.reason }.toSet(), merged.retention.map { it.nodeId to it.reason }.toSet())
+        // 외부 진입 member의 위치는 그 정점의 위치다. 한 번에 캡처한 결과와 같다.
+        assertEquals(entries(single).map { it.nodeId to it.location }.toSet(), entries(merged).map { it.nodeId to it.location }.toSet())
+        assertEquals(entries(merged).map { merged.graph.nodes.getValue(it.nodeId).location }, entries(merged).map { it.location })
+
+        // 진입점이 없으면 어느 쪽에도 근거가 없다.
+        val (idleSingle, idleMerged) = captureSplitConstant(root.resolve("idle"), entry = false, keyName = true, "--include-private-members")
+        assertEquals(idleSingle.retention.map { it.nodeId to it.reason }.toSet(), idleMerged.retention.map { it.nodeId to it.reason }.toSet())
+        assertEquals(idleSingle.retention.size, idleMerged.retention.size)
+    }
+
     @Test
     fun `merge keeps the owner of an inlined private constant exactly as one capture of the same classes does`(@TempDir root: Path) {
-        // javac는 Keys.LIMIT 읽기를 iconst_3으로 바꿔 field 읽기 간선을 남기지 않는다. lib만 캡처하면 진입점이 없어 Outer가
-        // 도달하지 않고, 합친 그래프에서 app의 main이 Outer에 닿은 뒤에야 중첩 범위가 열린다.
-        fun capture(project: Path, entry: Boolean): Pair<QuerySnapshot, QuerySnapshot> {
-            val libClasses = Files.createDirectories(project.resolve("lib/build/classes"))
-            val appClasses = Files.createDirectories(project.resolve("app/build/classes"))
-            fun write(relative: String, text: String) = project.resolve(relative).also { Files.createDirectories(it.parent); Files.writeString(it, text) }
-            fun compile(output: Path, classpath: Path?, source: Path) {
-                val options = listOf("-d", output.toString()) + (classpath?.let { listOf("-cp", it.toString()) } ?: emptyList())
-                assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, *(options + source.toString()).toTypedArray()))
-            }
-            compile(libClasses, null, write("lib/src/lib/Outer.java", "package lib; public class Outer { " +
-                "static class Keys { private static final int LIMIT = 3; } public static int limit() { return Keys.LIMIT; } }"))
-            // 대조군의 Main은 진입점(public static main)이 아니라 어디서도 Outer에 닿지 않는다.
-            val method = if (entry) "public static void main(String[] args)" else "static void start()"
-            compile(appClasses, libClasses, write("app/src/app/Main.java",
-                "package app; public class Main { $method { System.out.println(lib.Outer.limit()); } }"))
-            fun snapshot(vararg arguments: String): String =
-                run("snapshot", *arguments).also { assertEquals(0, it.first, it.second) }.stdout
-            val single = snapshot("--project", project.toString(), "--classes", appClasses.toString(), "--classes", libClasses.toString())
-            val lib = project.resolve("lib/build/snapshot.json")
-            val app = project.resolve("app/build/snapshot.json")
-            val bindings = project.resolve("app/build/bindings.json")
-            Files.writeString(lib, snapshot("--project", project.resolve("lib").toString(), "--classes", libClasses.toString(), "--scope", ":lib:jvm"))
-            Files.writeString(app, snapshot("--project", project.resolve("app").toString(), "--classes", appClasses.toString(),
-                "--classpath", libClasses.toString(), "--scope", ":app:jvm"))
-            val slot = QuerySnapshotCodec.parse(Files.readString(app)).provenance!!.inputs.single { it.role == "classpath" }.path
-            Files.writeString(bindings, ExternalInputBindingsCodec.render(mapOf(slot to libClasses.toString())))
-            val merged = run("snapshot", "merge", "--project", project.toString(),
-                "--module", "app", "--graph-file", app.toString(), "--input-bindings", bindings.toString(),
-                "--module", "lib", "--graph-file", lib.toString(), "--input-bindings-output", project.resolve("out/bindings.json").toString())
-            assertEquals(0, merged.first, merged.second)
-            return QuerySnapshotCodec.parse(single) to QuerySnapshotCodec.parse(merged.stdout)
-        }
+        fun capture(project: Path, entry: Boolean) = captureSplitConstant(project, entry)
         val keys = NodeId("class:lib/Outer\$Keys")
         val limit = NodeId("field:lib/Outer\$Keys#LIMIT:I")
         fun reasons(snapshot: QuerySnapshot) = snapshot.retention.map { it.nodeId to it.reason }.toSet()

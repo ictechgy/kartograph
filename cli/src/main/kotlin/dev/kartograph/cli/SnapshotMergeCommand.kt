@@ -118,7 +118,7 @@ internal object SnapshotMergeCommand {
         val suppressed = members.flatMap { it.snapshot.suppressed }.filterTo(mutableSetOf()) { it in graph.nodes }
         // 구성원 근거는 모듈 안에서 도달한 class만 보고 계산됐다. 합친 그래프에서 새로 도달한 class의 범위 상수와 private 보고의
         // 외부 진입 member를 다시 넓혀, 같은 class root를 한 번에 캡처한 결과와 도달·보존이 같게 한다.
-        val retention = DefaultRetention.expandReached(graph, SnapshotAggregation.retention(members), first.includePrivateMembers)
+        val retention = DefaultRetention.expandReached(graph, SnapshotAggregation.reachabilitySeeds(members), first.includePrivateMembers)
         val snapshot = QuerySnapshot(graph, retention, limitations, suppressed,
             first.includePrivateMembers, revision = first.revision, scope = label, provenance = provenance,
             // 구성원 문서의 marker가 아니라 이 명령이 방금 만든 graph의 관측 결과를 기준으로 한다.
