@@ -175,8 +175,9 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 
     /**
      * Kotlin [type]의 `val`·`var`가 없는 주 생성자 매개변수가 [offset]에서 보이는지 본다. 그 타입의 머리, 속성 초기식, 초기화 블록이고 거기에
-     * 쓴 람다·익명 객체·지역 타입 안도 포함한다(그 익명 객체의 메서드도 매개변수를 붙잡는다). [type]의 멤버 함수와 속성 접근자, 멤버로
-     * 선언한 중첩 타입 안에서는 보이지 않는다 — `class NotAProp(client: Api) { fun f() = client.get(…) }`의 `client`는 바깥 선언이다.
+     * 쓴 람다·지역 함수·익명 객체·지역 타입 안도 포함한다(`init { fun load() = client.get(…) }`의 지역 함수와 익명 객체의 메서드도
+     * 매개변수를 붙잡는다). [type]의 몸체에 직접 선언한 멤버 함수와 속성 접근자, 멤버로 선언한 중첩 타입 안에서는 보이지 않는다 —
+     * `class NotAProp(client: Api) { fun f() = client.get(…) }`의 `client`는 바깥 선언이다.
      * 보조 생성자의 몸체는 가리지 않는다.
      */
     fun constructorParameterVisible(file: RouteSourceFile, type: RouteTypeDecl, offset: Int): Boolean {
@@ -184,9 +185,10 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         val scope = file.memberScopeTypes(offset)
         val inner = scope.takeWhile { it !== type }
         if (inner.size == scope.size || inner.any(file::isNestedMember) || file.inAccessor(offset, type)) return false
-        // [type] 안에서 [offset]을 감싸는 가장 바깥 함수가 [type]의 멤버 함수면 그 몸체다. 초기식 안 익명 객체의 메서드는 아니다.
+        // [type] 안에서 [offset]을 감싸는 가장 바깥 함수가 [type]의 멤버 함수면 그 몸체다. 초기화 블록·초기식에 선언한 지역 함수와 거기에
+        // 쓴 익명 객체의 메서드는 초기화 코드의 일부라 매개변수를 붙잡는다.
         val function = file.functions.filter { it.start > type.start && offset in it.start..it.end }.minByOrNull { it.start }
-        return function == null || file.memberScopeTypes(function.start).firstOrNull() !== type
+        return function == null || file.isLocalFunction(function) || file.memberScopeTypes(function.start).firstOrNull() !== type
     }
 
     /** [owners] 사슬 바로 아래에 선언한 [name] 속성들이다. 빈 사슬이면 파일 최상위다. */

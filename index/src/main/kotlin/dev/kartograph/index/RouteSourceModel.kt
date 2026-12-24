@@ -68,8 +68,17 @@ internal class RouteSourceFile(
      */
     private val anonymousTypes: List<RouteTypeDecl> by lazy { collectAnonymousTypes() }
 
+    /** 문장이 오는 자리에 선언한 Kotlin 함수의 시작 위치들이다([isLocalFunction]). [functions]를 모으면서 채우므로 그보다 먼저 둔다. */
+    private val localFunctions = HashSet<Int>()
+
     /** 함수 선언이다. */
     val functions: List<RouteFunctionDecl> = if (isJava) collectJavaMethods() else collectKotlinFunctions()
+
+    /**
+     * Kotlin [function]이 지역 함수인지 본다 — 함수 몸체, 람다, 초기화 블록, 속성 초기식의 블록처럼 문장이 오는 자리에 선언했다. 타입 몸체
+     * 바로 아래에 선언한 멤버 함수와 최상위 함수는 아니다. 초기화 블록의 지역 함수는 그 타입의 멤버가 아니라 초기화 코드의 일부다.
+     */
+    fun isLocalFunction(function: RouteFunctionDecl): Boolean = function.start in localFunctions
 
     /** 이름 → 파일 안 상수 선언들이다. 같은 이름이 여러 컨테이너에 있을 수 있다. */
     val constants: Map<String, List<RouteConstant>> = collectConstants().groupBy { it.name }
@@ -916,6 +925,7 @@ internal class RouteSourceFile(
     private fun collectKotlinFunctions(): List<RouteFunctionDecl> {
         val matches = KOTLIN_FUN.findAll(masked).toList()
         val local = statementPositions(matches.map { it.range.first })
+        localFunctions += local
         return matches.mapNotNull { match -> kotlinFunction(match, match.range.first in local) }
     }
 
