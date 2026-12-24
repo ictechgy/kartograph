@@ -623,8 +623,45 @@ internal class RouteSourceFile(
         var before = newline - 1
         while (before >= 0 && masked[before].isWhitespace()) before--
         if (before < 0 || masked[before] in CONTINUATION_END) return true
-        val after = skipWhitespace(newline + 1)
-        return masked.startsWith("?.", after) || masked.startsWith("?:", after) || masked.getOrNull(after)?.let { it in CONTINUATION_START } == true
+        return startsContinuation(skipWhitespace(newline + 1))
+    }
+
+    /** [after]에서 시작하는 줄이 앞 줄의 식을 잇는 연산자·멤버 접근으로 시작하는지 본다. */
+    private fun startsContinuation(after: Int): Boolean =
+        masked.startsWith("?.", after) || masked.startsWith("?:", after) || masked.getOrNull(after)?.let { it in CONTINUATION_START } == true
+
+    /**
+     * [last]의 문자가 [CONTINUATION_END]에 있어도 피연산자를 기다리는 연산자가 아니라 식의 끝인지 본다 — 후위 `!!`·`++`·`--`, 타입 인자를
+     * 닫는 `>`(`value is List<*>`), Kotlin의 nullable 표기 `?`(`x as String?`)다. 이것을 미완성 연산자로 읽으면 다음 줄의 `return`이 앞
+     * 식에 붙는다. [expressionContinuesAfter]만 쓴다. [statementEnd]는 예전 판정([continuesAfter]) 그대로다 — 거기서 길게 읽은 초기식은 값을
+     * 모르는 식으로 남을 뿐 다른 문장을 지우지 않는다.
+     */
+    private fun endsOperand(last: Int): Boolean = when (masked[last]) {
+        '!' -> masked.getOrNull(last - 1) == '!'
+        '+', '-' -> masked.getOrNull(last - 1) == masked[last]
+        '>' -> closesTypeArguments(last)
+        '?' -> !isJava
+        else -> false
+    }
+
+    /**
+     * [close]의 `>`가 타입 인자 목록을 닫는지 본다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자(이름, `.`, `,`, `?`, `*`, 공백)만 있고 그 `<`가
+     * 이름에 붙어 있을 때다. 비교(`a < b && c >`)와 화살표(`->`)는 아니다.
+     */
+    private fun closesTypeArguments(close: Int): Boolean {
+        var depth = 0
+        var index = close
+        while (index >= 0) {
+            val character = masked[index]
+            when {
+                character == '>' -> { if (masked.getOrNull(index - 1) == '-') return false; depth++ }
+                character == '<' -> if (--depth == 0) return masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) == true
+                Character.isJavaIdentifierPart(character) || character in " \t.,?*" -> Unit
+                else -> return false
+            }
+            index--
+        }
+        return false
     }
 
     /** [from]부터 공백([Char.isWhitespace])을 건너뛴 첫 위치다. 끝까지 공백이면 [masked]의 길이다. */
@@ -928,14 +965,17 @@ internal class RouteSourceFile(
     }
 
     /**
-     * 줄바꿈 뒤에도 식 몸체가 이어지는지 본다. [continuesAfter]가 보는 연산자·멤버 접근에 더해, 줄을 넘겨 쓸 수 있는 낱말(`else`, `as`,
-     * `catch`, `finally`)로 다음 줄이 시작하거나 앞 줄이 `else`로 끝나면 이어진다.
+     * 줄바꿈 뒤에도 식 몸체가 이어지는지 본다. 앞 줄이 피연산자를 기다리는 연산자로 끝나거나 다음 줄이 연산자·멤버 접근으로 시작하면
+     * 이어진다([continuesAfter]와 같은 문자 집합이고 [endsOperand]만 뺀다). 줄을 넘겨 쓸 수 있는 낱말(`else`, `as`, `catch`, `finally`)로
+     * 다음 줄이 시작하거나 앞 줄이 `else`로 끝나도 이어진다.
      */
     private fun expressionContinuesAfter(newline: Int): Boolean {
-        if (continuesAfter(newline)) return true
-        if (LINE_CONTINUATION_WORD.matchAt(masked, skipWhitespace(newline + 1)) != null) return true
         var before = newline
         while (before > 0 && masked[before - 1].isWhitespace()) before--
+        // 앞 줄이 연산자 문자로 끝나도 후위 연산자나 타입 표기의 끝이면 식은 거기서 끝난다. 다음 줄의 `return`은 바깥 함수의 문장이다.
+        if (before == 0 || masked[before - 1] in CONTINUATION_END && !endsOperand(before - 1)) return true
+        val after = skipWhitespace(newline + 1)
+        if (startsContinuation(after) || LINE_CONTINUATION_WORD.matchAt(masked, after) != null) return true
         return masked.startsWith("else", before - 4) && masked.getOrNull(before - 5)?.let(Character::isJavaIdentifierPart) != true
     }
 

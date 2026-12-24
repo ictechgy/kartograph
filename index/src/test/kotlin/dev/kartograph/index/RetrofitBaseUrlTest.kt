@@ -222,6 +222,90 @@ class RetrofitBaseUrlTest {
     }
 
     @Test
+    fun `a local function ending in a postfix operator or a type argument does not swallow the next return`() {
+        val names = listOf("BangApi", "SoleApi", "ListApi", "NullableApi", "CountApi", "ChainApi", "CompareApi", "ElvisApi")
+        names.forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun bangProvider(flag: Boolean, value: String?): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://primary.example/").build()
+                fun prefix() = value!!
+                return Retrofit.Builder().baseUrl("https://secondary.example/").build()
+            }
+            fun bangApi(flag: Boolean, value: String?) = bangProvider(flag, value).create(BangApi::class.java)
+
+            fun soleProvider(value: String?): Retrofit {
+                fun prefix() = value!!
+                return Retrofit.Builder().baseUrl("https://sole.example/").build()
+            }
+            fun soleApi(value: String?) = soleProvider(value).create(SoleApi::class.java)
+
+            fun listProvider(value: Any): Retrofit {
+                fun isList() = value is List<*>
+                return Retrofit.Builder().baseUrl("https://list.example/").build()
+            }
+            fun listApi(value: Any) = listProvider(value).create(ListApi::class.java)
+
+            fun nullableProvider(value: Any?): Retrofit {
+                fun text() = value as String?
+                return Retrofit.Builder().baseUrl("https://nullable.example/").build()
+            }
+            fun nullableApi(value: Any?) = nullableProvider(value).create(NullableApi::class.java)
+
+            fun countProvider(): Retrofit {
+                var count = 0
+                fun next() = count++
+                return Retrofit.Builder().baseUrl("https://count.example/").build()
+            }
+            fun countApi() = countProvider().create(CountApi::class.java)
+
+            fun chainProvider(cached: Retrofit?): Retrofit {
+                fun spare(): Retrofit = cached!!
+                    .let { return Retrofit.Builder().baseUrl("https://wrong.example/").build() }
+                return Retrofit.Builder().baseUrl("https://chain.example/").build()
+            }
+            fun chainApi(cached: Retrofit?) = chainProvider(cached).create(ChainApi::class.java)
+
+            fun compareProvider(left: Int, limit: Int?): Retrofit {
+                fun bigger(): Boolean = left >
+                    (limit ?: return false)
+                return Retrofit.Builder().baseUrl("https://compare.example/").build()
+            }
+            fun compareApi(left: Int, limit: Int?) = compareProvider(left, limit).create(CompareApi::class.java)
+
+            fun elvisProvider(cached: Retrofit?): Retrofit {
+                fun spare(): Retrofit = cached ?:
+                    return Retrofit.Builder().baseUrl("https://wrong.example/").build()
+                return Retrofit.Builder().baseUrl("https://elvis.example/").build()
+            }
+            fun elvisApi(cached: Retrofit?) = elvisProvider(cached).create(ElvisApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 후위 `!!`·`++`, 타입 인자를 닫는 `>`, nullable 표기 `?`는 식의 끝이다. 다음 줄의 return은 바깥 provider의 반환이다.
+        assertEquals(listOf("root primary.example /status", "root secondary.example /status"), hosts("bang"))
+        assertEquals(listOf("root sole.example /status"), hosts("sole"))
+        assertEquals(listOf("root list.example /status"), hosts("list"))
+        assertEquals(listOf("root nullable.example /status"), hosts("nullable"))
+        assertEquals(listOf("root count.example /status"), hosts("count"))
+        // 실제로 이어지는 식은 지역 함수의 것이고 그 안의 return도 지역 함수의 반환이다: `!!` 다음 줄의 멤버 접근, 피연산자를 기다리는
+        // 비교 `>`, `?:` 뒤의 return.
+        assertEquals(listOf("root chain.example /status"), hosts("chain"))
+        assertEquals(listOf("root compare.example /status"), hosts("compare"))
+        assertEquals(listOf("root elvis.example /status"), hosts("elvis"))
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
     fun `an inline builder resolves relative, rooted, climbing and absolute paths against a literal base`() {
         write(
             "src/main/kotlin/dev/example/api/UsersApi.kt",
