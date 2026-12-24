@@ -851,7 +851,8 @@ internal class RouteSourceFile(
         if (name in JAVA_KEYWORDS) return@mapNotNull null
         // `record Pair(int left) {`는 반환 타입이 `record`인 메서드가 아니라 타입 머리다.
         if (types.any { it.name == name && it.start in match.range && masked.startsWith("record", it.start) }) return@mapNotNull null
-        val open = masked.indexOf('(', match.range.first + match.value.indexOf(name))
+        // 이름이 머리의 어노테이션 인자에도 나올 수 있으므로(`@Foo(value = 1) int value()`) 이름 자리에서 괄호를 찾는다.
+        val open = masked.indexOf('(', match.groups[1]!!.range.last)
         val close = parameterEnd(open).takeIf { it > open } ?: return@mapNotNull null
         val bodyStart = masked.indexOf('{', close).takeIf { it >= 0 } ?: return@mapNotNull null
         val parameters = callArguments(this, open, close).mapNotNull(::javaParameter)
@@ -994,9 +995,18 @@ internal class RouteSourceFile(
         val KOTLIN_FUN = Regex("\\bfun\\b")
         val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:[A-Za-z_][\\w.<>?, ]*\\.\\s*)?[A-Za-z_]\\w*\\s*$")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")
+        /** Java 어노테이션 하나다. 이름은 한정할 수 있고(`@dagger.Provides`), 인자는 괄호 한 겹까지 품는다. */
+        private const val JAVA_ANNOTATION = "@[A-Za-z_][\\w.]*(?:\\s*\\((?:[^()]|\\([^()]*\\))*\\))?"
+
+        /**
+         * Java 메서드 머리다. 어노테이션과 수식어는 어느 순서로든 섞이고(`public @NonNull Response intercept(`), 메서드 자신의 타입
+         * 매개변수(`<T> T create(`)와 그 뒤의 타입 어노테이션이 반환 타입 앞에 올 수 있다. 이름은 가린 뷰에서 읽으므로 어노테이션
+         * 인자의 문자열은 공백이다.
+         */
         val JAVA_METHOD = Regex(
-            "(?m)^[ \\t]*(?:@\\w+(?:\\([^)]*\\))?\\s+)*(?:(?:public|protected|private|static|final|synchronized|abstract|default|native)\\s+)*" +
-                "[A-Za-z_][\\w.<>\\[\\],? ]*\\s+([A-Za-z_]\\w*)\\s*\\([^;{]*\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\{",
+            "(?m)^[ \\t]*(?:(?:$JAVA_ANNOTATION|public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\\s+)*" +
+                "(?:<[^;{}()]*>\\s*(?:$JAVA_ANNOTATION\\s+)*)?" +
+                "[A-Za-z_][\\w.<>\\[\\],?@ ]*\\s+([A-Za-z_]\\w*)\\s*\\([^;{]*\\)\\s*(?:throws\\s+[\\w.,\\s]+)?\\{",
         )
         val JAVA_KEYWORDS = setOf("if", "for", "while", "switch", "catch", "synchronized", "return", "new", "else", "try", "do")
         val ANNOTATION = Regex("@[A-Za-z_][\\w.]*(?::[A-Za-z_]\\w*)?(?:\\s*\\([^)]*\\))?")
