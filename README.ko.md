@@ -221,6 +221,14 @@ kartograph snapshot --classes path/to/classes --project . \
 kartograph query UserService --graph-file graph.snapshot.json --depth 2 --limit 100
 ```
 
+snapshot은 기본 64 MiB까지 쓰고 읽는다. 큰 앱에서는 무손실 압축 형식으로 쓰고 쓰는 쪽과 읽는 쪽의 상한을 함께 올린다.
+`routes`·`bridges`·`schema`도 `--graph-file`과 함께 `--snapshot-max-mib`를 받는다(미출시).
+
+```bash
+kartograph snapshot --compact --snapshot-max-mib 1024 --classes path/to/classes --project . > graph.snapshot.json
+kartograph routes --role client --project . --graph-file graph.snapshot.json --snapshot-max-mib 1024
+```
+
 저장 질의는 현재 소스나 규칙을 다시 읽지 않으며 `saved-graph` 한계를 표시한다. 소스나 규칙이 바뀌면 다시 캡처한다.
 일반 `graph --format json` 출력에는 보존 문맥이 없으므로 snapshot 대신 쓸 수 없다.
 

@@ -227,6 +227,14 @@ kartograph snapshot --classes path/to/classes --project . \
 kartograph query UserService --graph-file graph.snapshot.json --depth 2 --limit 100
 ```
 
+Snapshots are written and read up to 64 MiB by default. For a large app, write the lossless compact form and raise the
+bound on both sides; `routes`, `bridges` and `schema` accept `--snapshot-max-mib` with `--graph-file` too (unreleased).
+
+```bash
+kartograph snapshot --compact --snapshot-max-mib 1024 --classes path/to/classes --project . > graph.snapshot.json
+kartograph routes --role client --project . --graph-file graph.snapshot.json --snapshot-max-mib 1024
+```
+
 Saved queries do not reread current sources or rules and report a `saved-graph` limitation. Recapture after changes.
 Ordinary `graph --format json` output lacks retention context and cannot be used as a query snapshot.
 

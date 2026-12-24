@@ -16,6 +16,11 @@
   상수 식을 선언 위치가 아니라 호출 위치에서 풀어 호출자의 지역 `val`이 섞였다. 풀지 못한 명시 import, 람다·반복문 매개변수,
   상수가 아닌 멤버, 물려받았을 수 있는 이름은 이제 다른 후보로 넘어가지 않고 dynamic이다. 그래서 범위 밖의 상수로 확정되던 일부
   사실이 dynamic으로 바뀔 수 있다. Retrofit·Spring base URL의 상수도 같은 규칙을 쓴다.
+- `routes`·`bridges`·`schema`가 64 MiB를 넘는 `--graph-file`을 원인 없이 거부하던 문제를 고친다. 세 명령도 `--snapshot-max-mib`
+  (1..1024, `--graph-file` 필요)를 받고, `query`를 포함해 snapshot이 없음·상한 초과(실제 크기와 상한)·형식 오류·읽기 실패를 구분해
+  알린다. 문구는 고정이며 경로나 입력 원문을 싣지 않는다. 스캔 자체의 실패 문구와 종료 코드(2)는 그대로다.
+- snapshot 크기 오류가 이미 쓴 `--compact`나 이미 최대인 `--snapshot-max-mib`를 다시 권하지 않고, 상한을 올리면 읽는 명령에도 같은
+  값이 필요하다고 알린다(`snapshot`·`snapshot merge`).
 - 라이브러리 body가 부르는 재정의(`Thread`가 부르는 `Runnable.run`, `sortedWith`가 부르는 `Comparator.compare`, 외부 abstract
   callback, `java.lang.Object`의 `equals`·`hashCode`·`toString`·`finalize`·`clone`)를 소유 project 타입이 도달할 때만
   새 `libraryCallbackModel` origin 간선으로 잇는다(`EdgeOrigin.LIBRARY_CALLBACK_MODEL`, enum 끝에 추가해 기존 ordinal 유지).
