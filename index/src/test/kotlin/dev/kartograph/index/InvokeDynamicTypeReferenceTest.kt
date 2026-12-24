@@ -158,8 +158,7 @@ class InvokeDynamicTypeReferenceTest {
         val other = Handle(Opcodes.H_INVOKEVIRTUAL, "java/lang/Object", "toString", "()Ljava/lang/String;", false)
         val constant = ConstantDynamic("same", "Ljava/lang/Object;",
             handle("demo/Helper", "same", "(${LOOKUP_ARGUMENTS}Ljava/lang/Object;)Ljava/lang/Object;"), receive)
-        val link = handle("demo/Helper", "link", "(Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;" +
-            "Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+        val link = handle("demo/Helper", "link", "(${LINK_ARGUMENTS}Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
         val passed = mapOf<String, MethodVisitor.() -> Unit>(
             "constant and direct" to { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link, constant, receive) },
             "direct twice" to { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link, receive, receive) },
@@ -168,27 +167,58 @@ class InvokeDynamicTypeReferenceTest {
             "loaded constant" to { visitLdcInsn(constant) },
         )
         for ((name, instruction) in passed) {
-            val app = ClassWriter(0).apply {
-                visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/App", null, "java/lang/Object", null)
-                constantMethod("run", instruction)
-                visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "main", "([Ljava/lang/String;)V", null, null).apply {
-                    visitCode(); visitMethodInsn(Opcodes.INVOKESTATIC, "demo/App", "run", "()Ljava/lang/Object;", false)
-                    visitInsn(Opcodes.POP); visitInsn(Opcodes.RETURN); visitMaxs(1, 1); visitEnd()
-                }
-                visitEnd()
-            }.toByteArray()
-            Files.write(classes.resolve("demo/App.class"), app)
+            val onlyApp = writeApp(root.resolve("only"), classes, instruction)
 
-            val graph = ClassFileIndexer().indexWithObservations(listOf(classes), listOf(library)).graph
-            val result = ReachabilityAnalyzer.analyze(graph, DefaultRetention.find(graph, emptyList(), emptyList()))
-            assertEquals(setOf("class:demo/Unused"), DeadFindings.collect(graph, result).mapTo(mutableSetOf()) { it.nodeId.value }, name)
-
+            assertEquals(setOf("class:demo/Unused"), deadClasses(classes, library), name)
             // Payload를 지우면 JVM이 handle을 해석하다 실패한다.
             runApp(classes, library)
-            val stripped = Files.createDirectories(root.resolve("stripped/demo")).also { Files.write(it.resolve("App.class"), app) }.parent
-            val failure = assertFailsWith<InvocationTargetException>(name) { runApp(stripped, library) }
-            assertTrue(generateSequence(failure as Throwable) { it.cause }.any { "demo/Payload" in it.message.orEmpty() }, "$name: ${failure.cause}")
+            assertPayloadMissing(name, onlyApp, library)
         }
+    }
+
+    @Test
+    fun `types of an external bootstrap signature stay reachable`(@TempDir root: Path) {
+        // 정적 인자가 없는 varargs나 null 상수를 받는 매개변수의 타입은 App의 부트스트랩 handle signature에만 남는다.
+        val payload = "package demo; public class Payload { }"
+        val classes = compileJava(root.resolve("app"), "Payload" to payload)
+        val library = compileJava(root.resolve("library"), "Helper" to """
+            package demo;
+            import java.lang.invoke.*;
+            public class Helper {
+                public static CallSite varargs(MethodHandles.Lookup lookup, String name, MethodType type, Payload... values) {
+                    return new ConstantCallSite(MethodHandles.constant(Object.class, "length=" + values.length));
+                }
+                public static CallSite typed(MethodHandles.Lookup lookup, String name, MethodType type, Payload value) {
+                    return new ConstantCallSite(MethodHandles.constant(Object.class, "null=" + (value == null)));
+                }
+                public static CallSite untyped(MethodHandles.Lookup lookup, String name, MethodType type, Object value) {
+                    return new ConstantCallSite(MethodHandles.constant(Object.class, "null=" + (value == null)));
+                }
+            }
+        """, "Payload" to payload)
+        Files.delete(library.resolve("demo/Payload.class"))
+        val nothing = ConstantDynamic("nothing", "Ljava/lang/Object;",
+            handle("java/lang/invoke/ConstantBootstraps", "nullConstant", "($LOOKUP_ARGUMENTS)Ljava/lang/Object;"))
+        fun link(name: String, last: String) = handle("demo/Helper", name, "($LINK_ARGUMENTS$last)Ljava/lang/invoke/CallSite;")
+        val external = setOf("demo/App", "demo/Helper")
+        for ((bootstrap, arguments, expected) in listOf(
+            Triple(link("varargs", "[Ldemo/Payload;"), emptyArray<Any>(), "length=0"),
+            Triple(link("typed", "Ldemo/Payload;"), arrayOf<Any>(nothing), "null=true"),
+        )) {
+            val onlyApp = writeApp(root.resolve("only"), classes) { visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", bootstrap, *arguments) }
+
+            assertEquals(expected, runApp(classes, library))
+            assertPayloadMissing(bootstrap.name, onlyApp, library)
+            assertEquals(emptySet(), deadClasses(classes, library), bootstrap.name)
+            assertEquals(external + "demo/Payload", demoReferences(onlyApp), bootstrap.name)
+        }
+        // 같은 null 상수를 받아도 signature가 Object면 JVM은 Payload를 찾지 않는다. 이때는 계속 보고해야 한다.
+        val onlyApp = writeApp(root.resolve("only"), classes) {
+            visitInvokeDynamicInsn("make", "()Ljava/lang/Object;", link("untyped", "Ljava/lang/Object;"), nothing)
+        }
+        assertEquals("null=true", runApp(onlyApp, library))
+        assertEquals(setOf("class:demo/Payload"), deadClasses(classes, library))
+        assertEquals(external, demoReferences(onlyApp))
     }
 
     @Test
@@ -196,12 +226,13 @@ class InvokeDynamicTypeReferenceTest {
         val shared = handle("demo/Shared", "shared", "(Ldemo/SharedArgument;)Ldemo/SharedResult;")
         val constant = ConstantDynamic("value", "Ldemo/Value;", handle("demo/Bootstrap", "value", "(Ldemo/BootstrapArgument;)Ldemo/Value;"), shared)
         val facts = facts {
-            visitInvokeDynamicInsn("make", "()V", handle("demo/Link", "link", "()V"), constant, shared)
+            visitInvokeDynamicInsn("make", "()V", handle("demo/Link", "link", "([Ldemo/LinkArgument;)Ldemo/LinkResult;"), constant, shared)
             visitLdcInsn(Handle(Opcodes.H_GETSTATIC, "demo/Holder", "field", "Ldemo/FieldType;", false))
         }
 
         assertEquals(listOf("BOOTSTRAP Link", "STATIC Shared", "BOOTSTRAP Bootstrap"), facts.calls.map { "${it.kind} ${it.owner.removePrefix("demo/")}" })
-        assertEquals(setOf("Bootstrap", "BootstrapArgument", "Caller", "FieldType", "Holder", "Link", "Shared", "SharedArgument", "SharedResult", "Value"),
+        assertEquals(setOf("Bootstrap", "BootstrapArgument", "Caller", "FieldType", "Holder", "Link", "LinkArgument", "LinkResult", "Shared",
+            "SharedArgument", "SharedResult", "Value"),
             facts.edges.references("method:demo/Caller#run()V").mapTo(mutableSetOf()) { it.removePrefix("demo/") })
     }
 
@@ -273,6 +304,35 @@ class InvokeDynamicTypeReferenceTest {
         return classes
     }
 
+    /** `main`이 [instruction]을 한 번 실행하는 `demo.App`을 [classes]에 더하고, 그 class만 있는 class root를 [directory]에 만든다. */
+    private fun writeApp(directory: Path, classes: Path, instruction: MethodVisitor.() -> Unit): Path {
+        val app = ClassWriter(0).apply {
+            visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "demo/App", null, "java/lang/Object", null)
+            constantMethod("run", instruction)
+            visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "main", "([Ljava/lang/String;)V", null, null).apply {
+                visitCode(); visitMethodInsn(Opcodes.INVOKESTATIC, "demo/App", "run", "()Ljava/lang/Object;", false)
+                visitInsn(Opcodes.POP); visitInsn(Opcodes.RETURN); visitMaxs(1, 1); visitEnd()
+            }
+            visitEnd()
+        }.toByteArray()
+        for (root in listOf(classes, directory)) Files.write(Files.createDirectories(root.resolve("demo")).resolve("App.class"), app)
+        return directory
+    }
+
+    private fun deadClasses(classes: Path, library: Path): Set<String> {
+        val graph = ClassFileIndexer().indexWithObservations(listOf(classes), listOf(library)).graph
+        val result = ReachabilityAnalyzer.analyze(graph, DefaultRetention.find(graph, emptyList(), emptyList()))
+        return DeadFindings.collect(graph, result).mapTo(mutableSetOf()) { it.nodeId.value }
+    }
+
+    private fun demoReferences(root: Path): Set<String> =
+        ExternalReferenceScanner().scan(listOf(root)).filterTo(mutableSetOf()) { it.startsWith("demo/") }
+
+    private fun assertPayloadMissing(name: String, vararg roots: Path) {
+        val failure = assertFailsWith<InvocationTargetException>(name) { runApp(*roots) }
+        assertTrue(generateSequence(failure as Throwable) { it.cause }.any { "demo/Payload" in it.message.orEmpty() }, "$name: ${failure.cause}")
+    }
+
     private fun runApp(vararg roots: Path): Any? = URLClassLoader(roots.map { it.toUri().toURL() }.toTypedArray(), null)
         .use { loader -> loader.loadClass("demo.App").getMethod("run").invoke(null) }
 
@@ -295,6 +355,7 @@ class InvokeDynamicTypeReferenceTest {
     }
 
     private companion object {
+        const val LINK_ARGUMENTS = "Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
         const val LOOKUP_ARGUMENTS = "Ljava/lang/invoke/MethodHandles\$Lookup;Ljava/lang/String;Ljava/lang/Class;"
     }
 

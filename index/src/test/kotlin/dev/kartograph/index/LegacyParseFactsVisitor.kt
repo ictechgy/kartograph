@@ -270,7 +270,7 @@ internal class LegacyParseFactsVisitor : ClassVisitor(Opcodes.ASM9) {
                 edges += GraphEdge(methodId, JvmNodeId.classId(bootstrapMethodHandle.owner), EdgeKind.REFERENCE)
                 calls += ExternalCall(methodId, bootstrapMethodHandle.owner, bootstrapMethodHandle.name,
                     bootstrapMethodHandle.desc, InvocationKind.BOOTSTRAP, sourceLocation(currentLine), ordinal)
-                constantReferences(listOf(descriptor), bootstrapMethodArguments.toList(), ordinal)
+                constantReferences(listOf(descriptor, bootstrapMethodHandle.desc), bootstrapMethodArguments.toList(), ordinal)
             }
 
             private fun constantReferences(own: List<String>, arguments: List<Any?>, ordinal: Int) {

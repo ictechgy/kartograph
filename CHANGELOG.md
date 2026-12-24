@@ -136,10 +136,10 @@
   우연히 보존되던 Data Binding의 `DataBinderMapper` 구현은 `RUNTIME_ENTRY_POINT`로 직접 보존한다.
 - `invokedynamic`의 descriptor와 bootstrap 인자(class·method type·동적 상수)에만 나오는 class로 `REFERENCE` 간선을 잇는다. lambda로만
   만드는 functional interface가 `unreachable`로 보고되던 문제다. 동적 상수(`CONSTANT_Dynamic`)를 만드는 부트스트랩 메서드와 그 인자에
-  중첩된 method handle, `ldc`로 읽는 동적 상수·method handle은 호출로도 잇고, 상수로 넘기는 모든 method handle의 signature에 나오는
-  타입도 참조로 잇는다. 전에는 JVM이 실제로 부르는 그 메서드의 class와 외부 메서드의 signature에만 나오는 class가
+  중첩된 method handle, `ldc`로 읽는 동적 상수·method handle은 호출로도 잇고, 부트스트랩과 상수로 넘기는 모든 method handle의
+  signature에 나오는 타입도 참조로 잇는다. 전에는 JVM이 실제로 부르는 그 메서드의 class와 외부 메서드의 signature에만 나오는 class가
   `unreachable`로 보고됐다. graph·snapshot·query와 `cycles`·`rules`·`metrics`가 읽는 의존 간선이
-  늘어난다.
+  늘어난다. `graph --include-external-stubs`에는 lambda마다 `LambdaMetafactory` signature의 `java/lang/invoke` 타입으로 가는 간선도 더해진다.
 - `impact --git-base`가 index·base tree 목록을 흘려 읽어, 추적 파일이 많아 목록이 4 MiB를 넘는 저장소에서도 동작한다. 변경 경로 출력이
   제한을 넘으면 Git 종료 코드 대신 그 제한을 알린다.
 - `cycles`가 대표 순환으로 두 정점의 상호 순환을 먼저 찾고, 없으면 제한된 수의 시작점에서 가장 짧은 순환을 고른다. 전에는 첫 정점을

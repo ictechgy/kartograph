@@ -733,6 +733,8 @@ internal class FactsVisitor : ClassVisitor(Opcodes.ASM9) {
                 // 만들어지는 functional interface·캡처 타입과 class 상수 인자는 다른 명령에 남지 않고 여기에만 있을 수 있다.
                 val types = linkedSetOf<String>()
                 addDescriptorClassNames(descriptor, types)
+                // 인자로 넘기는 handle처럼 부트스트랩 handle의 signature도 JVM이 해석한다. 인자가 없는 varargs의 타입은 여기에만 남는다.
+                addDescriptorClassNames(bootstrapMethodHandle.desc, types)
                 addConstants(bootstrapMethodArguments.asList(), types, ordinal)
             }
 
