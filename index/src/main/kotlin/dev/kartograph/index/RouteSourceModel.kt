@@ -756,7 +756,9 @@ internal class RouteSourceFile(
                 }
                 // 이름 둘이 공백만 두고 이어지면 중위 호출이다(`a < scale out b, b >`). 앞 이름이 수식어나 어노테이션일 때만 타입이다.
                 Character.isJavaIdentifierPart(character) -> if (followsOperand(index)) return -1
-                character.isWhitespace() || character in ".,?@" -> Unit
+                // 이름에 붙여 쓴 `@`는 타입 어노테이션이 아니라 라벨 식이다(`a < this@Bounds.limit, b >`).
+                character == '@' -> if (masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) == true) return -1
+                character.isWhitespace() || character in ".,?" -> Unit
                 else -> return -1
             }
             index--
@@ -824,13 +826,14 @@ internal class RouteSourceFile(
 
     /**
      * [end]에서 끝나는 이름이 `@`로 시작하는 어노테이션 이름인지 본다. 한정한 이름은 점 양쪽에 공백이나 주석을 둘 수 있다(`@app. Tag`,
-     * `@app .Tag`, `@app. /* 주석 */ Tag`). 점 없이 이어진 이름은 다른 낱말이다(`scale out`).
+     * `@app .Tag`, `@app. /* 주석 */ Tag`). 점 없이 이어진 이름은 다른 낱말이고(`scale out`), 이름에 붙여 쓴 `@`는 라벨이다(`this@Bounds`).
      */
     private fun isAnnotationName(end: Int): Boolean {
         var index = end
         while (index >= 0 && Character.isJavaIdentifierPart(masked[index])) {
             index -= wordEndingAt(index).length
-            if (masked.getOrNull(index) == '@') return true
+            // 이름 바로 뒤의 `@`는 라벨이다(`this@Bounds.min()`). 어노테이션이 아니다.
+            if (masked.getOrNull(index) == '@') return masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) != true
             index = skipWhitespaceBack(index)
             if (masked.getOrNull(index) != '.') return false
             index = skipWhitespaceBack(index - 1)
@@ -1103,20 +1106,19 @@ internal class RouteSourceFile(
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
         // 수신 타입이 함수 타입인 확장 함수(`fun (() -> String).invoke(…)`)는 읽지 않는다 — 함수 타입이 아닌 값을 받지 않는다.
-        if (isExtension && isFunctionType(receiver.removeSuffix(".").trim().let { it.substring(typeParametersEnd(it)) })) return null
+        if (isExtension && isFunctionReceiver(receiver.removeSuffix(".").trim())) return null
         val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null
         return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension, receiverType?.first, receiverType?.second.orEmpty())
     }
 
     /**
-     * 함수 머리에서 수신 타입의 꺾쇠와 괄호 안을 비운 모양이다(` Map<String, () -> String>.invoke` → ` Map<>.invoke`). 그 안은 타입
-     * 표기라 화살표, 탭, 줄바꿈, 매개변수 이름이 올 수 있어 [FUN_HEADER]로 보지 않는다. 맨 앞의 타입 매개변수 목록은 그대로 둔다.
+     * 함수 머리에서 꺾쇠와 괄호 안을 비운 모양이다(` <T : () -> String> Map<String, T>.invoke` → ` <> Map<>.invoke`). 타입 매개변수
+     * 목록과 수신 타입의 그 안은 타입 표기라 화살표, 탭, 줄바꿈, 매개변수 이름이 올 수 있어 [FUN_HEADER]로 보지 않는다.
      */
     private fun headerShape(header: String): String {
-        val start = typeParametersEnd(header)
-        val shape = StringBuilder(header.substring(0, start))
+        val shape = StringBuilder()
         var depth = 0
-        for (index in start until header.length) {
+        for (index in header.indices) {
             val character = header[index]
             if (character == ')' || character == '>' && header.getOrNull(index - 1) != '-') depth--
             if (depth <= 0) shape.append(character)
@@ -1125,10 +1127,19 @@ internal class RouteSourceFile(
         return shape.toString()
     }
 
-    /** [header]가 타입 매개변수 목록(`<T>`)으로 시작하면 그 목록 바로 뒤의 위치다. 아니면 0이다. */
-    private fun typeParametersEnd(header: String): Int {
-        val open = header.indexOfFirst { !it.isWhitespace() }
-        return if (open >= 0 && header[open] == '<') angleEnd(header, open) + 1 else 0
+    /**
+     * 확장 함수 머리의 수신 타입 표기 [text]가 함수 타입인지 본다 — 함수 타입 표기이거나(`(() -> String)`), 함수 타입을 상한으로 둔 자기
+     * 타입 매개변수다(`<T : () -> String> T`).
+     */
+    private fun isFunctionReceiver(text: String): Boolean {
+        val end = if (text.startsWith("<")) angleEnd(text, 0) + 1 else 0
+        val rest = text.substring(end)
+        return isFunctionType(rest) || typeParameters(text.substring(0, end)).any { (name, bound) -> name == plainTypeName(rest) && isFunctionType(bound) }
+    }
+
+    /** 타입 매개변수 목록 원문(`<T : Bound, reified R>`)에 적은 (이름, 상한 원문)들이다. 상한이 없으면 빈 문자열이다. */
+    private fun typeParameters(list: String): List<Pair<String, String>> = typeArgumentTexts("T$list").map { parameter ->
+        IDENTIFIER.findAll(parameter.substringBefore(':')).lastOrNull()?.value.orEmpty() to parameter.substringAfter(':', "").trim()
     }
 
     /**
@@ -1141,7 +1152,7 @@ internal class RouteSourceFile(
         val parameters = HashSet<String>()
         if (rest.startsWith("<")) {
             val close = angleEnd(rest, 0).takeIf { it > 0 } ?: return null
-            IDENTIFIER.findAll(rest.substring(1, close).replace(Regex(":[^,]*"), "")).mapTo(parameters) { it.value }
+            typeParameters(rest.substring(0, close + 1)).mapTo(parameters) { it.first }
             rest = rest.substring(close + 1).trim()
         }
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
@@ -1371,10 +1382,10 @@ internal class RouteSourceFile(
 
         /**
          * `fun`과 매개변수 목록 사이의 머리다: (타입 매개변수) (수신 타입`.`) 이름. 수신 타입의 타입 인자는 별표(`Comparable<*>`)도 되고,
-         * 수신 타입이나 그 타입 인자는 괄호로 묶을 수 있다(`(String).invoke`, `List<(String)>.invoke`). 수신 타입의 꺾쇠와 괄호 안은 비운
+         * 수신 타입이나 그 타입 인자는 괄호로 묶을 수 있다(`(String).invoke`, `List<(String)>.invoke`). 꺾쇠와 괄호 안은 비운
          * 모양([headerShape])으로 본다.
          */
-        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:(?:$NAME_HEAD|\\()(?:$NAME_PART|[.<>?,*()\\s])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
+        val FUN_HEADER = Regex("^\\s*(?:<>\\s*)?(?:(?:$NAME_HEAD|\\()(?:$NAME_PART|[.<>?,*()\\s])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
         val FUN_NAME_TAIL = Regex("$NAME_HEAD$NAME_PART*$")
         val LINE_CONTINUATION_WORD = Regex("(?:else|as|catch|finally)\\b")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")
@@ -1579,6 +1590,39 @@ internal fun withoutTypeParentheses(text: String): String {
  * 표기는 아니다(`(Map<Int, () -> String>)`).
  */
 internal fun isFunctionType(text: String): Boolean = withoutTypeParentheses(text).let { it.startsWith('(') || hasOuterArrow(it) }
+
+/** 함수 타입 표기 하나의 매개변수 타입 원문들, 반환 타입 원문, 함수 타입 전체가 nullable인지다([functionTypeTexts]). */
+internal class FunctionTypeTexts(val parameters: List<String>, val result: String, val nullable: Boolean)
+
+/**
+ * 함수 타입 표기 [text]를 매개변수 타입들과 반환 타입으로 가른다(`(id: Int, String) -> List<Int>` → `Int`, `String`과 `List<Int>`).
+ * 함수 타입을 묶은 괄호는 벗기고 그 뒤의 `?`는 nullable로 읽는다(`((Int) -> String)?`). 매개변수 목록으로 시작하지 않는 표기 —
+ * 함수 타입이 아니거나, 수신 타입(`Site.() -> Unit`), `suspend`, 어노테이션이 붙은 함수 타입 — 는 null이다.
+ */
+internal fun functionTypeTexts(text: String): FunctionTypeTexts? {
+    var type = withoutTypeParentheses(text)
+    var nullable = false
+    // 여기까지 남은 바깥 괄호는 함수 타입을 묶은 것이다([withoutTypeParentheses]).
+    while (type.startsWith('(') && !hasOuterArrow(type)) {
+        val grouped = type.trimEnd('?').trimEnd()
+        if (!grouped.endsWith(')')) return null
+        nullable = nullable || grouped.length < type.length
+        type = grouped.substring(1, grouped.length - 1).trim()
+    }
+    if (!type.startsWith('(')) return null
+    var depth = 0
+    val close = type.indices.firstOrNull { index ->
+        when (type[index]) { '(' -> depth++; ')' -> depth-- }
+        depth == 0
+    } ?: return null
+    // 매개변수 목록 바로 뒤가 화살표가 아니면 묶은 수신 타입이다(`(Int).(String) -> String`).
+    val result = type.substring(close + 1).trim().takeIf { it.startsWith("->") }?.removePrefix("->")?.trim() ?: return null
+    val parameters = typeArgumentTexts("T<${type.substring(1, close)}>").filter { it.isNotEmpty() }.map { it.replace(FUNCTION_PARAMETER_NAME, "") }
+    return FunctionTypeTexts(parameters, result, nullable)
+}
+
+/** 함수 타입의 매개변수에 붙인 이름이다(`(id: Int) -> String`의 `id:`). */
+private val FUNCTION_PARAMETER_NAME = Regex("^[A-Za-z_]\\w*\\s*:\\s*")
 
 /** [type]의 꺾쇠와 괄호 밖에 화살표(`->`)가 있는지 본다. 있으면 [type] 자신이 함수 타입이다. */
 private fun hasOuterArrow(type: String): Boolean {

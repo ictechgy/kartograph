@@ -461,6 +461,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * - 표준 타입은 프로젝트 타입이 아니고, 프로젝트 타입은 상속할 수 없는 표준 타입([FINAL_TYPES])이 아니다.
      * - 표준 타입 인자의 타입 인자도 같은 방법으로 견준다(`List<List<String>>`은 `MutableList<List<Int>>` 값을 받지 않고,
      *   `List<List<Number>>`는 받는다).
+     * - 함수 타입 인자([ResolvedType.Function])는 표준 타입이 아니고(`Map<String, () -> String>`은 `Map<String, String>` 값을 받지
+     *   않는다), 함수 타입끼리는 매개변수 수가 같아야 하며 반환 타입은 그대로, 매개변수 타입은 거꾸로 견준다([typeMayReceive]).
      * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인
      *   인자도 견주지 않는다.
      *
@@ -473,21 +475,37 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard, exact: Boolean = false): Boolean {
         if (!exact && receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
         val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
-        return value.arguments.indices.all { index ->
-            val given = value.arguments[index]
-            val same = exact || index in invariant
-            when (val expected = receiver.arguments[index]) {
-                is ResolvedType.Standard -> when (given) {
-                    is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
-                        if (same) expected.name == given.name && expected.nullable == given.nullable
-                        else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
-                    is ResolvedType.Project -> !same && expected.name !in FINAL_TYPES
-                    else -> true
-                }
-                is ResolvedType.Project -> given !is ResolvedType.Standard
-                else -> true
-            }
+        return value.arguments.indices.all { index -> typeMayReceive(value.arguments[index], receiver.arguments[index], exact || index in invariant) }
+    }
+
+    /**
+     * 타입 인자 자리에서 [expected] 타입이 [given] 타입의 값을 받을 수 있는지 본다. 받지 못한다고 증명한 때만 거짓이다
+     * ([typeArgumentsMayMatch]의 규칙이다).
+     *
+     * @param same 참이면 두 타입이 같은 타입이어야 하는 자리다(불변인 자리와 그 안쪽)
+     */
+    private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean): Boolean = when (expected) {
+        is ResolvedType.Standard -> when (given) {
+            is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
+                if (same) expected.name == given.name && expected.nullable == given.nullable
+                else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
+            is ResolvedType.Project -> !same && expected.name !in FINAL_TYPES
+            // 함수 타입의 값은 표준 타입 가운데 `Any`일 뿐이다.
+            is ResolvedType.Function -> !same && expected.name == "Any" && (expected.nullable || !given.nullable)
+            else -> true
         }
+        is ResolvedType.Project -> given !is ResolvedType.Standard
+        is ResolvedType.Function -> when (given) {
+            // 표의 표준 타입은 함수 타입을 구현하지 않는다. `Nothing`은 표에 없어 읽지 못한 타입으로 남는다.
+            is ResolvedType.Standard -> false
+            // 함수 타입은 반환 타입에 공변이고 매개변수 타입에 반공변이다: `() -> Int`는 `() -> Number`이고 `(Number) -> Unit`은 `(Int) -> Unit`이다.
+            is ResolvedType.Function -> given.parameters.size == expected.parameters.size &&
+                (if (same) expected.nullable == given.nullable else expected.nullable || !given.nullable) &&
+                typeMayReceive(given.result, expected.result, same) &&
+                given.parameters.indices.all { typeMayReceive(expected.parameters[it], given.parameters[it], same) }
+            else -> true
+        }
+        else -> true
     }
 
     /** 타입 이름 하나를 푼 결과다([resolveTypeName]). */
@@ -497,10 +515,17 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
         /**
          * Kotlin 표준 타입이다. [name]은 [STANDARD_SUPERTYPES]의 단순 이름이다. [arguments]는 표기에 적은 타입 인자를 같은 자리에서 푼
-         * 것이고, 이름 하나로 읽지 못한 인자(`*`, `out T`, 함수 타입)는 [Unknown]이다. 타입 인자를 적지 않았거나 읽지 않았으면 비어 있다.
+         * 것이고, 함수 타입 인자는 [Function], 그 밖에 이름 하나로 읽지 못한 인자(`*`, `out T`)는 [Unknown]이다. 타입 인자를 적지 않았거나
+         * 읽지 않았으면 비어 있다.
          * [nullable]은 타입 인자로 쓴 표기가 `?`로 끝났는지이고(`List<String?>`의 `String?`), 그 밖의 자리에서는 읽지 않는다.
          */
         class Standard(val name: String, val arguments: List<ResolvedType> = emptyList(), val nullable: Boolean = false) : ResolvedType
+
+        /**
+         * 타입 인자로 적은 함수 타입이다(`(Int) -> String`, `(() -> String)?`). [parameters]와 [result]는 매개변수 타입과 반환 타입을 푼
+         * 것이다. 수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 읽지 않고 [Unknown]으로 둔다([functionTypeTexts]).
+         */
+        class Function(val parameters: List<ResolvedType>, val result: ResolvedType, val nullable: Boolean) : ResolvedType
 
         /**
          * 색인에도 표준 타입 표에도 없는 이름이다 — 라이브러리 타입이거나 감싸는 선언의 타입 매개변수다. 어느 쪽이든 프로젝트 타입이나
@@ -522,17 +547,21 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         val refs = typesNamed(file, typeName.split('.'), offset)
         if (!refs.isNullOrEmpty()) return ResolvedType.Project(refs)
         standardTypeName(file, typeName)?.let { name ->
-            return ResolvedType.Standard(name, arguments.map { argument ->
-                when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
-                    null -> ResolvedType.Unknown
-                    is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
-                    else -> resolved
-                }
-            })
+            return ResolvedType.Standard(name, arguments.map { resolveTypeArgument(file, it, offset) })
         }
         // import한 이름을 색인이 모르면 라이브러리 타입이다. 그 밖에 답을 못 낸 이름은 더 가까운 선언이 있다는 뜻이다.
         return if (head in typeAliasNames || refs == null && explicitImports(file, head).isEmpty()) ResolvedType.Unknown else ResolvedType.Other
     }
+
+    /** 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. */
+    private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType =
+        when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
+            null -> functionTypeTexts(argument)?.let { function ->
+                ResolvedType.Function(function.parameters.map { resolveTypeArgument(file, it, offset) }, resolveTypeArgument(file, function.result, offset), function.nullable)
+            } ?: ResolvedType.Unknown
+            is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
+            else -> resolved
+        }
 
     /** 프로젝트가 `typealias`로 선언한 이름 전부다. 다른 패키지에서 import해 쓴 별칭도 무엇을 가리키는지 모른다. */
     private val typeAliasNames: Set<String> by lazy { files.flatMapTo(HashSet()) { it.typeAliases } }

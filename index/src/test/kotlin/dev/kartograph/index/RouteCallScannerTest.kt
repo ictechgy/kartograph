@@ -1518,6 +1518,69 @@ class RouteCallScannerTest {
                 val call: (String) -> Int = { it.length }
                 fun use() = call("/shadowed-function-body-property")
             }
+            class FunctionValueArguments {
+                operator fun Map<String, () -> String>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-function-values-on-text-values")
+                fun number(call: Map<String, Int>) = call("/real-function-values-on-number-values")
+                fun arity(call: Map<String, (Int) -> String>) = call("/real-function-values-on-other-arity")
+                fun result(call: Map<String, () -> Int>) = call("/real-function-values-on-other-result")
+                fun key(call: Map<Int, () -> String>) = call("/real-function-values-on-other-key")
+                fun same(call: Map<String, () -> String>) = call("/shadowed-function-values-same")
+                fun nothingResult(call: Map<String, () -> Nothing>) = call("/shadowed-function-values-nothing-result")
+                fun nothing(call: Map<String, Nothing>) = call("/shadowed-function-values-nothing")
+            }
+            class FunctionElements {
+                operator fun List<() -> String>.invoke(path: String) = path.length
+                fun text(call: List<String>) = call("/real-function-elements-on-text-elements")
+                fun same(call: List<() -> String>) = call("/shadowed-function-elements-same")
+            }
+            class CovariantFunctionValues {
+                operator fun Map<String, (Int) -> Number>.invoke(path: String) = path.length
+                fun narrowerResult(call: Map<String, (Int) -> Int>) = call("/shadowed-function-values-narrower-result")
+                fun widerParameter(call: Map<String, (Number) -> Number>) = call("/shadowed-function-values-wider-parameter")
+                fun named(call: Map<String, (id: Int) -> Number>) = call("/shadowed-function-values-named-parameter")
+                fun otherParameter(call: Map<String, (String) -> Number>) = call("/real-function-values-other-parameter")
+                fun widerResult(call: Map<String, (Int) -> Any>) = call("/real-function-values-wider-result")
+                fun nullable(call: Map<String, ((Int) -> Number)?>) = call("/real-function-values-nullable")
+            }
+            class InvariantFunctionElements {
+                operator fun MutableList<() -> Number>.invoke(path: String) = path.length
+                fun narrower(call: MutableList<() -> Int>) = call("/real-invariant-function-narrower-result")
+                fun same(call: MutableList<() -> Number>) = call("/shadowed-invariant-function-same")
+            }
+            class TextValuesReceiver {
+                operator fun Map<String, String>.invoke(path: String) = path.length
+                fun functions(call: Map<String, () -> String>) = call("/real-text-values-on-function-values")
+            }
+            class AnyValuesReceiver {
+                operator fun Map<String, Any>.invoke(path: String) = path.length
+                fun functions(call: Map<String, () -> String>) = call("/shadowed-any-values-on-function-values")
+            }
+            class BoundedFunctionValues(val call: Map<String, () -> String>) {
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-bounded-function-values-constructor-property")
+            }
+            class BoundedFunctionValuesBody {
+                val call: Map<String, () -> String> = emptyMap()
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-bounded-function-values-body-property")
+            }
+            class BoundedFunctionValuesOtherKey(val call: Map<Int, () -> String>) {
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/real-bounded-function-values-other-key")
+            }
+            class BoundedParameterFunctionValues(val call: (Map<String, (Int) -> String>)) {
+                operator fun <T : (Int) -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-bounded-parameter-function-values")
+            }
+            class TwoParameterBound(val call: Map<Int, (Int, Int) -> String>) {
+                operator fun <T : (Int, Int) -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/real-two-parameter-bound-other-key")
+            }
+            class BoundedFunctionReceiver {
+                operator fun <T : () -> String> T.invoke(path: String) = path.length
+                fun other(call: Int) = call("/real-bounded-function-receiver-other-value")
+            }
             """,
         )
         val document = scan(wrappers)
@@ -1533,14 +1596,21 @@ class RouteCallScannerTest {
         // 묶은 타입의 타입 인자가 함수 타입이어도 벗긴다(`(Map<Int, () -> String>)`) — 함수 타입을 묶은 괄호(`(() -> String)?`)만 남긴다.
         // 수신 타입의 타입 인자가 함수 타입이어도(`Map<String, () -> String>.invoke`), 그 안에 탭이나 줄바꿈이 있어도 확장 함수로 읽는다.
         // 수신 타입 자체가 함수 타입인 확장 함수는 다른 타입의 값을 받지 않는다. 속성의 타입도 매개변수의 타입과 같게 읽는다.
+        // 타입 인자인 함수 타입도 견준다: `Map<String, () -> String>`은 `Map<String, String>`이나 매개변수 수, 반환 타입이 다른 함수의
+        // 맵을 받지 않고, 반환 타입이 좁거나 `Nothing`인 함수의 맵은 받는다. 함수 타입을 상한으로 둔 타입 매개변수가 있어도
+        // (`fun <T : () -> String> Map<String, T>.invoke`) 확장 함수로 읽는다.
         assertEquals(
             listOf(
-                "/real-body-property-map-of-functions", "/real-charsequence-colon-next-line", "/real-charsequence-one-line",
-                "/real-constructor-property-map-of-functions", "/real-function-receiver-other-value", "/real-function-value-receiver",
-                "/real-grouped-element-receiver", "/real-grouped-function-value-receiver", "/real-grouped-list-receiver",
-                "/real-grouped-map-of-functions", "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value",
-                "/real-grouped-receiver-plain-value", "/real-invariant-comparable-key", "/real-invariant-comparable-other",
-                "/real-invariant-comparable-wider", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
+                "/real-body-property-map-of-functions", "/real-bounded-function-receiver-other-value", "/real-bounded-function-values-other-key",
+                "/real-charsequence-colon-next-line", "/real-charsequence-one-line", "/real-constructor-property-map-of-functions",
+                "/real-function-elements-on-text-elements", "/real-function-receiver-other-value", "/real-function-value-receiver",
+                "/real-function-values-nullable", "/real-function-values-on-number-values", "/real-function-values-on-other-arity",
+                "/real-function-values-on-other-key", "/real-function-values-on-other-result", "/real-function-values-on-text-values",
+                "/real-function-values-other-parameter", "/real-function-values-wider-result", "/real-grouped-element-receiver",
+                "/real-grouped-function-value-receiver", "/real-grouped-list-receiver", "/real-grouped-map-of-functions",
+                "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value", "/real-grouped-receiver-plain-value",
+                "/real-invariant-comparable-key", "/real-invariant-comparable-other", "/real-invariant-comparable-wider",
+                "/real-invariant-function-narrower-result", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
                 "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-project-element-on-any",
                 "/real-invariant-supertype-element", "/real-list-of-grouped-maps", "/real-multi-line-function-value-receiver",
                 "/real-named-function-value-receiver", "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-other-element",
@@ -1551,7 +1621,8 @@ class RouteCallScannerTest {
                 "/real-parenthesized-nullable-list", "/real-parenthesized-other-element", "/real-parenthesized-whole-type",
                 "/real-plain-map-of-functions", "/real-plain-property-map-of-functions", "/real-plain-receiver-grouped-value",
                 "/real-plain-receiver-plain-value", "/real-project-element-on-int", "/real-project-element-on-string",
-                "/real-tabbed-function-value-receiver", "/real-tabbed-receiver",
+                "/real-tabbed-function-value-receiver", "/real-tabbed-receiver", "/real-text-values-on-function-values",
+                "/real-two-parameter-bound-other-key",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1712,6 +1783,12 @@ class RouteCallScannerTest {
                 fun infixOut(a: Int, b: Int, scale: Int) = probe("/shadowed-infix-out-comparison", a < scale out (b), b > 2)
                 fun bareInfixOut(a: Int, b: Int, scale: Int) = probe("/shadowed-bare-infix-out-comparison", a < scale out b, b > 2)
                 fun bareInfixShl(a: Int, b: Int, scale: Int) = probe("/shadowed-bare-infix-shl-comparison", a < scale shl b, b > 2)
+                val limit = 1
+                fun label(a: Int, b: Int) = probe("/shadowed-label-comparison", a < this@Comparisons.min(), b > 2)
+                fun labelSpaceDot(a: Int, b: Int) = probe("/shadowed-label-space-dot-comparison", a < this@Comparisons .min(), b > 2)
+                fun labelDotSpace(a: Int, b: Int) = probe("/shadowed-label-dot-space-comparison", a < this@Comparisons. min(), b > 2)
+                fun labelDotComment(a: Int, b: Int) = probe("/shadowed-label-dot-comment-comparison", a < this@Comparisons. /* keep */ min(), b > 2)
+                fun labelProperty(a: Int, b: Int) = probe("/shadowed-label-property-comparison", a < this@Comparisons.limit, b > 2)
             }
             class TooFew {
                 val probe = "tag"
@@ -1729,6 +1806,12 @@ class RouteCallScannerTest {
                 fun infixOut(a: Int, b: Int, scale: Int) = probe("/real-infix-out-comparison", a < scale out (b), b > 2)
                 fun bareInfixOut(a: Int, b: Int, scale: Int) = probe("/real-bare-infix-out-comparison", a < scale out b, b > 2)
                 fun bareInfixShl(a: Int, b: Int, scale: Int) = probe("/real-bare-infix-shl-comparison", a < scale shl b, b > 2)
+                val limit = 1
+                fun label(a: Int, b: Int) = probe("/real-label-comparison", a < this@TooFew.min(), b > 2)
+                fun labelSpaceDot(a: Int, b: Int) = probe("/real-label-space-dot-comparison", a < this@TooFew .min(), b > 2)
+                fun labelDotSpace(a: Int, b: Int) = probe("/real-label-dot-space-comparison", a < this@TooFew. min(), b > 2)
+                fun labelDotComment(a: Int, b: Int) = probe("/real-label-dot-comment-comparison", a < this@TooFew. /* keep */ min(), b > 2)
+                fun labelProperty(a: Int, b: Int) = probe("/real-label-property-comparison", a < this@TooFew.limit, b > 2)
             }
             fun Int.out() = this
             infix fun Int.out(other: Int) = this + other
@@ -1749,12 +1832,15 @@ class RouteCallScannerTest {
         // 후보에서 빼거나 매개변수 둘인 `invoke`를 후보로 넣는다. 비교를 괄호로 감싼 표기와 답이 같아야 한다. 함수 타입의 괄호와 타입
         // 어노테이션의 인자는 타입 인자 안에 올 수 있다. 곱셈의 `*`는 별표 프로젝션이 아니고, 식 뒤의 `out`은 변성 표기가 아니라 멤버
         // 호출이나 중위 호출이다. 이름 둘이 공백만 두고 이어지는 괄호 없는 중위 호출(`scale out b`, `scale shl b`)도 타입 인자가 아니다.
+        // 이름에 붙여 쓴 `@`는 타입 어노테이션이 아니라 라벨이다 — `this@Comparisons .min()`은 점 주변에 공백이나 주석이 있어도 식이다.
         assertEquals(
             listOf(
                 "/real-bare-infix-out-comparison", "/real-bare-infix-shl-comparison", "/real-bare-product-comparison",
                 "/real-call-comparison", "/real-call-with-arguments-comparison", "/real-grouped-product-comparison",
-                "/real-infix-out-comparison", "/real-member-out-comparison", "/real-parenthesized-comparison",
-                "/real-product-after-comparison", "/real-product-comparison", "/real-simple",
+                "/real-infix-out-comparison", "/real-label-comparison", "/real-label-dot-comment-comparison",
+                "/real-label-dot-space-comparison", "/real-label-property-comparison", "/real-label-space-dot-comparison",
+                "/real-member-out-comparison", "/real-parenthesized-comparison", "/real-product-after-comparison",
+                "/real-product-comparison", "/real-simple",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
