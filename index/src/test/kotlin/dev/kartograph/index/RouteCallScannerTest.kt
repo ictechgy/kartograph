@@ -1402,6 +1402,49 @@ class RouteCallScannerTest {
                 fun same(call: (MutableList<(String)>)) = call("/shadowed-parenthesized-same-type")
                 fun whole(call: (MutableList<Int>)) = call("/real-parenthesized-whole-type")
             }
+            class PlainReceiverPlainValue {
+                operator fun String.invoke(path: String) = path.length
+                fun use(call: String) = call("/shadowed-plain-receiver-plain-value")
+                fun other(call: Int) = call("/real-plain-receiver-plain-value")
+            }
+            class PlainReceiverGroupedValue {
+                operator fun String.invoke(path: String) = path.length
+                fun use(call: (String)) = call("/shadowed-plain-receiver-grouped-value")
+                fun other(call: (Int)) = call("/real-plain-receiver-grouped-value")
+            }
+            class GroupedReceiverPlainValue {
+                operator fun (String).invoke(path: String) = path.length
+                fun use(call: String) = call("/shadowed-grouped-receiver-plain-value")
+                fun other(call: Int) = call("/real-grouped-receiver-plain-value")
+            }
+            class GroupedReceiverGroupedValue {
+                operator fun (String).invoke(path: String) = path.length
+                fun use(call: (String)) = call("/shadowed-grouped-receiver-grouped-value")
+                fun other(call: (Int)) = call("/real-grouped-receiver-grouped-value")
+            }
+            class GroupedListReceiver {
+                operator fun (List<String>).invoke(path: String) = path.length
+                fun use(call: (MutableList<String>)) = call("/shadowed-grouped-list-receiver")
+                fun other(call: (MutableList<Int>)) = call("/real-grouped-list-receiver")
+            }
+            class GroupedElementReceiver {
+                operator fun List<(String)>.invoke(path: String) = path.length
+                fun use(call: (MutableList<String>)) = call("/shadowed-grouped-element-receiver")
+                fun other(call: (MutableList<Int>)) = call("/real-grouped-element-receiver")
+            }
+            class FunctionValues {
+                operator fun Map<String, *>.invoke(path: String) = path.length
+                fun use(call: (Map<String, () -> String>)) = call("/shadowed-grouped-map-of-functions")
+                fun other(call: (Map<Int, () -> String>)) = call("/real-grouped-map-of-functions")
+                fun plain(call: Map<Int, () -> String>) = call("/real-plain-map-of-functions")
+                fun nullable(call: (Map<Int, (() -> String)?>)) = call("/real-grouped-map-of-nullable-functions")
+                fun sameNullable(call: (Map<String, (() -> String)?>)) = call("/shadowed-grouped-map-of-nullable-functions")
+            }
+            class FunctionValueElements {
+                operator fun List<Map<String, *>>.invoke(path: String) = path.length
+                fun use(call: List<(Map<String, () -> String>)>) = call("/shadowed-list-of-grouped-maps")
+                fun other(call: List<(Map<Int, () -> String>)>) = call("/real-list-of-grouped-maps")
+            }
             """,
         )
         val document = scan(wrappers)
@@ -1413,17 +1456,22 @@ class RouteCallScannerTest {
         // 쓰거나 끝 쉼표를 붙여도, 이름과 `:` 사이나 `:` 뒤에서 줄을 바꿔도 같은 타입이다. 타입 인자의 타입 인자도 견주고, 불변인
         // 자리에서는 안쪽 타입 인자까지 같아야 한다(`MutableList<List<Number>>`는 `MutableList<List<Int>>`가 아니다).
         // `Comparable`도 그 자리에서는 같은 타입 인자여야 하고, 타입을 묶은 괄호(`List<(Int)>`, `(List<Int>)?`)는 벗기고 읽는다.
+        // 괄호는 값의 타입과 확장 함수의 수신 타입 어느 쪽에 있어도(`(String).invoke`, `List<(String)>.invoke`) 뗀 표기와 답이 같다.
+        // 묶은 타입의 타입 인자가 함수 타입이어도 벗긴다(`(Map<Int, () -> String>)`) — 함수 타입을 묶은 괄호(`(() -> String)?`)만 남긴다.
         assertEquals(
             listOf(
-                "/real-charsequence-colon-next-line", "/real-charsequence-one-line", "/real-invariant-comparable-key",
-                "/real-invariant-comparable-other", "/real-invariant-comparable-wider", "/real-invariant-map-key",
-                "/real-invariant-narrower-nested-element", "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element",
-                "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-nullable-element", "/real-other-element",
+                "/real-charsequence-colon-next-line", "/real-charsequence-one-line", "/real-grouped-element-receiver", "/real-grouped-list-receiver",
+                "/real-grouped-map-of-functions", "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value",
+                "/real-grouped-receiver-plain-value", "/real-invariant-comparable-key", "/real-invariant-comparable-other",
+                "/real-invariant-comparable-wider", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
+                "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-project-element-on-any",
+                "/real-invariant-supertype-element", "/real-list-of-grouped-maps", "/real-nullable-element", "/real-other-element",
                 "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
                 "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
                 "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
                 "/real-other-nested-element", "/real-parenthesized-element", "/real-parenthesized-list", "/real-parenthesized-nullable-list",
-                "/real-parenthesized-other-element", "/real-parenthesized-whole-type", "/real-project-element-on-int",
+                "/real-parenthesized-other-element", "/real-parenthesized-whole-type", "/real-plain-map-of-functions",
+                "/real-plain-receiver-grouped-value", "/real-plain-receiver-plain-value", "/real-project-element-on-int",
                 "/real-project-element-on-string",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
@@ -1583,6 +1631,8 @@ class RouteCallScannerTest {
                 fun groupedProduct(a: Int, b: Int, scale: Int) = probe("/shadowed-grouped-product-comparison", (a < (b * scale)), b > 2)
                 fun memberOut(a: Int, b: Int, scale: Int) = probe("/shadowed-member-out-comparison", a < scale.out(), b > 2)
                 fun infixOut(a: Int, b: Int, scale: Int) = probe("/shadowed-infix-out-comparison", a < scale out (b), b > 2)
+                fun bareInfixOut(a: Int, b: Int, scale: Int) = probe("/shadowed-bare-infix-out-comparison", a < scale out b, b > 2)
+                fun bareInfixShl(a: Int, b: Int, scale: Int) = probe("/shadowed-bare-infix-shl-comparison", a < scale shl b, b > 2)
             }
             class TooFew {
                 val probe = "tag"
@@ -1598,6 +1648,8 @@ class RouteCallScannerTest {
                 fun groupedProduct(a: Int, b: Int, scale: Int) = probe("/real-grouped-product-comparison", (a < (b * scale)), b > 2)
                 fun memberOut(a: Int, b: Int, scale: Int) = probe("/real-member-out-comparison", a < scale.out(), b > 2)
                 fun infixOut(a: Int, b: Int, scale: Int) = probe("/real-infix-out-comparison", a < scale out (b), b > 2)
+                fun bareInfixOut(a: Int, b: Int, scale: Int) = probe("/real-bare-infix-out-comparison", a < scale out b, b > 2)
+                fun bareInfixShl(a: Int, b: Int, scale: Int) = probe("/real-bare-infix-shl-comparison", a < scale shl b, b > 2)
             }
             fun Int.out() = this
             infix fun Int.out(other: Int) = this + other
@@ -1617,12 +1669,13 @@ class RouteCallScannerTest {
         // `a < min(), b > 2`는 비교 둘이다. 그 사이의 쉼표를 타입 인자의 쉼표로 읽으면 인자 셋을 둘로 세어, 매개변수 셋인 `invoke`를
         // 후보에서 빼거나 매개변수 둘인 `invoke`를 후보로 넣는다. 비교를 괄호로 감싼 표기와 답이 같아야 한다. 함수 타입의 괄호와 타입
         // 어노테이션의 인자는 타입 인자 안에 올 수 있다. 곱셈의 `*`는 별표 프로젝션이 아니고, 식 뒤의 `out`은 변성 표기가 아니라 멤버
-        // 호출이나 중위 호출이다.
+        // 호출이나 중위 호출이다. 이름 둘이 공백만 두고 이어지는 괄호 없는 중위 호출(`scale out b`, `scale shl b`)도 타입 인자가 아니다.
         assertEquals(
             listOf(
-                "/real-bare-product-comparison", "/real-call-comparison", "/real-call-with-arguments-comparison",
-                "/real-grouped-product-comparison", "/real-infix-out-comparison", "/real-member-out-comparison",
-                "/real-parenthesized-comparison", "/real-product-after-comparison", "/real-product-comparison", "/real-simple",
+                "/real-bare-infix-out-comparison", "/real-bare-infix-shl-comparison", "/real-bare-product-comparison",
+                "/real-call-comparison", "/real-call-with-arguments-comparison", "/real-grouped-product-comparison",
+                "/real-infix-out-comparison", "/real-member-out-comparison", "/real-parenthesized-comparison",
+                "/real-product-after-comparison", "/real-product-comparison", "/real-simple",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1661,6 +1714,9 @@ class RouteCallScannerTest {
                 fun text() = probe("/shadowed-spaced-text-annotation", emptyMap<String, @Label ("x") Int>())
                 fun star(value: Any) = probe("/shadowed-star-projection", value as Map<String, *>)
                 fun stars() = probe("/shadowed-star-projections", emptyList<Map<*, *>>())
+                fun variance() = probe("/shadowed-variance-words", emptyList<MutableMap<in String, out Int>>())
+                fun modifier() = probe("/shadowed-suspend-word", emptyMap<String, suspend String.() -> Unit>())
+                fun annotated() = probe("/shadowed-annotation-word", emptyMap<String, @Label Int>())
             }
             class ThreeParameters {
                 operator fun invoke(path: String, left: Any, right: Any) = path + left + right
@@ -1678,6 +1734,9 @@ class RouteCallScannerTest {
                 fun text() = probe("/real-spaced-text-annotation", emptyMap<String, @Label ("x") Int>())
                 fun star(value: Any) = probe("/real-star-projection", value as Map<String, *>)
                 fun stars() = probe("/real-star-projections", emptyList<Map<*, *>>())
+                fun variance() = probe("/real-variance-words", emptyList<MutableMap<in String, out Int>>())
+                fun modifier() = probe("/real-suspend-word", emptyMap<String, suspend String.() -> Unit>())
+                fun annotated() = probe("/real-annotation-word", emptyMap<String, @Label Int>())
             }
             """,
         )
@@ -1688,9 +1747,10 @@ class RouteCallScannerTest {
         // 래퍼 호출이다 — 괄호를 뗀 표기(`plain`)와 답이 같아야 한다.
         assertEquals(
             listOf(
-                "/real-annotated-grouped-type", "/real-commented-annotation", "/real-grouped-cast", "/real-grouped-projection",
-                "/real-grouped-receiver", "/real-grouped-type", "/real-nullable-function-type", "/real-plain-type", "/real-spaced-annotation",
-                "/real-spaced-text-annotation", "/real-star-projection", "/real-star-projections",
+                "/real-annotated-grouped-type", "/real-annotation-word", "/real-commented-annotation", "/real-grouped-cast",
+                "/real-grouped-projection", "/real-grouped-receiver", "/real-grouped-type", "/real-nullable-function-type", "/real-plain-type",
+                "/real-spaced-annotation", "/real-spaced-text-annotation", "/real-star-projection", "/real-star-projections",
+                "/real-suspend-word", "/real-variance-words",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )

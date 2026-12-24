@@ -754,7 +754,9 @@ internal class RouteSourceFile(
                     val after = masked.getOrNull(skipWhitespace(index + 1))
                     if (before != '<' && before != ',' || after != '>' && after != ',') return -1
                 }
-                Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?@" -> Unit
+                // 이름 둘이 공백만 두고 이어지면 중위 호출이다(`a < scale out b, b >`). 앞 이름이 수식어나 어노테이션일 때만 타입이다.
+                Character.isJavaIdentifierPart(character) -> if (followsOperand(index)) return -1
+                character.isWhitespace() || character in ".,?@" -> Unit
                 else -> return -1
             }
             index--
@@ -804,6 +806,20 @@ internal class RouteSourceFile(
                 word in VARIANCE_KEYWORDS && masked.getOrNull(skipWhitespaceBack(before - word.length)).let { it == '<' || it == ',' }
             }
         }
+    }
+
+    /**
+     * [start]에서 시작하는 이름 앞에 공백만 두고 식의 이름이 오는지 본다(`scale out b`의 `out`, `scale shl b`의 `shl`). 타입 인자 안에서
+     * 이름 앞에 올 수 있는 이름은 수식어([TYPE_PREFIX_WORDS]: `out Int`, `suspend Site.() -> Unit`)와 타입 어노테이션(`@Tag String`)뿐이다.
+     */
+    private fun followsOperand(start: Int): Boolean {
+        val before = skipWhitespaceBack(start - 1)
+        if (before < 0 || before == start - 1 || !Character.isJavaIdentifierPart(masked[before])) return false
+        val word = wordEndingAt(before)
+        if (word in TYPE_PREFIX_WORDS) return false
+        var name = before - word.length
+        while (name >= 0 && (Character.isJavaIdentifierPart(masked[name]) || masked[name] == '.')) name--
+        return masked.getOrNull(name) != '@'
     }
 
     /** [open]의 `(`가 어노테이션의 인자 목록을 여는지 본다 — 앞이 `@`로 시작하는 이름이다(`@Tag(`, `@pkg.Tag (`, `@Tag /* 주석 */ (`). */
@@ -1042,9 +1058,33 @@ internal class RouteSourceFile(
         return result
     }
 
+    /**
+     * `fun` 뒤 [from]에서 시작하는 함수 머리의 매개변수 목록을 여는 `(`의 위치다. 수신 타입의 괄호는 건너뛴다 — 타입 인자 안의
+     * 괄호(`fun List<(String)>.invoke(…)`)와, 닫는 괄호 뒤에 `.`이나 `?.`이 오는 묶음 괄호(`fun (String).invoke(…)`)다. 그런 머리가
+     * 아니면 첫 `(`다.
+     */
+    internal fun functionParameterListOpen(from: Int): Int? {
+        var angles = 0
+        var index = from
+        while (index < masked.length && masked[index] !in "{}=;") {
+            when (masked[index]) {
+                '<' -> angles++
+                '>' -> if (masked[index - 1] != '-') angles--
+                '(' -> {
+                    val close = balancedEnd(this, index)
+                    val after = skipWhitespace(close + 1).let { if (masked.getOrNull(it) == '?') skipWhitespace(it + 1) else it }
+                    if (close < index || angles <= 0 && masked.getOrNull(after) != '.') return index
+                    index = close
+                }
+            }
+            index++
+        }
+        return masked.indexOf('(', from).takeIf { it >= 0 }
+    }
+
     /** `fun` 하나를 함수 선언으로 읽는다. [local]은 [statementPositions]의 자리다. */
     private fun kotlinFunction(match: MatchResult, local: Boolean): RouteFunctionDecl? {
-        val open = masked.indexOf('(', match.range.last).takeIf { it >= 0 } ?: return null
+        val open = functionParameterListOpen(match.range.last + 1) ?: return null
         // `fun interface`처럼 함수 머리가 아닌 `fun`은 이름과 `(` 사이 모양으로 걸러낸다.
         val header = masked.substring(match.range.last + 1, open)
         if (!FUN_HEADER.matches(header)) return null
@@ -1296,8 +1336,11 @@ internal class RouteSourceFile(
         private const val NAME_HEAD = "[\\p{L}_]"
         private const val NAME_PART = "[\\p{L}\\p{N}_]"
 
-        /** `fun`과 매개변수 목록 사이의 머리다: (타입 매개변수) (수신 타입`.`) 이름. 수신 타입의 타입 인자는 별표(`Comparable<*>`)도 된다. */
-        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:$NAME_HEAD(?:$NAME_PART|[.<>?,* ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
+        /**
+         * `fun`과 매개변수 목록 사이의 머리다: (타입 매개변수) (수신 타입`.`) 이름. 수신 타입의 타입 인자는 별표(`Comparable<*>`)도 되고,
+         * 수신 타입이나 그 타입 인자는 괄호로 묶을 수 있다(`(String).invoke`, `List<(String)>.invoke`). 함수 타입은 받지 않는다.
+         */
+        val FUN_HEADER = Regex("^\\s*(?:<[^()]*?>\\s*)?(?:(?:$NAME_HEAD|\\()(?:$NAME_PART|[.<>?,*() ])*\\.\\s*)?$NAME_HEAD$NAME_PART*\\s*$")
         val FUN_NAME_TAIL = Regex("$NAME_HEAD$NAME_PART*$")
         val LINE_CONTINUATION_WORD = Regex("(?:else|as|catch|finally)\\b")
         val IDENTIFIER_TAIL = Regex("[A-Za-z_]\\w*$")
@@ -1397,6 +1440,8 @@ internal class RouteSourceFile(
 
         /** 타입 인자 앞에 쓰는 변성 표기다. 그 뒤의 괄호는 타입을 묶은 괄호다(`List<out (Int)>`). */
         val VARIANCE_KEYWORDS = setOf("in", "out")
+        /** 타입 인자 안에서 타입 이름 앞에 공백을 두고 오는 낱말이다. Java의 와일드카드 경계(`? extends Site`)도 같은 모양이다. */
+        val TYPE_PREFIX_WORDS = VARIANCE_KEYWORDS + setOf("suspend", "extends", "super")
 
         /** 지역 선언의 머리(`val`·`var`와 이름)다. 해석기가 묻는 이름은 참조 모양(ASCII 식별자)이다. */
         val LOCAL_HEAD: java.util.regex.Pattern = Regex("\\b(val|var)\\s+([A-Za-z_]\\w*)\\b").toPattern()
@@ -1476,7 +1521,8 @@ internal fun plainTypeName(text: String): String? =
 
 /**
  * 타입 표기 전체를 묶은 괄호를 벗긴 표기다(`(Int)` → `Int`, `(List<Int>)?` → `List<Int>?`). 괄호 뒤의 `?`는 남긴다. 표기 일부만 묶은
- * 괄호(`(Int) -> String`)와 함수 타입을 묶은 괄호(`((Int) -> String)?`, 그 `?`는 함수 타입 전체의 것이다)는 그대로 둔다.
+ * 괄호(`(Int) -> String`)와 함수 타입을 묶은 괄호(`((Int) -> String)?`, 그 `?`는 함수 타입 전체의 것이다)는 그대로 둔다. 함수 타입은
+ * 화살표가 묶음의 맨 바깥에 있을 때다 — 타입 인자 안의 화살표는 그 타입 인자의 것이다(`(Map<Int, () -> String>)` → `Map<Int, () -> String>`).
  */
 internal fun withoutTypeParentheses(text: String): String {
     var type = text.trim()
@@ -1488,10 +1534,21 @@ internal fun withoutTypeParentheses(text: String): String {
             depth == 0
         }
         val inner = grouped.substring(1, close ?: break)
-        if (close != grouped.lastIndex || "->" in inner) break
+        if (close != grouped.lastIndex || hasOuterArrow(inner)) break
         type = inner.trim() + type.substring(grouped.length).trim()
     }
     return type
+}
+
+/** [type]의 꺾쇠와 괄호 밖에 화살표(`->`)가 있는지 본다. 있으면 [type] 자신이 함수 타입이다. */
+private fun hasOuterArrow(type: String): Boolean {
+    var depth = 0
+    for (index in type.indices) when (type[index]) {
+        '<', '(' -> depth++
+        ')' -> depth--
+        '>' -> if (type.getOrNull(index - 1) != '-') depth-- else if (depth == 0) return true
+    }
+    return false
 }
 
 /**

@@ -1161,11 +1161,14 @@ internal fun leadingAnnotations(file: RouteSourceFile, start: Int): String {
 internal fun functionAnnotations(file: RouteSourceFile, function: RouteFunctionDecl): String =
     leadingAnnotations(file, function.start) + " " + file.code.substring(function.start, parameterListOpen(file, function) ?: function.start)
 
-/** 함수 매개변수 목록 `(` 위치다. Java는 이름 바로 뒤, Kotlin은 `fun` 뒤 첫 `(`다. */
-internal fun parameterListOpen(file: RouteSourceFile, function: RouteFunctionDecl): Int? {
-    val open = if (file.isJava) Regex("\\b${Regex.escape(function.name)}\\s*\\(").find(file.masked, function.start)?.range?.last
-    else file.masked.indexOf('(', function.start).takeIf { it >= 0 }
-    return open
+/**
+ * 함수 매개변수 목록 `(` 위치다. Java는 이름 바로 뒤다. Kotlin은 `fun` 뒤에서 수신 타입의 괄호를 건너뛴 첫 `(`이고
+ * ([RouteSourceFile.functionParameterListOpen]), `fun`으로 시작하지 않는 멤버 범위는 첫 `(`다.
+ */
+internal fun parameterListOpen(file: RouteSourceFile, function: RouteFunctionDecl): Int? = when {
+    file.isJava -> Regex("\\b${Regex.escape(function.name)}\\s*\\(").find(file.masked, function.start)?.range?.last
+    file.masked.startsWith("fun", function.start) -> file.functionParameterListOpen(function.start + 3)
+    else -> file.masked.indexOf('(', function.start).takeIf { it >= 0 }
 }
 
 /** 공백·줄바꿈을 건너뛴 위치다. */
