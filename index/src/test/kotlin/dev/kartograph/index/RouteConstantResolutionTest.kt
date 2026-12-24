@@ -639,6 +639,35 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a java getter declared by the receiver type itself is nearer than an imported constant`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write("src/main/java/app/Site.java", "package app;\npublic class Site { public String getRoot() { return \"https://right.example/items\"; } }")
+        write("src/main/java/app/Bare.java", "package app;\npublic class Bare { public String rootName() { return \"x\"; } }")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun Site.extension() { URL(root).openConnection() }
+            fun withSite(site: Site) { with(site) { URL(root).openConnection() } }
+            fun runSite(site: Site) { site.run { URL(root).openConnection() } }
+            fun plain() { URL(root).openConnection() }
+            fun Bare.bareExtension() { URL(root).openConnection() }
+            fun withBare(bare: Bare) { with(bare) { URL(root).openConnection() } }
+            """,
+        )
+        val facts = scan()
+        // Kotlin은 Java의 `getRoot()`를 속성 `root`로 읽는다. 컴파일한 세 호출은 모두 `Site.getRoot()`다.
+        facts.assertDynamic("extension", "withSite", "runSite")
+        // 수신 객체가 없거나 수신 타입에 그 getter가 없으면 import한 상수다.
+        assertEquals(listOf("/user", "/user", "/user"), facts.channels("plain", "bareExtension", "withBare"))
+        assertEquals("wrong.example", facts.getValue("plain").route?.authority)
+    }
+
+    @Test
     fun `captured and constructor names shadow a package constant`() {
         write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
         write(

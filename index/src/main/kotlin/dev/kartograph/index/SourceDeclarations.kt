@@ -267,8 +267,10 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             return if (absent) ConstantLookup.Absent else ConstantLookup.Unproven
         }
         val answers = owners.map { owner ->
-            if (directMember(owner.file, owner.type, name) != ConstantLookup.Absent) return ConstantLookup.Blocked
-            Inheritance(file, name, constantContext = false).of(owner)
+            val inheritance = Inheritance(file, name, constantContext = false)
+            // 수신 타입이 Java 클래스면 직접 선언한 `getName()`도 속성 `name`이다. 상위 타입만 보면 다른 파일의 같은 이름 상수를 고른다.
+            if (directMember(owner.file, owner.type, name) != ConstantLookup.Absent || inheritance.hasSyntheticProperty(owner.file, owner.type)) return ConstantLookup.Blocked
+            inheritance.of(owner)
         }
         return when {
             answers.all { it == ConstantLookup.Absent } -> ConstantLookup.Absent
@@ -378,7 +380,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         }
 
         /** Kotlin은 Java의 `getName()`을 속성 `name`으로도 부른다. 약어의 대소문자 규칙(`getURL` → `url`)은 따지지 않고 모두 막는다. */
-        private fun hasSyntheticProperty(file: RouteSourceFile, type: RouteTypeDecl): Boolean = file.isJava && !use.isJava && type.bodyStart >= 0 &&
+        fun hasSyntheticProperty(file: RouteSourceFile, type: RouteTypeDecl): Boolean = file.isJava && !use.isJava && type.bodyStart >= 0 &&
             Regex("\\bget${Regex.escape(name)}\\s*\\(\\s*\\)", RegexOption.IGNORE_CASE).containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))
     }
 
