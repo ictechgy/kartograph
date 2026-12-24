@@ -527,4 +527,40 @@ class SpringClientCallsTest {
         assertEquals("GET base - dynamic:-", one("relative"))
         assertTrue(document.limitations.any { it.startsWith("ambiguous-base-join: 1") }, document.limitations.toString())
     }
+
+    @Test
+    fun `a base declared by two flavors is not fixed to either of them`() {
+        // 수정 전에는 상수 검색이 중복을 "없음"으로 돌려줘 속성 검색이 첫 flavor의 주소를 확정했다.
+        write("src/main/kotlin/app/Client.kt", """
+            package app
+
+            import app.net.Hosts
+            import app.net.Hosts.BASE
+            import org.springframework.web.reactive.function.client.WebClient
+
+            class Client {
+                private val direct = WebClient.builder().baseUrl(Hosts.BASE).build()
+                private val imported = WebClient.create(BASE)
+                private val property = WebClient.create(Hosts.live)
+
+                fun qualified() = direct.get().uri("/users").retrieve()
+                fun unqualified() = imported.get().uri("/users").retrieve()
+                fun live() = property.get().uri("/users").retrieve()
+            }
+            """)
+        fun hosts(flavor: String, version: Int) = write("src/$flavor/kotlin/app/net/Hosts.kt", """
+            package app.net
+
+            object Hosts {
+                const val BASE = "https://$flavor.example/v$version"
+                val live = "https://$flavor.example/live"
+            }
+            """)
+        fun summaries() = scan().let { document -> listOf("qualified", "unqualified", "live").map { document.of(it).single().summary().substringBeforeLast(' ') } }
+
+        hosts("free", 1)
+        assertEquals(listOf("GET root free.example /v1/users", "GET root free.example /v1/users", "GET root free.example /live/users"), summaries())
+        hosts("paid", 2)
+        assertEquals(List(3) { "GET base - /users" }, summaries())
+    }
 }

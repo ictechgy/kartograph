@@ -316,7 +316,7 @@ class RouteConstantResolutionTest {
             """
             package app
 
-            const val PATH = "wrong/package"
+            const val PATH = "package/path"
             const val SHARED = "shared/top"
             open class Base { companion object { const val PATH = "base/path" } }
             interface Contract { companion object { const val SHARED = "wrong/interface-companion" } }
@@ -336,11 +336,13 @@ class RouteConstantResolutionTest {
 
             class FromBase : Base() { interface A { @GET(PATH) fun fromSuperclass(): Any } }
             interface FromJava : Paths { @GET(PATH) fun fromJavaInterface(): Any }
-            interface External : lib.Remote {
-                @GET(PATH) fun packageBlocked(): Any
-                @GET(STARRED) fun starBlocked(): Any
-                @GET(OWN_FILE) fun ownFile(): Any
-                @GET(Base.PATH) fun qualified(): Any
+            class External : lib.Remote() {
+                interface Api {
+                    @GET(PATH) fun packageBlocked(): Any
+                    @GET(STARRED) fun starBlocked(): Any
+                    @GET(OWN_FILE) fun ownFile(): Any
+                    @GET(Base.PATH) fun qualified(): Any
+                }
             }
             interface Child : Contract { @GET(SHARED) fun kotlinInterfaceCompanion(): Any }
             interface Free { @GET(SHARED) fun noSupertype(): Any }
@@ -352,10 +354,329 @@ class RouteConstantResolutionTest {
         )
         val facts = scan()
         assertEquals(
-            listOf("/base/path", "/java/inherited", "/own/file", "/base/path", "/shared/top", "/imported/path"),
-            facts.channels("fromSuperclass", "fromJavaInterface", "ownFile", "qualified", "noSupertype", "explicitImport"),
+            // Kotlin 타입은 인터페이스(Java 필드, 동반 객체)의 상수를 이름만으로 보지 못하므로 같은 패키지의 선언이 답이다.
+            listOf("/base/path", "/package/path", "/own/file", "/base/path", "/shared/top", "/shared/top", "/imported/path"),
+            facts.channels("fromSuperclass", "fromJavaInterface", "ownFile", "qualified", "noSupertype", "kotlinInterfaceCompanion", "explicitImport"),
         )
-        facts.assertDynamic("packageBlocked", "starBlocked", "kotlinInterfaceCompanion")
+        facts.assertDynamic("packageBlocked", "starBlocked")
+    }
+
+    @Test
+    fun `a supertype name is resolved where the subtype is declared`() {
+        // 수정 전에는 같은 파일의 유일한 단순명 Other.Parent를 골라 /wrong/nested를 확정했다.
+        write("src/main/kotlin/app/Real.kt", "package app\nopen class Parent { companion object { const val ROOT = \"right/base\" } }")
+        write("src/main/kotlin/lib/Lib.kt", "package lib\nopen class Parent { companion object { const val ROOT = \"imported/base\" } }")
+        write(
+            "src/main/kotlin/app/Api.kt",
+            """
+            package app
+
+            import retrofit2.http.GET
+
+            class Other { open class Parent { companion object { const val ROOT = "wrong/nested" } } }
+            class Derived : Parent() {
+                interface Api { @GET(ROOT) fun inherited(): Any }
+                object Legacy { const val ROOT = "unrelated" }
+            }
+            class Holder {
+                open class Parent { companion object { const val ROOT = "holder/nested" } }
+                class Derived : Parent() { interface Api { @GET(ROOT) fun ownerNested(): Any } }
+            }
+            class ByOuterName : Other.Parent() { interface Api { @GET(ROOT) fun qualifiedSupertype(): Any } }
+            """,
+        )
+        write(
+            "src/main/kotlin/app/Imported.kt",
+            """
+            package app
+
+            import lib.Parent
+            import retrofit2.http.GET
+
+            class Unrelated { open class Parent { companion object { const val ROOT = "wrong/nested" } } }
+            class FromImport : Parent() { interface Api { @GET(ROOT) fun importedSupertype(): Any } }
+            """,
+        )
+        assertEquals(
+            listOf("/right/base", "/holder/nested", "/wrong/nested", "/imported/base"),
+            scan().channels("inherited", "ownerNested", "qualifiedSupertype", "importedSupertype"),
+        )
+    }
+
+    @Test
+    fun `a java static import is confirmed only when no supertype can declare the name`() {
+        write("src/main/java/app/Defaults.java", "package app;\npublic final class Defaults { public static final String PATH = \"import/path\"; }")
+        write("src/main/java/app/OneLine.java", "package app; import java.util.List; interface OneLine { String PATH = \"inherited/one\"; }")
+        write("src/main/java/app/Lines.java", "package app;\ninterface Lines {\n    int OTHER = 1;\n    String PATH = \"inherited/lines\";\n}")
+        write("src/main/java/app/Packed.java", "package app;\ninterface Packed { String OTHER = \"other\", PATH = \"second\"; }")
+        write("src/main/java/app/Empty.java", "package app;\ninterface Empty { int COUNT = 1; Object call(); }")
+        write("src/main/java/app/Deep.java", "package app;\ninterface Deep extends lib.Missing { }")
+        write("src/main/java/app/other/Closed.java", "package app.other;\npublic class Closed { static final String PATH = \"wrong/closed\"; }")
+        write("src/free/java/app/Flavored.java", "package app;\ninterface Flavored { String PATH = \"free\"; }")
+        write("src/paid/java/app/Flavored.java", "package app;\ninterface Flavored { }")
+        fun api(name: String, header: String, method: String, annotation: String = "PATH") = write(
+            "src/main/java/app/$name.java",
+            "package app;\nimport static app.Defaults.PATH;\nimport retrofit2.http.GET;\n$header {\n    @GET($annotation) Object $method();\n}",
+        )
+        api("NoParent", "interface NoParent", "imported")
+        api("ExternalApi", "interface ExternalApi extends External", "external")
+        // 머리를 줄바꿈으로 나눠도 상위 타입을 읽는다.
+        api("WrappedApi", "interface WrappedApi\n    extends External", "wrapped")
+        api("OneLineApi", "interface OneLineApi extends OneLine", "oneLine")
+        api("LinesApi", "interface LinesApi extends Lines", "lines")
+        api("PackedApi", "interface PackedApi extends Packed", "packed")
+        api("EmptyApi", "interface EmptyApi extends Empty", "proven")
+        api("DeepApi", "interface DeepApi extends Deep", "deep")
+        api("ClosedApi", "abstract class ClosedApi extends app.other.Closed", "closed")
+        api("FlavoredApi", "interface FlavoredApi extends Flavored", "flavored")
+        api("GenericApi", "interface GenericApi<T extends Defaults> extends java.util.function.Supplier<T>", "generic")
+        write(
+            "src/main/java/app/Kinds.java",
+            """
+            package app;
+            import static app.Defaults.PATH;
+            import java.net.URL;
+            enum Kinds implements OneLine {
+                ONE;
+                void enumMember() throws Exception { new URL("https://h.example/" + PATH).openConnection(); }
+            }
+            """,
+        )
+        write(
+            "src/main/java/app/Shapes.java",
+            """
+            package app;
+            import static app.Defaults.PATH;
+            import java.net.URL;
+            record Shapes(int count) implements OneLine {
+                void recordMember() throws Exception { new URL("https://h.example/" + PATH).openConnection(); }
+            }
+            record Component(String PATH) {
+                void recordComponent() throws Exception { new URL("https://h.example/" + PATH).openConnection(); }
+            }
+            """,
+        )
+        write(
+            "src/main/java/app/Anonymous.java",
+            """
+            package app;
+            import static app.Defaults.PATH;
+            import java.net.URL;
+            class Anonymous {
+                Object known = new OneLine() {
+                    void anonymousKnown() throws Exception { new URL("https://h.example/" + PATH).openConnection(); }
+                };
+                Object unknown = new External() {
+                    void anonymousUnknown() throws Exception { new URL("https://h.example/" + PATH).openConnection(); }
+                };
+            }
+            """,
+        )
+        val facts = scan()
+        facts.assertDynamic("external", "wrapped", "packed", "deep", "closed", "flavored", "generic")
+        assertEquals(
+            listOf("/import/path", "/inherited/one", "/inherited/lines", "/import/path", "/inherited/one", "/inherited/one", "/inherited/one", "/{}", "/{}"),
+            facts.channels("imported", "oneLine", "lines", "proven", "enumMember", "recordMember", "anonymousKnown", "recordComponent", "anonymousUnknown"),
+        )
+    }
+
+    @Test
+    fun `kotlin inherits constants from superclasses but not from interfaces`() {
+        // 실제 컴파일러(Kotlin 1.9·2.4)로 확인한 규칙이다.
+        write("src/main/kotlin/net/Paths.kt", "package net\nconst val PATH = \"import/path\"\nval prefix = \"import/prefix\"")
+        write("src/main/java/app/JavaPaths.java", "package app;\npublic interface JavaPaths { String PATH = \"java/interface\"; }")
+        write("src/main/java/app/JavaBase.java", "package app;\npublic class JavaBase { public static final String PATH = \"java/base\"; }")
+        write("src/main/java/app/JavaImpl.java", "package app;\npublic class JavaImpl implements JavaPaths { public String getPrefix() { return \"\"; } }")
+        write(
+            "src/main/kotlin/app/Types.kt",
+            """
+            package app
+            open class Middle : JavaBase()
+            open class Hidden { private companion object { const val PATH = "wrong/private" } }
+            open class WithProperty { val PATH = "not-const" }
+            interface Contract { companion object { const val PATH = "wrong/interface-companion" } }
+            """,
+        )
+        write(
+            "src/main/kotlin/app/Api.kt",
+            """
+            package app
+
+            import java.net.URL
+            import net.PATH
+            import net.prefix
+            import retrofit2.http.GET
+
+            interface ByJavaInterface : JavaPaths { @GET(PATH) fun javaInterface(): Any }
+            interface ByContract : Contract { @GET(PATH) fun interfaceCompanion(): Any }
+            class ByJavaClass : JavaBase() { interface Api { @GET(PATH) fun javaClass(): Any } }
+            class ByMiddle : Middle() { interface Api { @GET(PATH) fun throughKotlin(): Any } }
+            class ByImplementation : JavaImpl() {
+                interface Api { @GET(PATH) fun throughJava(): Any }
+                fun synthetic() { URL("https://h.example/" + prefix).openConnection() }
+            }
+            class ByHidden : Hidden() { interface Api { @GET(PATH) fun privateCompanion(): Any } }
+            class ByProperty : WithProperty() { fun property() { URL("https://h.example/" + PATH).openConnection() } }
+            class ByUnknown : lib.Unknown() { interface Api { @GET(PATH) fun unknownClass(): Any } }
+            class ByRemote : lib.Remote {
+                interface Api { @GET(PATH) fun unknownInterface(): Any }
+                fun unknownInterfaceBody() { URL("https://h.example/" + PATH).openConnection() }
+            }
+            class ByCompanion { companion object : lib.Unknown() { const val PATH = "own/companion"; interface Api { @GET(PATH) fun ownCompanion(): Any } } }
+            class BySecondary : lib.Unknown { constructor() : super(); interface Api { @GET(PATH) fun secondaryOnly(): Any } }
+            """,
+        )
+        val facts = scan()
+        assertEquals(
+            listOf("/import/path", "/import/path", "/java/base", "/java/base", "/java/interface", "/import/path", "/own/companion"),
+            facts.channels("javaInterface", "interfaceCompanion", "javaClass", "throughKotlin", "throughJava", "unknownInterface", "ownCompanion"),
+        )
+        // 보이지 않는 선언, 인스턴스 속성, 색인에 없는 상위 클래스는 import를 확정하지 않는다.
+        facts.assertDynamic("privateCompanion", "unknownClass", "secondaryOnly")
+        assertEquals(listOf("/{}", "/{}", "/{}"), facts.channels("synthetic", "property", "unknownInterfaceBody"))
+    }
+
+    @Test
+    fun `a qualifier bound by a nearer name is not read as an imported object`() {
+        write("src/main/kotlin/net/Urls.kt", "package net\nobject Urls { const val path = \"https://h.example/import\" }")
+        write("src/main/kotlin/app/Config.kt", "package app\nclass Config { val path = \"https://h.example/config\"; val routes = this }")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import net.Urls as routes
+
+            fun local(config: Config) { val routes = config; URL(routes.path).openConnection() }
+            fun parameter(routes: Config) { URL(routes.path).openConnection() }
+            fun lambda(all: List<Config>) { all.forEach { routes -> URL(routes.path).openConnection() } }
+            fun captured(routes: Config) { fun send() { URL(routes.path).openConnection() } }
+            fun receiver(config: Config) { with(config) { URL(routes.path).openConnection() } }
+            fun Config.extension() { URL(routes.path).openConnection() }
+            fun imported(config: Config) { URL(routes.path).openConnection() }
+            class Member(private val routes: Config) { fun member() { URL(routes.path).openConnection() } }
+            """,
+        )
+        val facts = scan()
+        facts.assertDynamic("local", "lambda", "send", "receiver", "extension", "member")
+        // 매개변수에서 온 URL은 호출자의 사실로 넘어가 여기서는 사실이 없다.
+        assertNull(facts["parameter"])
+        assertEquals(listOf("/import"), facts.channels("imported"))
+    }
+
+    @Test
+    fun `captured and constructor names shadow a package constant`() {
+        write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+
+            fun outerParameter(segment: String) { fun sendParameter() { URL(segment).openConnection() } }
+            fun outerLocal() { val segment = compute(); fun sendLocal() { URL(segment).openConnection() } }
+            fun outerValue() { val segment = "https://h.example/outer"; fun sendValue() { URL(segment).openConnection() } }
+            fun outerFree(other: String) { fun sendFree() { URL(segment).openConnection() } }
+            class Injected @Inject() constructor(private val base: String) { fun injected() { URL(base).openConnection() } }
+            class Typed @Mark<Map<String, Int>>("a)") internal constructor(private val base: String) { fun typed() { URL(base).openConnection() } }
+            class NextLine
+            @Inject
+            constructor(private val base: String) { fun nextLine() { URL(base).openConnection() } }
+            class NoBase @Inject() constructor(private val other: String) { fun noBase() { URL(base).openConnection() } }
+            class Blocks(config: Config) {
+                init { val base = config.base; URL(base).openConnection() }
+                constructor(base: String, count: Int) : this(Config(base)) { URL(base).openConnection() }
+                val eager: Any = run { val base = compute(); URL(base).openConnection() }
+                val computed: Any get() { val base = compute(); return URL(base).openConnection() }
+            }
+            """,
+        )
+        write(
+            "src/main/java/app/JavaCaller.java",
+            """
+            package app;
+            import static app.JavaLinks.LINK;
+            import java.net.URL;
+            class JavaCaller {
+                JavaCaller(String LINK) throws Exception { new URL(LINK).openConnection(); }
+                static { try { String LINK = compute(); new URL(LINK).openConnection(); } catch (Exception e) { } }
+            }
+            """,
+        )
+        write("src/main/java/app/JavaLinks.java", "package app;\nclass JavaLinks { static final String LINK = \"https://h.example/link\"; }")
+        val document = RouteCallScanner(project).scan(generatedAt = "2026-01-01T00:00:00Z").facts
+        // 함수 밖 실행 코드의 사실은 감싸는 타입으로 귀속되므로 확정된 주소 전체를 본다.
+        assertEquals(setOf("/outer", "/package", "/base"), document.filterNot { it.dynamic }.map { it.channel }.toSet())
+        assertEquals(11, document.count { it.dynamic }, document.filter { it.dynamic }.map { it.symbol?.qualifiedName }.toString())
+        val facts = document.filter { it.symbol != null }.associateBy { it.symbol!!.qualifiedName.substringAfterLast('.') }
+        assertEquals(listOf("/outer", "/package", "/base"), facts.channels("sendValue", "sendFree", "noBase"))
+        facts.assertDynamic("sendParameter", "sendLocal", "injected", "typed", "nextLine")
+    }
+
+    @Test
+    fun `a top-level value with a custom getter is not read from its initializer`() {
+        // 수정 전에는 backing field의 초기값 /wrong/prop을 확정했다.
+        write(
+            "src/main/kotlin/app/Values.kt",
+            """
+            package app
+
+            val expression = "https://h.example/wrong/prop"
+                get() = field + "/real"
+            val block = "https://h.example/wrong/prop"
+                get() { return field + "/real" }
+            val sameLine = "https://h.example/wrong/prop"; get() = field + "/real"
+            val annotated: String = "https://h.example/wrong/prop"
+                @JvmName("read") inline get() = compute()
+            val delegated by lazy { "https://h.example/wrong/prop" }
+            var mutable = "https://h.example/wrong/prop"
+            val plain = "https://h.example/right/plain"
+            const val constant = "https://h.example/right/const"
+            """,
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            "package app\nimport java.net.URL\n" + listOf("expression", "block", "sameLine", "annotated", "delegated", "mutable", "plain", "constant")
+                .joinToString("\n") { "fun ${it}Call() { URL($it).openConnection() }" },
+        )
+        val facts = scan()
+        facts.assertDynamic("expressionCall", "blockCall", "sameLineCall", "annotatedCall", "delegatedCall", "mutableCall")
+        assertEquals(listOf("/right/plain", "/right/const"), facts.channels("plainCall", "constantCall"))
+    }
+
+    @Test
+    fun `invisible types and aliases do not stand in for the visible type`() {
+        write("src/main/kotlin/net/Types.kt", "package net\nobject Urls { const val PATH = \"star/urls\" }\nobject Routes { const val PATH = \"wrong/star\" }")
+        // 다른 파일의 private 타입은 보이지 않으므로 star import가 답이다.
+        write("src/main/kotlin/app/Private.kt", "package app\nprivate object Urls { const val PATH = \"wrong/private\" }")
+        // 같은 패키지의 별칭은 star import보다 가깝지만 어느 타입인지 풀지 않는다.
+        write("src/main/kotlin/app/Alias.kt", "package app\ntypealias Routes = lib.Routes")
+        write(
+            "src/main/kotlin/app/Api.kt",
+            """
+            package app
+
+            import net.*
+            import retrofit2.http.GET
+
+            interface Api {
+                @GET(Urls.PATH) fun star(): Any
+                @GET(Routes.PATH) fun alias(): Any
+            }
+            """,
+        )
+        val facts = scan()
+        assertEquals(listOf("/star/urls"), facts.channels("star"))
+        facts.assertDynamic("alias")
+    }
+
+    @Test
+    fun `backticked packages and imports name the same declarations`() {
+        write("src/main/kotlin/app/when/Urls.kt", "package app.`when`\nobject Urls { const val PATH = \"quoted/path\" }")
+        write("src/main/kotlin/app/Api.kt", "package app\nimport app.`when`.Urls\nimport retrofit2.http.GET\ninterface Api { @GET(Urls.PATH) fun quoted(): Any }")
+        assertEquals(listOf("/quoted/path"), scan().channels("quoted"))
     }
 
     @Test

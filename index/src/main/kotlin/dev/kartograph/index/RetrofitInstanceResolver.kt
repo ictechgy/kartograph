@@ -197,11 +197,14 @@ internal class RetrofitInstanceResolver(
             }
             if (scopes.parameter(file, name, offset) != null) return null
         }
-        declarations.findConstant(file, qualifier, name, offset)?.let { (owner, constant) -> return baseValues(owner, constant.expression, constant.offset, budget) }
         // 상수가 아닌 읽기 전용 속성(`private val baseUrl = "…"`, `val url = HttpUrl.get("…")`)도 초기식이 값이다.
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
-        val (owner, declaration) = property ?: return null
+        val (owner, declaration) = when (val lookup = declarations.findConstant(file, qualifier, name, offset)) {
+            is ConstantLookup.Found -> return baseValues(lookup.file, lookup.constant.expression, lookup.constant.offset, budget)
+            is ConstantLookup.Declared -> lookup.property?.let { lookup.file to it }
+            // 가려졌거나 물려받았을 수 있거나 선언이 여럿인 이름을 속성으로 다시 찾으면 그중 하나를 확정한다.
+            ConstantLookup.Blocked, ConstantLookup.Unproven -> null
+            ConstantLookup.Absent -> scopes.property(file, qualifier, name, offset)
+        } ?: return null
         val initializer = declaration.initializer?.takeUnless { declaration.mutable } ?: return null
         return baseValues(owner, owner.code.substring(initializer), initializer.first, budget)
     }
@@ -239,7 +242,7 @@ private val KOTLIN_NAMED_TYPE = Regex("^([A-Za-z_]\\w*)\\s*:\\s*([^=]+)")
 /** Kotlin 매개변수 원문(`@Named("a") private val retrofit: Retrofit`)을 읽는다. */
 internal fun kotlinSourceParameter(text: String): SourceParameter? {
     val annotations = PARAMETER_ANNOTATION.findAll(text).joinToString(" ") { it.value }
-    val cleaned = PARAMETER_ANNOTATION.replace(text, " ").replace(KOTLIN_PARAMETER_MODIFIERS, " ").trim()
+    val cleaned = withoutAnnotations(text).replace(KOTLIN_PARAMETER_MODIFIERS, " ").trim()
     val match = KOTLIN_NAMED_TYPE.find(cleaned) ?: return null
     return SourceParameter(match.groupValues[1], parameterTypeName(match.groupValues[2]), annotations, rawTypeName(match.groupValues[2]))
 }

@@ -1163,7 +1163,7 @@ class RouteCallScannerTest {
 
     @Test
     fun `local declarations match the per-name regex lookup on random kotlin text`() {
-        // 지역 선언 색인의 보존 대조: 함수마다 한 번 만든 색인이 예전처럼 이름마다 정규식으로 사용 위치 앞까지 훑은 결과와 같아야 한다.
+        // 지역 선언 색인의 보존 대조: 범위마다 한 번 만든 색인이 예전처럼 이름마다 정규식으로 사용 위치 앞까지 훑은 결과와 같아야 한다.
         // 한 줄의 같은 이름 선언(예전 정규식의 겹치지 않는 찾기), 닫힌 블록, 중첩 함수, 식 몸체, 함수 머리 안 위치를 섞는다.
         val random = Random(20_261_020)
         val tokens = listOf("fun f(x: String) {", "fun g() = run {", "fun h(y: Int)", " = ", "{", "}", "\n", "; ", " ", "val x = ", "var x = ",
@@ -1189,9 +1189,17 @@ class RouteCallScannerTest {
         assertTrue(found > 5_000 && hidden > 5_000, "found $found, hidden $hidden")
     }
 
-    /** 색인 전 [RouteSourceFile.localDeclaration]을 그대로 옮긴 대조용 구현이다. */
+    /** 안쪽 범위부터 [regexLocalDeclaration]으로 찾고, 값을 모르는 모양으로 묶은 범위에서 멈춘다. */
     private fun regexLocalDeclaration(file: RouteSourceFile, name: String, offset: Int): RouteLocal? {
-        val function = file.enclosingFunction(offset) ?: return null
+        for (scope in file.localScopes(offset)) {
+            regexLocalDeclaration(file, scope, name, offset)?.let { return it }
+            if (file.binds(scope, name)) return null
+        }
+        return null
+    }
+
+    /** 색인 전 [RouteSourceFile.localDeclaration]이 함수 하나를 훑던 방법을 그대로 옮긴 대조용 구현이다. */
+    private fun regexLocalDeclaration(file: RouteSourceFile, function: RouteFunctionDecl, name: String, offset: Int): RouteLocal? {
         val searchStart = function.bodyStart.coerceAtLeast(function.start)
         val prefix = file.masked.substring(0, offset.coerceAtMost(file.masked.length))
         if (searchStart > prefix.length) return null

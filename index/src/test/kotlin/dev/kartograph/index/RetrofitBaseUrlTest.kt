@@ -737,4 +737,72 @@ class RetrofitBaseUrlTest {
         assertNull(RetrofitBaseUrl.parse("https://h.example.com:99999/"))
         assertNull(RetrofitBaseUrl.parse("https://h.example.com:0443/"))
     }
+
+    @Test
+    fun `a base declared by two flavors is not fixed to either of them`() {
+        // 수정 전에는 상수 검색이 중복을 "없음"으로 돌려줘 속성 검색이 첫 flavor의 주소를 확정했다.
+        val names = listOf("Qualified", "Imported", "Property", "Alias")
+        names.forEach { write("src/main/kotlin/app/${it}Api.kt", service("app", "${it}Api", "@GET(\"${it.lowercase()}\") fun ${it.lowercase()}(): Any")) }
+        write(
+            "src/main/kotlin/app/Factory.kt",
+            """
+            package app
+
+            import app.net.Hosts
+            import app.net.Hosts as Servers
+            import app.net.Hosts.BASE
+            import retrofit2.Retrofit
+
+            class Factory {
+                val one = Retrofit.Builder().baseUrl(Hosts.BASE).build().create(QualifiedApi::class.java)
+                val two = Retrofit.Builder().baseUrl(BASE).build().create(ImportedApi::class.java)
+                val three = Retrofit.Builder().baseUrl(Hosts.live).build().create(PropertyApi::class.java)
+                val four = Retrofit.Builder().baseUrl(Servers.BASE).build().create(AliasApi::class.java)
+            }
+            """,
+        )
+        fun hosts(flavor: String, version: Int) = write(
+            "src/$flavor/kotlin/app/net/Hosts.kt",
+            """
+            package app.net
+
+            object Hosts {
+                const val BASE = "https://$flavor.example/v$version/"
+                val live = "https://$flavor.example/live/"
+            }
+            """,
+        )
+        fun summaries() = scan().let { document -> names.map { document.of(it.lowercase()).single().summary() } }
+
+        hosts("free", 1)
+        assertEquals(
+            listOf("root free.example /v1/qualified -", "root free.example /v1/imported -", "root free.example /live/property -", "root free.example /v1/alias -"),
+            summaries().map { it.substringBeforeLast(' ') + " -" },
+        )
+        hosts("paid", 2)
+        assertEquals(names.map { "base - /${it.lowercase()}" }, summaries().map { it.substringBeforeLast(' ') })
+    }
+
+    @Test
+    fun `a base name bound by a nearer declaration is not looked up again as a property`() {
+        write("src/main/kotlin/app/UsersApi.kt", service("app", "UsersApi", "@GET(\"users\") fun users(): Any"))
+        write("src/main/kotlin/app/Hosts.kt", "package app\nobject Hosts { val base = \"https://wrong.example/\" }\nval base = \"https://wrong.example/\"")
+        fun baseOf(factory: String): String {
+            write("src/main/kotlin/app/Factory.kt", "package app\nimport retrofit2.Retrofit\n$factory")
+            return scan().of("users").single().summary().substringBeforeLast(' ')
+        }
+        val build = "Retrofit.Builder().baseUrl(base).build().create(UsersApi::class.java)"
+        val block = "Retrofit.Builder().client(OkHttpClient()).apply { baseUrl(base) }.build().create(UsersApi::class.java)"
+        assertEquals("root wrong.example /users", baseOf("class Factory { fun api() = $build }"))
+        // 라이브러리 빌더의 블록에는 앱이 쓰는 이름의 속성이 없다.
+        assertEquals("root wrong.example /users", baseOf("fun api() = $block"))
+        assertEquals("base - /users", baseOf("fun outer(base: String) { fun api() = $build }"))
+        // 수신 객체나 색인에 없는 상위 타입이 같은 이름의 속성을 줄 수 있다.
+        assertEquals("base - /users", baseOf("fun Config.api() = $build"))
+        assertEquals("base - /users", baseOf("fun api(config: Config) = with(config) { $build }"))
+        assertEquals("base - /users", baseOf("class Factory : lib.Base() { fun api() = $build }"))
+        assertEquals("base - /users", baseOf("class Factory @Inject() constructor(private val base: String) { fun api() = $build }"))
+        assertEquals("base - /users", baseOf("fun api(all: List<String>) { all.forEach { base -> $build } }"))
+        assertEquals("base - /users", baseOf("fun api(Hosts: Config) = ${build.replace("(base)", "(Hosts.base)")}"))
+    }
 }

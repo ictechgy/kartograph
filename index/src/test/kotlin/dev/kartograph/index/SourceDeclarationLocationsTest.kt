@@ -75,6 +75,22 @@ class SourceDeclarationLocationsTest {
         assertEquals(3, result.nodes.getValue(JvmNodeId.methodId("sample/Positive", "<init>", "()V")).sourceDeclaration?.line)
     }
 
+    @Test fun `actual Java enum record and wrapped headers own their members`(@TempDir root: Path) {
+        val source = Files.writeString(root.resolve("Types.java"), "package sample;\nclass Wrapped\n  implements Runnable {\n int count;\n public void run() {}\n}\n" +
+            "enum Kind {\n ONE, TWO;\n int weight;\n int weigh() { return weight; }\n}\nrecord Pair(int left, int right) {\n int sum() { return left + right; }\n}\n")
+        val classes = Files.createDirectory(root.resolve("classes"))
+        assertEquals(0, assertNotNull(ToolProvider.getSystemJavaCompiler()).run(null, null, null, "-g", "-d", classes.toString(), source.toString()))
+        val graph = ClassFileIndexer(callbackFacts = false).index(listOf(classes))
+        val result = SourceDeclarationLocations.enrich(graph, root, graph.nodeIds.associateWith { "Types.java" })
+        fun line(id: NodeId) = result.nodes.getValue(id).sourceDeclaration?.line
+        assertEquals(listOf(2, 7, 12), listOf("Wrapped", "Kind", "Pair").map { line(JvmNodeId.classId("sample/$it")) })
+        assertEquals(listOf(4, 9), listOf("Wrapped" to "count", "Kind" to "weight").map { (owner, name) -> line(JvmNodeId.fieldId("sample/$owner", name, "I")) })
+        assertEquals(listOf(5, 10, 13), listOf(Triple("Wrapped", "run", "()V"), Triple("Kind", "weigh", "()I"), Triple("Pair", "sum", "()I"))
+            .map { (owner, name, descriptor) -> line(JvmNodeId.methodId("sample/$owner", name, descriptor)) })
+        // enum 상수와 record 구성 요소의 field는 선언으로 읽지 않는다.
+        assertEquals(listOf(null, null), listOf(JvmNodeId.fieldId("sample/Kind", "ONE", "Lsample/Kind;"), JvmNodeId.fieldId("sample/Pair", "left", "I")).map(::line))
+    }
+
     @Test fun `actual Kotlin JVM names must not bind to a different source function with that name`(@TempDir root: Path) {
         val fixture = dev.kartograph.index.fixture.SourceDeclarationJvmNameFixture::class.java
         val compiled = Path.of(fixture.protectionDomain.codeSource.location.toURI())

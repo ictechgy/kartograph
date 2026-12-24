@@ -22,6 +22,11 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         return null
     }
 
+    /** 참조 `qualifier.name`이 가리키는 속성이다. 한정자가 없거나 `this`면 [propertyInScope], 그다음 다른 파일의 최상위 속성 순이다. */
+    fun property(file: RouteSourceFile, qualifier: String, name: String, offset: Int): Pair<RouteSourceFile, SourceProperty>? =
+        if (qualifier.isEmpty() || qualifier == "this") propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
+        else declarations.findMemberProperty(file, qualifier, name, offset)
+
     /** 가변 속성·필드에 대한 같은 파일의 대입(`name = …`, `this.name = …`) 우변 범위다. `null` 대입과 명명 인자는 뺀다. */
     fun assignments(file: RouteSourceFile, property: SourceProperty): List<IntRange> {
         val owner = property.containers.lastOrNull()?.name
@@ -148,8 +153,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
 /** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
 internal fun primaryConstructorParameter(file: RouteSourceFile, type: RouteTypeDecl, name: String): Pair<String, SourceParameter>? {
     if (file.isJava) return null
-    val header = file.masked.substring(type.start, type.bodyStart.coerceAtLeast(type.start))
-    val open = header.indexOf('(').takeIf { it >= 0 }?.plus(type.start) ?: return null
+    val open = primaryConstructorOpen(file.masked, type) ?: return null
     val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
     val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
     return file.code.substring(type.start, open) to parameter

@@ -63,8 +63,7 @@ internal abstract class SourceValueResolver<T>(files: List<RouteSourceFile>, val
             }
             scopes.parameter(file, name, offset)?.let { (function, parameter) -> return injectedParameter(file, function, parameter, budget) }
         }
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
+        val property = scopes.property(file, qualifier, name, offset)
         if (property != null) return propertyValues(property.first, property.second, budget)
         if (qualifier.isEmpty() || qualifier == "this") {
             scopes.constructorParameter(file, name, offset)?.let { (header, parameter) -> return injectedConstructorParameter(header, parameter, budget) }

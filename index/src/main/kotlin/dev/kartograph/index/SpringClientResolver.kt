@@ -187,8 +187,7 @@ internal class SpringClientResolver(
             }
             scopes.parameter(file, name, offset)?.let { (function, parameter) -> return parameterInstance(file, function, parameter, budget) }
         }
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
+        val property = scopes.property(file, qualifier, name, offset)
         if (property != null) return propertyInstance(property.first, property.second, budget)
         if (qualifier.isEmpty() || qualifier == "this") {
             scopes.constructorParameter(file, name, offset)?.let { (_, parameter) ->
@@ -422,9 +421,13 @@ internal class SpringClientResolver(
             }
             scopes.parameter(file, name, offset)?.let { (_, parameter) -> return placeholder(file, parameter.annotations, null) ?: SpringStringValue(null) }
         }
-        declarations.findConstant(file, qualifier, name, offset)?.let { (owner, constant) -> return stringValue(owner, constant.expression, constant.offset, budget) }
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
+        val property = when (val lookup = declarations.findConstant(file, qualifier, name, offset)) {
+            is ConstantLookup.Found -> return stringValue(lookup.file, lookup.constant.expression, lookup.constant.offset, budget)
+            is ConstantLookup.Declared -> lookup.property?.let { lookup.file to it }
+            // 가려졌거나 물려받았을 수 있거나 선언이 여럿인 이름을 속성으로 다시 찾으면 그중 하나를 확정한다.
+            ConstantLookup.Blocked, ConstantLookup.Unproven -> return SpringStringValue(null)
+            ConstantLookup.Absent -> scopes.property(file, qualifier, name, offset)
+        }
         if (property != null) {
             val (owner, declaration) = property
             val ref = propertyId(owner, declaration)

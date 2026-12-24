@@ -1,7 +1,25 @@
 package dev.kartograph.index
 
-/** 선언한 파일과 상수다. */
-internal typealias SourceConstant = Pair<RouteSourceFile, RouteConstant>
+/**
+ * 상수 이름을 찾은 결과다. 값을 모르는 까닭을 나눠 둔다. 가려졌거나 모호한 이름을 "없음"으로 읽으면 호출자가 먼 후보를 골라 틀린 주소를
+ * 확정하기 때문이다.
+ */
+internal sealed interface ConstantLookup {
+    /** 하나로 정해진 상수와 그 선언 파일이다. */
+    data class Found(val file: RouteSourceFile, val constant: RouteConstant) : ConstantLookup
+
+    /** 가장 가까운 선언이 상수가 아닌 속성·필드다. 주 생성자 매개변수면 [property]가 null이다. */
+    data class Declared(val file: RouteSourceFile, val property: SourceProperty?) : ConstantLookup
+
+    /** 가장 가까운 선언의 값을 정하지 못한다: 지역 이름에 가려졌거나, 같은 선언이 여럿이거나(build flavor), import한 선언이 색인에 없다. */
+    data object Blocked : ConstantLookup
+
+    /** 색인에 없는 상위 타입이나 수신 객체가 더 가까운 선언을 줄 수 있어 먼 후보를 확정하지 못한다. */
+    data object Unproven : ConstantLookup
+
+    /** 이 이름의 선언이 없다. */
+    data object Absent : ConstantLookup
+}
 
 /**
  * route-call 스캐너가 파일 밖 선언(타입·함수·상수·속성·DI provider)을 찾는 프로젝트 전체 어휘 색인이다.
@@ -20,10 +38,32 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         files.forEach { file -> file.types.forEach { type -> putIfAbsent(typeFqn(file, type), file to type) } }
     }
 
-    /** 여러 파일이 선언한 타입 FQN이다(build flavor 등). 어느 선언을 쓰는지 모르므로 다른 파일에서 그 상수를 읽지 않는다. */
-    private val duplicatedTypes: Set<String> by lazy {
-        files.flatMap { file -> file.types.map { typeFqn(file, it) }.distinct() }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+    /** 선언한 파일과 타입이다. */
+    private data class TypeRef(val file: RouteSourceFile, val type: RouteTypeDecl) {
+        val fqn: String get() = typeFqn(file, type)
     }
+
+    /** 상위 타입 항목 하나를 푼 결과다. [candidates]가 비면 색인에 없고, 둘 이상이면 어느 선언인지 모른다. */
+    private class Supertype(val candidates: List<TypeRef>, val mayBeClass: Boolean)
+
+    /**
+     * 타입 FQN → 다른 파일에서 보이는 선언 전부다(build flavor는 같은 FQN을 여러 번 선언한다). [types]와 달리 이름으로 부를 수 있는 타입만
+     * 싣는다. `private` 타입은 선언한 파일 밖에서 보이지 않는다.
+     */
+    private val typeRefs: Map<String, List<TypeRef>> by lazy {
+        files.flatMap { file ->
+            file.addressableTypes.filter { type -> (file.enclosingTypes(type.start) + type).none(file::isPrivate) }.map { TypeRef(file, it) }
+        }.groupBy { it.fqn }
+    }
+
+    /** 파일별 타입 FQN → 선언이다. 테스트 소스처럼 [files]에 없는 파일도 자기 선언은 본다. */
+    private val ownTypeRefs = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<TypeRef>>>()
+
+    /** 패키지 → Kotlin 파일들이다. Kotlin 최상위 선언은 Java에서 이름만으로 보이지 않는다. */
+    private val kotlinPackages: Map<String, List<RouteSourceFile>> by lazy { files.filterNot { it.isJava }.groupBy { it.packageName } }
+
+    /** 타입별 [supertypes] 답이다. 푸는 중인 타입은 빈 목록이라 서로를 가리키는 선언에서 멈춘다. */
+    private val supertypeLookups = HashMap<TypeRef, List<Supertype>>()
 
     /** 함수 FQN(`pkg.Type.name`, 최상위는 `pkg.name`) → 후보들이다. */
     private val functions: Map<String, List<Pair<RouteSourceFile, RouteFunctionDecl>>> by lazy {
@@ -32,19 +72,15 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         }.groupBy({ it.first }, { it.second })
     }
 
-    /** 상수 FQN → 다른 파일에서 보이는 후보들이다. Java 최상위 상수는 모델에 없는 타입(enum·record)의 멤버라 싣지 않는다. */
-    private val constants: Map<String, List<SourceConstant>> by lazy {
-        files.flatMap { file ->
-            file.constants.values.flatten().filter { !it.isPrivate && !(file.isJava && it.owners.isEmpty()) }
-                .flatMap { constant -> constantFqns(file, constant).map { it to (file to constant) } }
-        }.groupBy({ it.first }, { it.second })
-    }
-
     /** 파일별 [findConstant] 답이다. 펼침 예산을 다 쓰는 식은 같은 이름을 수천 번 묻는다. */
-    private val constantLookups = java.util.IdentityHashMap<RouteSourceFile, HashMap<ConstantQuery, SourceConstant?>>()
+    private val constantLookups = java.util.IdentityHashMap<RouteSourceFile, HashMap<ConstantQuery, ConstantLookup>>()
 
     /** 파일별 속성 선언이다(처음 쓸 때 만든다). */
     private val propertiesByFile = java.util.IdentityHashMap<RouteSourceFile, List<SourceProperty>>()
+    private val propertiesByName = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<SourceProperty>>>()
+
+    /** 파일별 Java 필드 이름 → 선언한 타입들이다. */
+    private val javaFieldOwners = java.util.IdentityHashMap<RouteSourceFile, Map<String, List<RouteTypeDecl>>>()
 
     /** 프로젝트에서 `@Qualifier`로 선언한 어노테이션의 단순 이름이다. */
     val qualifierAnnotations: Set<String> by lazy {
@@ -61,6 +97,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /** [file]의 속성 선언 목록이다. */
     fun properties(file: RouteSourceFile): List<SourceProperty> = propertiesByFile.getOrPut(file) { collectProperties(file) }
+
+    private fun properties(file: RouteSourceFile, name: String): List<SourceProperty> =
+        propertiesByName.getOrPut(file) { properties(file).groupBy { it.name } }[name].orEmpty()
 
     /**
      * [file]에서 쓴 타입 이름 [name](단순·한정)을 FQN으로 푼다. 파일 안 타입, 명시 import, 같은 패키지, `*` import 순이다.
@@ -108,94 +147,272 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /**
      * [file]의 [offset]에서 쓴 참조 `qualifier.name`이 가리키는 상수를 언어의 이름 해석 순서로 찾는다. 더 가까운 선언이 있는데 그 값을
-     * 모르면 먼 후보로 넘어가지 않는다 — 잘못 고른 상수는 틀린 주소를 확정하기 때문이다.
+     * 모르거나 없다고 증명하지 못하면 먼 후보로 넘어가지 않는다 — 잘못 고른 상수는 틀린 주소를 확정하기 때문이다.
      *
-     * 한정자가 없으면 감싸는 타입과 그 동반 객체(안쪽부터, 물려받은 상수 포함), 명시 import, 같은 파일 최상위, 같은 패키지, `*` import
-     * 순이다. 감싸는 타입에 상위 타입이 있으면 물려받은 이름일 수 있으므로 같은 패키지·`*` import는 보지 않는다.
-     *
-     * @return 하나로 정해진 (선언한 파일, 상수), 아니면 null
+     * 한정자가 없으면 지역 이름, 감싸는 타입과 그 동반 객체(안쪽부터, 물려받은 상수 포함), 명시 import, 같은 파일 최상위, 같은 패키지,
+     * `*` import 순이다. 한정자가 있으면 첫 이름을 같은 순서로 푼다.
      */
-    fun findConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): SourceConstant? {
+    fun findConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): ConstantLookup {
         val lookups = constantLookups.getOrPut(file) { HashMap() }
         val query = ConstantQuery(qualifier, name, offset)
-        if (query !in lookups) lookups[query] = if (qualifier.isEmpty()) unqualifiedConstant(file, name, offset) else qualifiedConstant(file, qualifier, name, offset)
         return lookups[query]
+            ?: (if (qualifier.isEmpty()) unqualifiedConstant(file, name, offset) else qualifiedConstant(file, qualifier, name, offset)).also { lookups[query] = it }
     }
 
-    private fun unqualifiedConstant(file: RouteSourceFile, name: String, offset: Int): SourceConstant? {
-        if (file.bindsLocally(name, offset)) return null
-        val own = file.constants[name].orEmpty()
-        val enclosing = file.enclosingTypes(offset).asReversed()
-        for (type in enclosing) {
-            val members = own.filter { it.isMemberOf(type) }
-            if (members.isNotEmpty()) return members.singleOrNull()?.let { file to it }
-            if (declaresMember(file, type, name)) return null
-            val inherited = inheritedConstants(file, type, name, mutableSetOf())
-            if (inherited.isNotEmpty()) return inherited.singleOrNull()
-        }
+    private fun unqualifiedConstant(file: RouteSourceFile, name: String, offset: Int): ConstantLookup {
+        if (file.isShadowed(name, offset)) return ConstantLookup.Blocked
+        val member = enclosingMember(file, name, offset)
+        if (member != ConstantLookup.Absent && member != ConstantLookup.Unproven) return member
         val imported = explicitImports(file, name)
-        if (imported.isNotEmpty()) return imported.singleOrNull()?.let { constantAt(file, it) }
-        val topLevel = own.filter { it.owners.isEmpty() }
-        if (topLevel.isNotEmpty()) return topLevel.singleOrNull()?.let { file to it }
-        if (enclosing.any { typeSupertypes(file, it).isNotEmpty() }) return null
-        // Kotlin 최상위 선언은 Java에서 이름만으로 보이지 않는다.
-        val samePackage = if (file.isJava) emptyList() else constants[qualify(file.packageName, name)].orEmpty()
-        if (samePackage.isNotEmpty()) return samePackage.singleOrNull()
-        return starImports(file).flatMap { constants["$it.$name"].orEmpty() }.distinct().singleOrNull()
-            ?.takeUnless { (owner, constant) -> constant.owners.isNotEmpty() && typeFqn(owner, constant.owners.last()) in duplicatedTypes }
+        if (imported.isNotEmpty()) {
+            if (member == ConstantLookup.Unproven) return member
+            // import한 이름의 선언을 모르면 다른 후보도 답이 아니다.
+            return imported.singleOrNull()?.let { path -> memberAt(file, path.substringBeforeLast('.', ""), path.substringAfterLast('.')) }
+                ?.takeIf { it != ConstantLookup.Absent } ?: ConstantLookup.Blocked
+        }
+        // 같은 파일의 최상위 선언은 색인에 없는 상위 타입이 있어도 고른다.
+        val samePackage = if (file.isJava) ConstantLookup.Absent else topLevel(file, file.packageName, name)
+        if (samePackage != ConstantLookup.Absent && (member == ConstantLookup.Absent || declaredIn(samePackage) === file)) return samePackage
+        if (member == ConstantLookup.Unproven) return member
+        val starred = starImports(file).map { memberAt(file, it, name) }.filter { it != ConstantLookup.Absent }.distinct()
+        return if (starred.size > 1) ConstantLookup.Blocked else starred.singleOrNull() ?: ConstantLookup.Absent
     }
 
-    /** 한정자의 첫 이름을 감싸는 타입의 중첩 타입, 명시 import, 같은 패키지, `*` import 순으로 풀고, 아니면 한정자 전체를 FQN으로 본다. */
-    private fun qualifiedConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): SourceConstant? {
-        val segments = qualifier.split('.').map(String::trim).filter { it != "INSTANCE" }
-        val head = segments.firstOrNull() ?: return null
-        val member = (segments.drop(1) + name).joinToString(".")
-        val ownTypes = file.types.mapTo(HashSet()) { typeFqn(file, it) }
-        file.enclosingTypes(offset).asReversed().map { "${typeFqn(file, it)}.$head" }.firstOrNull { it in ownTypes }
-            ?.let { return constantAt(file, "$it.$member") }
-        val imported = explicitImports(file, head)
-        if (imported.isNotEmpty()) return imported.singleOrNull()?.let { constantAt(file, "$it.$member") }
-        qualify(file.packageName, head).takeIf { it in ownTypes || it in types }?.let { return constantAt(file, "$it.$member") }
-        val starred = starImports(file).map { "$it.$head" }.filter { it in types }
-        if (starred.isNotEmpty()) return starred.singleOrNull()?.let { constantAt(file, "$it.$member") }
-        return constantAt(file, "$head.$member")
+    private fun qualifiedConstant(file: RouteSourceFile, qualifier: String, name: String, offset: Int): ConstantLookup {
+        val segments = qualifierSegments(qualifier)
+        val head = segments.firstOrNull() ?: return ConstantLookup.Absent
+        if (head == "this" || head == "super") return ConstantLookup.Absent
+        val member = if (file.isShadowed(head, offset)) ConstantLookup.Blocked else enclosingMember(file, head, offset)
+        if (member != ConstantLookup.Absent && member != ConstantLookup.Unproven) return ConstantLookup.Blocked
+        // import한 타입 별칭보다 먼 최상위 속성은 여기서 가리지 않는다.
+        if (explicitImports(file, head).isEmpty() && !file.isJava && topLevel(file, file.packageName, head) != ConstantLookup.Absent) return ConstantLookup.Blocked
+        val owners = typesNamed(file, segments, offset) ?: return ConstantLookup.Blocked
+        // 소문자로 시작하는 한정자는 물려받은 속성이나 수신 객체의 속성일 수 있다. 대문자로 시작하면 타입 이름으로 본다.
+        if (owners.isNotEmpty() && member == ConstantLookup.Unproven && !head.first().isUpperCase() && !isConstantContext(file, offset)) return member
+        if (owners.isNotEmpty()) return memberOf(file, owners, name)
+        return if (file.isJava) ConstantLookup.Absent else topLevel(file, segments.joinToString("."), name)
     }
-
-    /** 상수 FQN의 선언이다. 같은 파일 선언이 먼저고, 다른 파일의 소유 타입이 여럿이면 null이다. */
-    private fun constantAt(file: RouteSourceFile, fqn: String): SourceConstant? {
-        val own = file.constants[fqn.substringAfterLast('.')].orEmpty().filter { fqn in constantFqns(file, it) }
-        if (own.isNotEmpty()) return own.singleOrNull()?.let { file to it }
-        if (fqn.substringBeforeLast('.', "") in duplicatedTypes) return null
-        return constants[fqn].orEmpty().singleOrNull()
-    }
-
-    /** 상수를 부를 수 있는 FQN들이다. 동반 객체 상수는 동반 객체 이름을 뺀 이름으로도 부른다. */
-    private fun constantFqns(file: RouteSourceFile, constant: RouteConstant): Set<String> {
-        fun fqn(owners: List<RouteTypeDecl>) = (listOf(file.packageName).filter { it.isNotEmpty() } + owners.map { it.name } + constant.name).joinToString(".")
-        return setOf(fqn(constant.owners), fqn(constant.owners.filterNot { it.companion }))
-    }
-
-    /** 상수가 아닌 속성·필드나 주 생성자 매개변수로 [name]을 선언했는지 본다. 이 이름은 바깥 상수를 가린다. */
-    private fun declaresMember(file: RouteSourceFile, type: RouteTypeDecl, name: String): Boolean =
-        properties(file).any { property ->
-            val owner = property.containers.lastOrNull()
-            property.name == name && owner != null &&
-                (owner === type || (owner.companion && property.containers.getOrNull(property.containers.size - 2) === type))
-        } || primaryConstructorParameter(file, type, name) != null
 
     /**
-     * 프로젝트 안 상위 타입에서 물려받은 상수들이다. Kotlin interface의 동반 객체는 구현 타입에 보이지 않는다. 색인에 없는 상위 타입은
-     * 여기서 빠지며, 호출자가 상위 타입의 유무로 따로 막는다.
+     * 감싸는 타입(안쪽부터)이 선언했거나 물려받은 [name]이다. 같은 파일의 선언은 안쪽 타입의 상위 타입이 색인에 없어도 고른다.
      */
-    private fun inheritedConstants(file: RouteSourceFile, type: RouteTypeDecl, name: String, visited: MutableSet<String>): List<SourceConstant> =
-        typeSupertypes(file, type).mapNotNull { resolveType(file, it) }.filter { it !in duplicatedTypes && visited.add(it) }.flatMap { fqn ->
-            val (owner, declaration) = types[fqn] ?: return@flatMap emptyList()
-            val hiddenCompanion = !owner.isJava && owner.masked.startsWith("interface", declaration.start)
-            val members = owner.constants[name].orEmpty().filter { constant ->
-                constant.isMemberOf(declaration) && !constant.isPrivate && !(hiddenCompanion && constant.owners.last() !== declaration)
+    private fun enclosingMember(file: RouteSourceFile, name: String, offset: Int): ConstantLookup {
+        val constantContext = isConstantContext(file, offset)
+        val maybeInstance = !file.isJava && !constantContext && !name.first().isUpperCase()
+        var unproven = maybeInstance && file.hasImplicitReceiver(offset)
+        for (type in file.memberScopeTypes(offset)) {
+            val declared = declaredMember(file, type, name)
+            if (declared != ConstantLookup.Absent) return declared
+            when (val inherited = Inheritance(file, name, constantContext).of(TypeRef(file, type))) {
+                ConstantLookup.Absent -> Unit
+                ConstantLookup.Unproven -> unproven = true
+                else -> return if (unproven && declaredIn(inherited) !== file) ConstantLookup.Unproven else inherited
             }
-            if (members.isNotEmpty()) members.map { owner to it } else inheritedConstants(owner, declaration, name, visited)
+            // 동반 객체가 물려받은 것 중에는 인스턴스 속성만 바깥 타입에서 이름만으로 보인다.
+            val companion = file.companions[type.start] ?: continue
+            when (Inheritance(file, name, constantContext).of(TypeRef(file, companion))) {
+                ConstantLookup.Blocked -> return ConstantLookup.Blocked
+                ConstantLookup.Unproven -> if (maybeInstance) unproven = true
+                else -> Unit
+            }
+        }
+        return if (unproven) ConstantLookup.Unproven else ConstantLookup.Absent
+    }
+
+    /**
+     * [offset]이 Kotlin 어노테이션이나 `const val` 선언의 시작인지 본다. 그 식에는 인스턴스 속성을 쓸 수 없으므로 색인에 없는 인터페이스나
+     * 수신 객체가 이름을 주지 못한다.
+     */
+    private fun isConstantContext(file: RouteSourceFile, offset: Int): Boolean =
+        !file.isJava && (file.masked.getOrNull(offset) == '@' || CONST.matchAt(file.masked, offset) != null)
+
+    /** [type]이나 그 동반 객체(먼저 [type])가 직접 선언한 [name]이다. 접근 수식어는 보지 않는다. */
+    private fun declaredMember(file: RouteSourceFile, type: RouteTypeDecl, name: String): ConstantLookup {
+        val direct = directMember(file, type, name)
+        return if (direct != ConstantLookup.Absent) direct else file.companions[type.start]?.let { directMember(file, it, name) } ?: direct
+    }
+
+    private fun directMember(file: RouteSourceFile, type: RouteTypeDecl, name: String): ConstantLookup {
+        val constants = file.constants[name].orEmpty().filter { it.owners.lastOrNull() === type }
+        val properties = properties(file, name).filter { it.containers.lastOrNull() === type }
+        return when {
+            constants.size > 1 || properties.size > 1 -> ConstantLookup.Blocked
+            // 한 타입은 같은 이름의 속성을 하나만 선언하므로 [properties]의 항목은 이 상수 자신이다.
+            constants.size == 1 -> ConstantLookup.Found(file, constants.single())
+            properties.size == 1 -> ConstantLookup.Declared(file, properties.single())
+            primaryConstructorParameter(file, type, name) != null -> ConstantLookup.Declared(file, null)
+            // 속성으로 읽지 못한 Java 필드(`String A = "a", B = "b"`)와 익명 타입의 속성이다.
+            type in fieldOwners(file)[name].orEmpty() -> ConstantLookup.Blocked
+            type.name.isEmpty() && !file.isJava && Regex("\\b(?:val|var)\\s+${Regex.escape(name)}\\b").containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd)) ->
+                ConstantLookup.Blocked
+            else -> ConstantLookup.Absent
+        }
+    }
+
+    /** Java 타입 몸체 바로 아래 필드와 record 구성 요소의 이름 → 선언한 타입들이다. */
+    private fun fieldOwners(file: RouteSourceFile): Map<String, List<RouteTypeDecl>> = javaFieldOwners.getOrPut(file) {
+        if (!file.isJava) return@getOrPut emptyMap()
+        val names = JAVA_DECLARATOR.findAll(file.masked).map { it.groups[1]!! }.toList()
+        val depths = file.nestingDepths(names.map { it.range.first } + file.types.map { it.bodyStart + 1 })
+        val fields = names.mapNotNull { name ->
+            file.enclosingTypes(name.range.first).lastOrNull()?.takeIf { depths[it.bodyStart + 1] == depths[name.range.first] }?.let { name.value to it }
+        }
+        val components = file.types.filter { file.masked.startsWith("record", it.start) }.flatMap { type ->
+            JAVA_COMPONENT.findAll(file.masked.substring(type.start, type.headerEnd)).map { it.groupValues[1] to type }
+        }
+        (fields + components).groupBy({ it.first }, { it.second })
+    }
+
+    /**
+     * [use] 파일의 타입이 물려받은 [name]을 찾는 질의 하나다. 다음은 실제 컴파일러(Kotlin 1.9·2.4, Java 17)의 답과 맞춘 규칙이다.
+     *
+     * Java는 모든 상위 타입의 상수(Kotlin 동반 객체의 `const val` 포함)를 물려받는다. Kotlin은 상위 클래스의 상수만 물려받는다. 그 Java 상위
+     * 클래스가 인터페이스에서 받은 상수도 보이지만, 인터페이스를 직접 구현한 타입에는 그 상수가 보이지 않는다.
+     */
+    private inner class Inheritance(private val use: RouteSourceFile, private val name: String, private val constantContext: Boolean) {
+        private val visited = HashSet<Pair<TypeRef, Boolean>>()
+
+        /**
+         * [ref]의 상위 타입들이 주는 [name]이다. [throughJava]는 Java 클래스를 거쳐 왔는지다. 상수가 아니거나 [use]에서 보이는지 모르는
+         * 선언은 [ConstantLookup.Blocked]다.
+         */
+        fun of(ref: TypeRef, throughJava: Boolean = use.isJava): ConstantLookup {
+            val answers = supertypes(ref).flatMapTo(LinkedHashSet()) { supertype ->
+                val answers = supertype.candidates.map { declaredOrInherited(it, throughJava) }.distinct()
+                when {
+                    // 인터페이스는 Kotlin 타입에 인스턴스 속성만 준다.
+                    supertype.candidates.isEmpty() -> listOf(if (constantContext && !supertype.mayBeClass) ConstantLookup.Absent else ConstantLookup.Unproven)
+                    supertype.candidates.size > 1 && answers.any { it is ConstantLookup.Found } -> listOf(ConstantLookup.Blocked)
+                    else -> answers
+                }
+            }
+            val found = answers.filterIsInstance<ConstantLookup.Found>()
+            return when {
+                ConstantLookup.Blocked in answers || found.size > 1 -> ConstantLookup.Blocked
+                found.size == 1 -> found.single()
+                ConstantLookup.Unproven in answers -> ConstantLookup.Unproven
+                else -> ConstantLookup.Absent
+            }
+        }
+
+        private fun declaredOrInherited(ref: TypeRef, throughJava: Boolean): ConstantLookup {
+            if (!visited.add(ref to throughJava)) return ConstantLookup.Absent
+            val (file, type) = ref
+            val declared = when {
+                use.isJava || !file.isInterface(type) -> declaredMember(file, type, name)
+                // Kotlin interface는 동반 객체를 뺀 자기 속성만 준다.
+                !file.isJava -> directMember(file, type, name)
+                throughJava -> declaredMember(file, type, name)
+                else -> ConstantLookup.Absent
+            }
+            return when {
+                declared is ConstantLookup.Found -> if (inheritable(declared)) declared else ConstantLookup.Blocked
+                declared != ConstantLookup.Absent || hasSyntheticProperty(file, type) -> ConstantLookup.Blocked
+                else -> of(ref, throughJava || file.isJava && !file.isInterface(type))
+            }
+        }
+
+        private fun inheritable(found: ConstantLookup.Found): Boolean {
+            val (file, constant) = found
+            return !constant.isPrivate && !file.isPrivate(constant.owners.last()) && (!constant.isPackagePrivate || file.packageName == use.packageName)
+        }
+
+        /** Kotlin은 Java의 `getName()`을 속성 `name`으로도 부른다. 약어의 대소문자 규칙(`getURL` → `url`)은 따지지 않고 모두 막는다. */
+        private fun hasSyntheticProperty(file: RouteSourceFile, type: RouteTypeDecl): Boolean = file.isJava && !use.isJava && type.bodyStart >= 0 &&
+            Regex("\\bget${Regex.escape(name)}\\s*\\(\\s*\\)", RegexOption.IGNORE_CASE).containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))
+    }
+
+    /** [ref]의 상위 타입들이다. 이름은 선언 위치에서 푼다. */
+    private fun supertypes(ref: TypeRef): List<Supertype> {
+        supertypeLookups[ref]?.let { return it }
+        val (file, type) = ref
+        val entries = supertypeEntries(file, type)
+        supertypeLookups[ref] = entries.map { Supertype(emptyList(), mayBeClass = true) }
+        return entries.map { entry ->
+            Supertype(entry.name?.let { typesNamed(file, it.split('.'), type.start) }.orEmpty(), entry.mayBeClass)
+        }.also { supertypeLookups[ref] = it }
+    }
+
+    /**
+     * [file]의 [offset]에서 쓴 타입 이름 [segments]의 선언들이다. 첫 이름은 감싸는 타입(안쪽부터)의 중첩 타입과 물려받은 중첩 타입, 명시
+     * import, 같은 패키지, `*` import 순으로 푼다.
+     *
+     * @return 빈 목록이면 색인에 없고, 둘 이상이면 어느 선언인지 모른다. 가까운 선언이 있는데 색인이 모르면 null이다
+     */
+    private fun typesNamed(file: RouteSourceFile, segments: List<String>, offset: Int): List<TypeRef>? {
+        val heads = headTypes(file, segments.first(), offset) ?: return null
+        val rest = segments.drop(1)
+        if (rest.isEmpty()) return heads
+        if (heads.isEmpty()) return typesAt(file, segments.joinToString("."))
+        return heads.flatMap { typesAt(it.file, (listOf(it.fqn) + rest).joinToString(".")) }.distinct()
+    }
+
+    private fun headTypes(file: RouteSourceFile, name: String, offset: Int): List<TypeRef>? {
+        if (file.types.any { it.name == name && it !in file.addressableTypes }) return null
+        for (type in file.memberScopeTypes(offset)) {
+            val ref = TypeRef(file, type)
+            nestedTypes(ref, name).ifEmpty { file.companions[type.start]?.let { nestedTypes(TypeRef(file, it), name) }.orEmpty() }
+                .ifEmpty { inheritedTypes(ref, name, file, mutableSetOf()) ?: return null }.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        val imported = explicitImports(file, name)
+        if (imported.isNotEmpty()) return imported.flatMap { typesAt(file, it) }.distinct().ifEmpty { null }
+        typesAt(file, qualify(file.packageName, name)).takeIf { it.isNotEmpty() }?.let { return it }
+        if (!file.isJava && (kotlinPackages[file.packageName].orEmpty() + file).any { name in it.typeAliases }) return null
+        return starImports(file).flatMap { typesAt(file, "$it.$name") }.distinct()
+    }
+
+    /** [ref]가 직접 품은 [name] 타입이다. */
+    private fun nestedTypes(ref: TypeRef, name: String): List<TypeRef> =
+        ref.file.types.filter { it.name == name && it !== ref.type && ref.file.enclosingTypes(it.start).lastOrNull() === ref.type }.map { TypeRef(ref.file, it) }
+
+    /**
+     * 상위 타입이 준 중첩 타입 [name]이다. Kotlin은 상위 클래스의 중첩 타입만 물려받는다. [use]에서 보이지 않을 수 있는 선언을 만나면
+     * null이다.
+     */
+    private fun inheritedTypes(ref: TypeRef, name: String, use: RouteSourceFile, visited: MutableSet<TypeRef>): List<TypeRef>? =
+        supertypes(ref).flatMap { it.candidates }.filter { (use.isJava || !it.file.isInterface(it.type)) && visited.add(it) }.flatMap { owner ->
+            val nested = nestedTypes(owner, name)
+            if (nested.any { owner.file.isPrivate(it.type) || owner.file.isPackagePrivate(it.type) && owner.file.packageName != use.packageName }) return null
+            nested.ifEmpty { inheritedTypes(owner, name, use, visited) ?: return null }
         }.distinct()
+
+    /** 타입 FQN의 선언들이다. 같은 파일의 선언이 먼저다 — 같은 이름의 다른 선언(build flavor)과 함께 컴파일되지 않는다. */
+    private fun typesAt(file: RouteSourceFile, fqn: String): List<TypeRef> =
+        ownTypeRefs.getOrPut(file) { file.addressableTypes.map { TypeRef(file, it) }.groupBy { it.fqn } }[fqn] ?: typeRefs[fqn].orEmpty()
+
+    /** [container](타입 FQN이나 패키지)에서 [name]을 찾는다. */
+    private fun memberAt(file: RouteSourceFile, container: String, name: String): ConstantLookup =
+        typesAt(file, container).takeIf { it.isNotEmpty() }?.let { memberOf(file, it, name) } ?: topLevel(file, container, name)
+
+    /** [owners] 중 하나인 타입의 멤버 [name]이다. 선언이 여럿이면(build flavor) 값을 정하지 못한다. */
+    private fun memberOf(file: RouteSourceFile, owners: List<TypeRef>, name: String): ConstantLookup {
+        val answers = owners.map { declaredMember(it.file, it.type, name) }
+        val answer = answers.singleOrNull() ?: return if (answers.all { it == ConstantLookup.Absent }) ConstantLookup.Absent else ConstantLookup.Blocked
+        val hidden = answer is ConstantLookup.Found && answer.file !== file && (answer.constant.isPrivate || answer.file.isPrivate(answer.constant.owners.last()))
+        return if (hidden) ConstantLookup.Blocked else answer
+    }
+
+    /** [packageName] 패키지의 Kotlin 최상위 선언 [name]이다. [file]의 선언이 먼저이고, 다른 파일의 `private` 선언은 보이지 않는다. */
+    private fun topLevel(file: RouteSourceFile, packageName: String, name: String): ConstantLookup {
+        fun declaredBy(owner: RouteSourceFile): List<ConstantLookup.Found> {
+            val constants = owner.constants[name].orEmpty().filter { it.owners.isEmpty() }.map { ConstantLookup.Found(owner, it) }
+            return constants + owner.computedTopLevel.filter { it.name == name }.map { ConstantLookup.Found(owner, it) }
+        }
+        val own = if (!file.isJava && file.packageName == packageName) declaredBy(file) else emptyList()
+        val candidates = own.ifEmpty { kotlinPackages[packageName].orEmpty().filter { it !== file }.flatMap(::declaredBy).filterNot { it.constant.isPrivate } }
+        val (owner, constant) = candidates.singleOrNull() ?: return if (candidates.isEmpty()) ConstantLookup.Absent else ConstantLookup.Blocked
+        if (constant !in owner.computedTopLevel) return ConstantLookup.Found(owner, constant)
+        return properties(owner, name).singleOrNull { it.containers.isEmpty() }?.let { ConstantLookup.Declared(owner, it) } ?: ConstantLookup.Blocked
+    }
+
+    private fun declaredIn(lookup: ConstantLookup): RouteSourceFile? = when (lookup) {
+        is ConstantLookup.Found -> lookup.file
+        is ConstantLookup.Declared -> lookup.file
+        else -> null
+    }
+
+    /** 한정자의 이름들이다. Java의 `INSTANCE`는 Kotlin object 자신이다. */
+    private fun qualifierSegments(qualifier: String): List<String> = qualifier.split('.').map(String::trim).filter { it != "INSTANCE" }
 
     /** [name]으로 보이는 명시 import의 경로들이다. */
     private fun explicitImports(file: RouteSourceFile, name: String): List<String> =
@@ -207,22 +424,22 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     private fun qualify(packageName: String, name: String): String = if (packageName.isEmpty()) name else "$packageName.$name"
 
-    /** 같은 패키지·import로 보이는 최상위 속성을 찾는다. */
+    /** [name]으로 보이는 최상위 속성을 찾는다. 명시 import가 같은 패키지의 선언보다 먼저다. */
     fun findTopLevelProperty(file: RouteSourceFile, name: String): Pair<RouteSourceFile, SourceProperty>? {
-        val imported = file.imports.filter { (it.alias ?: it.path.substringAfterLast('.')) == name }.map { it.path.substringBeforeLast('.', "") }
-        val packages = (imported + file.packageName).distinct()
-        return files.filter { it.packageName in packages }.flatMap { owner ->
-            properties(owner).filter { it.name == name && it.containers.isEmpty() }.map { owner to it }
+        if (file.isJava) return null
+        val packages = explicitImports(file, name).map { it.substringBeforeLast('.', "") }.ifEmpty { listOf(file.packageName) }
+        return packages.flatMap { kotlinPackages[it].orEmpty() }.flatMap { owner ->
+            properties(owner, name).filter { it.containers.isEmpty() }.map { owner to it }
         }.singleOrNull()
     }
 
-    /** 타입(또는 그 동반 객체)의 멤버 속성을 찾는다. */
-    fun findMemberProperty(file: RouteSourceFile, qualifier: String, name: String): Pair<RouteSourceFile, SourceProperty>? {
-        val owner = resolveType(file, qualifier) ?: return null
-        val (ownerFile, _) = types[owner] ?: return null
-        return properties(ownerFile).filter { property ->
-            property.name == name && property.ownerFqn(ownerFile).let { it == owner || it == "$owner.Companion" }
-        }.singleOrNull()?.let { ownerFile to it }
+    /** [offset]에서 쓴 타입 [qualifier](또는 그 동반 객체)의 멤버 속성을 찾는다. */
+    fun findMemberProperty(file: RouteSourceFile, qualifier: String, name: String, offset: Int): Pair<RouteSourceFile, SourceProperty>? {
+        val segments = qualifierSegments(qualifier).ifEmpty { return null }
+        if (file.isShadowed(segments.first(), offset)) return null
+        val (owner, type) = typesNamed(file, segments, offset)?.singleOrNull() ?: return null
+        val owners = listOfNotNull(type, owner.companions[type.start])
+        return properties(owner, name).filter { property -> owners.any { it === property.containers.lastOrNull() } }.singleOrNull()?.let { owner to it }
     }
 
     /** `@Provides`(Dagger·Hilt)이고 `Retrofit`을 돌려주는 함수들이다. */
@@ -263,53 +480,52 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private fun collectProperties(file: RouteSourceFile): List<SourceProperty> =
         if (file.isJava) collectJavaFields(file) else collectKotlinProperties(file)
 
-    private fun collectKotlinProperties(file: RouteSourceFile): List<SourceProperty> = KOTLIN_PROPERTY.findAll(file.masked).mapNotNull { match ->
-        val start = match.range.first
-        if (!declaredAtContainerLevel(file, start)) return@mapNotNull null
-        val name = match.groupValues[3]
-        var index = skipSpaces(file.masked, match.range.last + 1)
-        var typeName: String? = null
-        if (file.masked.getOrNull(index) == ':') {
-            val typeEnd = kotlinTypeEnd(file.masked, index + 1)
-            typeName = file.masked.substring(index + 1, typeEnd).trim().substringBefore('<').removeSuffix("?").substringAfterLast('.').trim()
-            index = skipSpaces(file.masked, typeEnd)
-        }
-        val base = SourceProperty(name, start, file.enclosingTypes(start), mutable = match.groupValues[2] == "var", typeName = typeName,
-            annotations = leadingAnnotations(file, start))
-        when {
-            file.masked.startsWith("=", index) && !file.masked.startsWith("==", index) ->
-                base.copy(initializer = (index + 1) until file.statementEnd(index + 1))
-            file.masked.startsWith("by", index) -> base.copy(lazyBody = lazyBody(file, index + 2))
-            else -> base.copy(getterBody = getterBody(file, index))
-        }
-    }.toList()
-
-    private fun collectJavaFields(file: RouteSourceFile): List<SourceProperty> = JAVA_FIELD.findAll(file.masked).mapNotNull { match ->
-        val start = match.groups[4]!!.range.first
-        if (match.groupValues[3] in JAVA_NON_TYPES || !declaredAtContainerLevel(file, start)) return@mapNotNull null
-        val modifiers = match.groupValues[2]
-        val initializerStart = match.range.last + 1
-        SourceProperty(
-            name = match.groupValues[4], start = start, containers = file.enclosingTypes(start),
-            mutable = !Regex("\\bfinal\\b").containsMatchIn(modifiers),
-            typeName = match.groupValues[3].substringBefore('<').substringAfterLast('.'),
-            annotations = leadingAnnotations(file, match.range.first) + " " + file.code.substring(match.groups[1]!!.range),
-            initializer = if (match.groupValues[5] == ";") null else initializerStart until file.statementEnd(initializerStart),
-        )
-    }.toList()
-
-    /** 선언이 감싸는 타입 몸체(또는 파일) 바로 아래에 있는지 본다 — 함수·람다·생성자 괄호 안이면 거짓이다. */
-    private fun declaredAtContainerLevel(file: RouteSourceFile, start: Int): Boolean {
-        if (file.enclosingFunction(start) != null) return false
-        val from = file.enclosingTypes(start).lastOrNull()?.bodyStart?.plus(1) ?: 0
-        var depth = 0
-        for (index in from until start) {
-            when (file.masked[index]) {
-                '(', '[', '{' -> depth++
-                ')', ']', '}' -> depth--
+    private fun collectKotlinProperties(file: RouteSourceFile): List<SourceProperty> =
+        atContainerLevel(file, KOTLIN_PROPERTY.findAll(file.masked).toList()) { it.range.first }.map { match ->
+            val start = match.range.first
+            val name = match.groupValues[3]
+            var index = skipSpaces(file.masked, match.range.last + 1)
+            var typeName: String? = null
+            if (file.masked.getOrNull(index) == ':') {
+                val typeEnd = kotlinTypeEnd(file.masked, index + 1)
+                typeName = file.masked.substring(index + 1, typeEnd).trim().substringBefore('<').removeSuffix("?").substringAfterLast('.').trim()
+                index = skipSpaces(file.masked, typeEnd)
+            }
+            val base = SourceProperty(name, start, file.enclosingTypes(start), mutable = match.groupValues[2] == "var", typeName = typeName,
+                annotations = leadingAnnotations(file, start))
+            val initialized = file.masked.startsWith("=", index) && !file.masked.startsWith("==", index)
+            val initializerEnd = if (initialized) file.statementEnd(index + 1) else index
+            val getter = file.customGetter(initializerEnd)
+            when {
+                // 직접 쓴 getter가 있으면 읽는 값은 초기식이 아니다.
+                getter != null -> base.copy(getterBody = getterBody(file, getter))
+                initialized -> base.copy(initializer = (index + 1) until initializerEnd)
+                file.masked.startsWith("by", index) -> base.copy(lazyBody = lazyBody(file, index + 2))
+                else -> base
             }
         }
-        return depth == 0
+
+    private fun collectJavaFields(file: RouteSourceFile): List<SourceProperty> =
+        atContainerLevel(file, JAVA_FIELD.findAll(file.masked).filter { it.groupValues[3] !in JAVA_NON_TYPES }.toList()) { it.groups[4]!!.range.first }.map { match ->
+            val start = match.groups[4]!!.range.first
+            val modifiers = match.groupValues[2]
+            val initializerStart = match.range.last + 1
+            SourceProperty(
+                name = match.groupValues[4], start = start, containers = file.enclosingTypes(start),
+                mutable = !Regex("\\bfinal\\b").containsMatchIn(modifiers),
+                typeName = match.groupValues[3].substringBefore('<').substringAfterLast('.'),
+                annotations = leadingAnnotations(file, match.range.first) + " " + file.code.substring(match.groups[1]!!.range),
+                initializer = if (match.groupValues[5] == ";") null else initializerStart until file.statementEnd(initializerStart),
+            )
+        }
+
+    /** 감싸는 타입 몸체(또는 파일) 바로 아래에 있는 선언만 남긴다 — 함수·람다·생성자 괄호 안의 선언은 뺀다. */
+    private fun atContainerLevel(file: RouteSourceFile, matches: List<MatchResult>, start: (MatchResult) -> Int): List<MatchResult> {
+        val depths = file.nestingDepths(matches.map(start) + file.types.map { it.bodyStart + 1 })
+        return matches.filter { match ->
+            val offset = start(match)
+            file.enclosingFunction(offset) == null && depths[offset] == (file.enclosingTypes(offset).lastOrNull()?.let { depths[it.bodyStart + 1] } ?: 0)
+        }
     }
 
     /** `by lazy { … }`의 람다 본문 범위다. lazy가 아니면(다른 위임) null이다. */
@@ -347,11 +563,18 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         private val ANNOTATION = Regex(
             "@(?:(?:param|field|get|set|setparam|property|receiver|delegate)\\s*:\\s*)?([A-Za-z_][\\w.]*)(\\s*\\((?:[^()]|\\([^()]*\\))*\\))?",
         )
-        private val KOTLIN_PROPERTY = Regex("\\b(lateinit\\s+)?(val|var)\\s+([A-Za-z_]\\w*)\\b")
+        private val CONST = Regex("const\\b")
+
+        /** 확장 속성(`val Type.name`)의 수신 타입은 이름으로 읽지 않는다. */
+        private val KOTLIN_PROPERTY = Regex("\\b(lateinit\\s+)?(val|var)\\s+([A-Za-z_]\\w*)\\b(?!\\s*(?:[.<]|\\?\\.))")
         private val JAVA_FIELD = Regex(
-            "(?m)^[ \\t]*((?:@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?\\s+)*)((?:(?:public|protected|private|static|final|volatile|transient)\\s+)*)" +
+            "(?m)(?:^|(?<=[;{}]))[ \\t]*((?:@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?\\s+)*)((?:(?:public|protected|private|static|final|volatile|transient)\\s+)*)" +
                 "([A-Za-z_][\\w.]*(?:<[^;=(){}]*>)?(?:\\[\\])*)\\s+([A-Za-z_]\\w*)\\s*(=(?!=)|;)",
         )
+
+        /** 타입 몸체의 필드 이름이다. 한 선언의 둘째 이름(`String A = "a", B = "b"`)도 읽는다. */
+        private val JAVA_DECLARATOR = Regex("(?:[\\w>\\]]\\s+|,\\s*)([A-Za-z_]\\w*)\\s*(?=[=;,\\[])")
+        private val JAVA_COMPONENT = Regex("[\\w>\\].]\\s+([A-Za-z_]\\w*)\\s*(?=[,)])")
         private val JAVA_NON_TYPES = setOf("return", "new", "throw", "else", "case", "package", "import", "goto")
         private val LAZY_OPEN = Regex("^\\s*lazy\\s*(?:\\([^()]*\\))?\\s*\\{")
         private val GETTER = Regex("^\\s*get\\s*\\(\\s*\\)\\s*(?::\\s*[\\w.<>?]+\\s*)?(=|\\{)")
