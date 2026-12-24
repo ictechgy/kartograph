@@ -32,7 +32,7 @@ internal data class RetrofitBinding(
 internal class RetrofitInstanceResolver(
     files: List<RouteSourceFile>,
     private val buildConfig: BuildConfigFields,
-    declarations: SourceDeclarations = SourceDeclarations(files),
+    declarations: SourceDeclarations,
 ) : SourceValueResolver<List<RetrofitBinding>>(files, declarations) {
     /** `client(…)`·`callFactory(…)` 인자의 OkHttp client 해석기다. */
     val clients: OkHttpClientResolver = OkHttpClientResolver(files, declarations)
@@ -161,7 +161,7 @@ internal class RetrofitInstanceResolver(
             val pieces = parts.map { part ->
                 when (part) {
                     is UrlPart.Literal -> part.text
-                    is UrlPart.Value -> part.expression.takeIf(REFERENCE::matches)?.let { referenceValues(file, it, offset, budget) }?.singleOrNull() ?: return null
+                    is UrlPart.Value -> part.expression.takeIf(REFERENCE::matches)?.let { referenceValues(file, it, part.offset ?: offset, budget) }?.singleOrNull() ?: return null
                     is UrlPart.QueryTail -> return null
                 }
             }
@@ -192,16 +192,21 @@ internal class RetrofitInstanceResolver(
             return buildConfig.values(file, name, referencePackage)
         }
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                return if (isVal) baseValues(file, file.code.substring(range), range.first, budget) else null
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared -> return if (local.isVal) baseValues(file, file.code.substring(local.initializer), local.initializer.first, budget) else null
+                LocalName.Hidden -> return null
+                null -> Unit
             }
             if (scopes.parameter(file, name, offset) != null) return null
         }
-        declarations.findConstant(file, qualifier, name)?.let { (owner, constant) -> return baseValues(owner, constant.expression, 0, budget) }
         // 상수가 아닌 읽기 전용 속성(`private val baseUrl = "…"`, `val url = HttpUrl.get("…")`)도 초기식이 값이다.
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
-        val (owner, declaration) = property ?: return null
+        val (owner, declaration) = when (val lookup = declarations.findConstant(file, qualifier, name, offset)) {
+            is ConstantLookup.Found -> return baseValues(lookup.file, lookup.constant.expression, lookup.constant.offset, budget)
+            is ConstantLookup.Declared -> lookup.property?.let { lookup.file to it }
+            // 가려졌거나 물려받았을 수 있거나 선언이 여럿인 이름을 속성으로 다시 찾으면 그중 하나를 확정한다.
+            ConstantLookup.Blocked, ConstantLookup.Unproven -> null
+            ConstantLookup.Absent -> scopes.property(file, qualifier, name, offset)
+        } ?: return null
         val initializer = declaration.initializer?.takeUnless { declaration.mutable } ?: return null
         return baseValues(owner, owner.code.substring(initializer), initializer.first, budget)
     }
@@ -239,7 +244,7 @@ private val KOTLIN_NAMED_TYPE = Regex("^([A-Za-z_]\\w*)\\s*:\\s*([^=]+)")
 /** Kotlin 매개변수 원문(`@Named("a") private val retrofit: Retrofit`)을 읽는다. */
 internal fun kotlinSourceParameter(text: String): SourceParameter? {
     val annotations = PARAMETER_ANNOTATION.findAll(text).joinToString(" ") { it.value }
-    val cleaned = PARAMETER_ANNOTATION.replace(text, " ").replace(KOTLIN_PARAMETER_MODIFIERS, " ").trim()
+    val cleaned = withoutAnnotations(text).replace(KOTLIN_PARAMETER_MODIFIERS, " ").trim()
     val match = KOTLIN_NAMED_TYPE.find(cleaned) ?: return null
     return SourceParameter(match.groupValues[1], parameterTypeName(match.groupValues[2]), annotations, rawTypeName(match.groupValues[2]))
 }

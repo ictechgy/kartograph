@@ -647,16 +647,19 @@ internal fun angleEnd(text: String, open: Int): Int {
     return -1
 }
 
-/** 괄호·꺾쇠·대괄호 깊이 0의 쉼표로 나눈다. */
+/** 괄호·꺾쇠·대괄호 깊이 0의 쉼표로 나눈다. 괄호 안의 꺾쇠(비교 연산)와 `->`는 타입 인자의 꺾쇠로 세지 않는다. */
 internal fun splitTopLevel(text: String): List<String> {
     val parts = mutableListOf<String>()
     var depth = 0
+    var angles = 0
     var start = 0
     text.forEachIndexed { index, c ->
         when (c) {
-            '(', '<', '[', '{' -> depth++
-            ')', '>', ']', '}' -> depth--
-            ',' -> if (depth == 0) { parts += text.substring(start, index); start = index + 1 }
+            '(', '[', '{' -> depth++
+            ')', ']', '}' -> depth--
+            '<' -> if (depth == 0) angles++
+            '>' -> if (depth == 0 && text.getOrNull(index - 1) != '-') angles--
+            ',' -> if (depth == 0 && angles == 0) { parts += text.substring(start, index); start = index + 1 }
         }
     }
     parts += text.substring(start)

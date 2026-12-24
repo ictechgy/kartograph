@@ -43,6 +43,23 @@ class KartographCliTest {
     }
 
     @Test
+    fun `graph reports exported dispatch candidates and explains both options`() {
+        val candidates = Regex("dispatch-candidates-included: [1-9][0-9]* edge")
+        val arguments = arrayOf("graph", "--classes", classRoot.toString(), "--format")
+        val included = execute(*arguments, "ndjson")
+        assertTrue(candidates.containsMatchIn(included.output.lineSequence().first()))
+        assertContains(included.output, "\"kind\": \"dispatchCandidate\"")
+        assertTrue(candidates.containsMatchIn(execute(*arguments, "dot").error))
+        val excluded = execute(*arguments, "ndjson", "--exclude-origin", "dispatchModel")
+        assertTrue("dispatch-candidates-included" !in excluded.output && "\"dispatchCandidate\"" !in excluded.output)
+
+        val help = execute("graph", "--help").output
+        for (text in listOf("--exclude-origin <origin> drops", "--dispatch-candidate-limit <n> caps", "dispatchCandidate", "dispatch-candidates-included")) {
+            assertContains(help, text)
+        }
+    }
+
+    @Test
     fun `Neo4j CSV export creates fixed files and refuses an existing destination`(@TempDir root: Path) {
         val directory = root.resolve("export")
         val first = execute("graph", "--classes", classRoot.toString(), "--format", "neo4j-csv",

@@ -8,6 +8,30 @@
 
 ### Fixed
 
+- `routes --role client`가 다른 파일에 선언한 문자열 상수(`@GET(UrlConstants.USERS)`)를 스캔한 소스에서 푼다. 전에는 같은 파일의
+  상수만 봐서 이런 주소가 모두 dynamic이었고, `--graph-file`을 줘도 client에서는 `symbol.usr`만 붙었다. 상수는 언어의 이름 해석
+  순서로 고른다: 감싸는 타입과 동반 객체(이름 붙은 동반 객체와 물려받은 상수 포함), 명시 import(별칭 포함), 같은 파일, 같은 패키지, `*` import.
+  상위 타입의 이름은 그 타입을 선언한 위치에서 풀고, Kotlin은 상위 클래스의 상수만, Java는 모든 상위 타입의 상수를 물려받는다. 프로젝트나
+  지정한 소스 루트 밖의 선언, 계산한 값, 직접 쓴 getter나 위임이 있는 `val`(최상위, 함수 안에 쓴 타입과 익명 객체의 속성), 여러 파일이
+  선언한 타입(build flavor)의 상수, 순환 참조는 dynamic으로 남는다.
+- `routes --role client`가 틀린 주소를 확정하던 두 경우를 고친다. 명시 import가 있어도 범위 밖의 같은 파일 상수를 먼저 골랐고,
+  상수 식을 선언 위치가 아니라 호출 위치에서 풀어 호출자의 지역 `val`이 섞였다. 바깥 함수에서 캡처한 지역 `val`의 초기식도 선언 위치에서
+  읽는다. 더 가까운 선언의 값을 모르면 이제 다른 후보로 넘어가지
+  않고 dynamic이다: 풀지 못한 명시 import, 매개변수·지역 변수(람다·반복 변수, 화살표 없는 람다의 `it`, 바깥 함수에서 캡처한 것, 초기화 블록·생성자의 것,
+  `routes.path`의 첫 이름 포함), 상수가 아닌 멤버, 스캔하지 않은 상위 타입이 물려줄 수 있는 이름. 마지막 경우는 명시·static import, 같은 패키지의 다른 파일,
+  `*` import에 적용한다. 같은 파일의 선언과 대문자로 시작하는 타입 한정자(`Urls.USERS`)는 계속 확정한다. 그래서 확정되던 일부 사실이
+  dynamic으로 바뀔 수 있다. Retrofit·Spring base URL의 상수와 지역 이름도 같은 규칙을 쓰며, build flavor마다 선언한 base를 속성으로 다시 찾아
+  한쪽 값으로 확정하지 않는다.
+- `routes`·`bridges`·`schema`가 64 MiB를 넘는 `--graph-file`을 원인 없이 거부하던 문제를 고친다. 세 명령도 `--snapshot-max-mib`
+  (1..1024, `--graph-file` 필요)를 받고, `query`를 포함해 snapshot이 없음·상한 초과(실제 크기와 상한)·형식 오류·읽기 실패(접근이
+  거부된 디렉터리 포함)를 구분해 알린다. 문구는 고정이며 경로나 입력 원문을 싣지 않는다. 스캔 자체의 실패 문구와 종료 코드(2)는 그대로다.
+- snapshot 크기 오류가 이미 쓴 `--compact`나 이미 최대인 `--snapshot-max-mib`를 다시 권하지 않고, 상한을 올리면 읽는 명령에도 같은
+  값이 필요하다고 알린다(`snapshot`·`snapshot merge`).
+- 소스 스캐너가 Kotlin 주 생성자의 함수 타입 `->`나 비교 연산을 타입 매개변수의 닫는 꺾쇠로 세지 않는다. `class A(val f: () -> Unit = {}) {`
+  처럼 기본값까지 있으면 클래스 몸체를 놓쳐, 그 안의 선언 줄과 `routes`가 쓰는 상수의 소유 타입이 빠졌다. Java `enum`·`record`와 머리가
+  여러 줄인 Java 타입, 다른 코드와 한 줄에 쓴 `package`·`import`, 백틱으로 감싼 패키지 이름(`` package app.`when` ``)도 읽는다. 백틱 안의
+  공백은 이름의 일부로 두어 `` app.`a b` ``와 `app.ab`를 구분한다. 어노테이션 이름의 점 주변과 인자 앞의 공백(`@javax . inject . Named ("api")`), 앞줄에 쓴
+  수식어, `where`라는 패키지 이름(`app.where.Root()`)도 읽는다.
 - 라이브러리 body가 부르는 재정의(`Thread`가 부르는 `Runnable.run`, `sortedWith`가 부르는 `Comparator.compare`, 외부 abstract
   callback, `java.lang.Object`의 `equals`·`hashCode`·`toString`·`finalize`·`clone`)를 소유 project 타입이 도달할 때만
   새 `libraryCallbackModel` origin 간선으로 잇는다(`EdgeOrigin.LIBRARY_CALLBACK_MODEL`, enum 끝에 추가해 기존 ordinal 유지).
@@ -158,6 +182,17 @@
 
 ### Added
 
+- `--include-paths --project`가 Kotlin enum 상수, companion property의 field(이름 붙은 companion 포함), 주 생성자의 `val`·`var`
+  property에 선언 줄을 채운다. class 파일에는 field 줄이 없어 전에는 모두 비어 있었다. 같은 이름의 선언이 하나일 때만 붙이고
+  `INSTANCE`와 companion 참조(`Companion` 또는 companion 이름)처럼 compiler가 만든 field는 같은 이름의
+  property가 있어도 비워 둔다. 기존 `sourceDeclarationLocation` 표시를 그대로 쓰지만, 비어 있던 `location.line`과 `sourceDeclaration`이
+  채워지므로 이 옵션으로 만든 그래프와 snapshot의 바이트가 바뀐다.
+- `graph`가 내보낸 dispatch 후보 간선 수를 새 한계 `dispatch-candidates-included:`로 알리고 빼는 옵션(`--exclude-origin dispatchModel`)을
+  함께 적는다. 후보는 가능한 대상일 뿐 관찰한 호출이 아니다. 후보가 없거나 제외했으면 줄이 없다. `dispatch-candidates-over-limit:`은
+  `--dispatch-candidate-limit`를 안내하고, `graph --help`와 `docs/GRAPH-EXPORT.md`가 두 옵션과 질의 예를 설명한다. 기본 출력의
+  간선은 그대로다.
+- `unavailable-source-paths:` 한계가 원인을 셋으로 나눠 센다: compiler 생성 표시가 있음, 같은 이름의 소스는 있지만 package를 맞추지 못함,
+  그 이름의 소스가 없음. 같은 줄 안에 더했으며 앞뒤 문구는 그대로다(`dead`도 이 줄을 출력한다). 소스 순회가 실패하면 나누지 않는다.
 - isthmus `http-limitation-scope`의 `dynamicScope` 생산자 규칙(`scope.dynamic-validate`·`scope.dynamic-applies`)을
   `RouteLimitationScopes.dynamicScopeProblem`·`dynamicApplies`로 구현하고, 공유 적합성 벡터를 isthmus `c76e105`로 다시
   벤더링했다(`sql-relations` 추가). kartograph는 아직 `dynamicScope`를 내지 않는다. `sql-relations` 케이스는 실제
@@ -173,6 +208,9 @@
   CLI 출력, semantic 전체 graph 바이트와 raw payload는 다시 두 arm의 완전 동일 비교만으로 판정한다. #223 검토 중 78153c3 대비 차이를
   arm별 고정값으로만 허용하던 임시 구조 delta(`contractDelta`, `structural-delta-unpinned`·`structural-delta-stale`)와 그 테스트는
   33f8ce1·78153c3 이동 때와 같이 제거했다. 검증 전용이며 제품 동작은 바뀌지 않는다.
+- 고정 입력 index-cost 진단이 위 한계 문구 변경(`graph` stderr, `dead` stdout)만 규칙으로 허용한다. 그 문구를 걷어 낸 바이트가 baseline과
+  같고 원인별 집계의 합이 맞아야 통과하며, profile 계수·semantic graph·raw payload는 계속 완전 동일 비교다. baseline을 이 변경의 병합
+  commit으로 옮길 때 제거한다. 검증 전용이며 제품 동작은 바뀌지 않는다.
 - 0.26.0 CHANGELOG 절의 하위 제목을 Keep a Changelog 형식으로 정리했다(중복 `### Added` 병합, 제목 없던 항목을 `### Changed`로).
   README의 MCP 도구 목록에 `change_impact`를 더했다.
 - test 전용 도달 판정 정책을 analysis의 `TestOnlyReachability`로 옮겼다(cli는 입력 조립만, 동작 동일).

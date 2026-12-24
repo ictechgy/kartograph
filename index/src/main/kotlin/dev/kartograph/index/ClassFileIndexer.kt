@@ -280,10 +280,12 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         }
         if (dispatchResult.overLimitCalls > 0) exportLimitations +=
             "dispatch-candidates-over-limit: ${dispatchResult.overLimitCalls} call site(s) exceeded " +
-                "${exportOptions!!.maximumDispatchCandidates} distinct targets; all candidates for those calls were omitted"
+                "${exportOptions!!.maximumDispatchCandidates} distinct targets; all candidates for those calls were omitted " +
+                "(raise --dispatch-candidate-limit, or dispatchCandidateLimit in Gradle, to include them)"
         val declared = CallDeclarationIndexer(dispatchResult.graph, hierarchy).enrich()
         val expanded = if (exportOptions?.includeExternalStubs == true) externalStubs(declared, classFacts) else declared
         val selected = selectForGraphExport(expanded, exportOptions)
+        if (exportOptions != null) dispatchCandidateLimitation(selected)?.let(exportLimitations::add)
         val dispatched = IndexedClasses(selected, observations, hierarchy, declarationsByRoot.toList(), selectedRootByNode)
         val dispatchNanos = System.nanoTime() - dispatchStart
         val statistics = IndexingStatistics(classFiles, cacheHits, cacheMisses, parsedClasses, invalidEntries, writeFailures,
@@ -297,6 +299,15 @@ public class ClassFileIndexer(public val cache: ClassIndexCache? = null, callbac
         return IndexedClasses(dispatched.graph, observations, hierarchy, dispatched.declarationsByRoot, selectedRootByNode, statistics,
             inheritedMembers.calls.filter { it.target in graph.nodes &&
                 (it.kind == InvocationKind.VIRTUAL || it.kind == InvocationKind.INTERFACE) }, android.derivation, selectedClasses)
+    }
+
+    /** 내보낸 그래프에 정적 dispatch 후보가 남아 있으면 그 수와 빼는 방법을 알린다. 후보를 실제 호출로 세지 않게 한다. */
+    private fun dispatchCandidateLimitation(graph: CodeGraph): String? {
+        val candidates = graph.edges.count { it.origin == EdgeOrigin.DISPATCH_MODEL }
+        if (candidates == 0) return null
+        return "dispatch-candidates-included: $candidates edge(s) are possible dispatch targets, not observed calls " +
+            "(kind dispatchCandidate in NDJSON/CSV, origin dispatchModel in JSON); " +
+            "omit them with --exclude-origin dispatchModel, or excludeOrigins in Gradle"
     }
 
     /** 전체 필터를 한 번 평가한 뒤 제거와 compiler 위치 상태가 없을 때만 정규화된 그래프를 재사용한다. */

@@ -198,8 +198,13 @@ class GraphExportSelectionIntegrationTest {
 
     private fun withOldSelection(expanded: GraphExportIndexResult, options: GraphExportIndexOptions): GraphExportIndexResult {
         val indexed = expanded.indexed
-        return GraphExportIndexResult(IndexedClasses(fullRebuildGraphExportSelection(indexed.graph, options), indexed.observations,
-            indexed.hierarchy, indexed.declarationsByRoot, indexed.selectedRootByNode, indexed.statistics), expanded.limitations)
+        val graph = fullRebuildGraphExportSelection(indexed.graph, options)
+        // 후보 수 한계는 선택을 끝낸 그래프를 센다. 선택이 후보를 모두 지우면 이 줄도 없다.
+        val limitations = expanded.limitations.filter { limitation ->
+            !limitation.startsWith("dispatch-candidates-included:") || graph.edges.any { it.origin == EdgeOrigin.DISPATCH_MODEL }
+        }
+        return GraphExportIndexResult(IndexedClasses(graph, indexed.observations,
+            indexed.hierarchy, indexed.declarationsByRoot, indexed.selectedRootByNode, indexed.statistics), limitations)
     }
 
     private fun copyCompilerFixtures(target: Path): Path {

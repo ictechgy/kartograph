@@ -368,10 +368,10 @@ internal object KartographCli {
           kartograph impact <usr>... --format language-traversal --graph-file <snapshot.json> --project <directory> [--dispatch <mode>] [--class-hops <mode>]
           kartograph reach <usr>... --graph-file <snapshot.json> --project <directory> [--dispatch <mode>] [--class-hops <mode>]
           kartograph query <symbol> --graph-file <snapshot.json> [--depth <n>] [--limit <n>] [--snapshot-max-mib <1..1024>]
-          kartograph bridges --project <directory> [--format json]
-          kartograph schema --project <directory> [--format json] [--graph-file <snapshot>]
-          kartograph routes --role client --project <directory> [--wrappers <file>] [--include-tests] [<source-root>...]
-          kartograph routes --role server --project <directory> [--graph-file <snapshot>] [--service <name>] [--include-tests] [<source-root>...]
+          kartograph bridges --project <directory> [--format json] [--graph-file <snapshot> [--snapshot-max-mib <1..1024>]]
+          kartograph schema --project <directory> [--format json] [--graph-file <snapshot> [--snapshot-max-mib <1..1024>]]
+          kartograph routes --role client --project <directory> [--wrappers <file>] [--graph-file <snapshot> [--snapshot-max-mib <1..1024>]] [--include-tests] [<source-root>...]
+          kartograph routes --role server --project <directory> [--graph-file <snapshot> [--snapshot-max-mib <1..1024>]] [--service <name>] [--include-tests] [<source-root>...]
           kartograph bindings --project <directory> --classes <directory-or-jar> --manifest <file> --resources <directory> --namespace <name> [options]
           kartograph mcp --graph-file <snapshot.json> [--snapshot-max-mib <1..1024>] [options]
           kartograph skill
@@ -405,5 +405,14 @@ internal object KartographCli {
 
         --generated-classes <path> marks an existing --classes root as generated-only (repeatable).
         Nodes remain in the graph with synthesized=true and the generatedInput attribute.
+
+        --exclude-origin <origin> drops edges of one origin (repeatable): bytecode, kotlinMetadata, dispatchModel,
+        runtimeModel, compilerReference or libraryCallbackModel. An interface or virtual call also gets candidate
+        edges to every override it could reach; these are possible targets, not observed calls. NDJSON and CSV write
+        them as kind dispatchCandidate, JSON as origin dispatchModel. --exclude-origin dispatchModel leaves them out
+        and keeps the observed call edges; dispatch-candidates-included reports how many are present.
+        --dispatch-candidate-limit <n> caps the candidates of one call target (1..1000000, default 256). A call over
+        the limit gets no candidates and is counted by dispatch-candidates-over-limit; raising the limit can multiply
+        the edge count.
     """.trimIndent() + "\n"
 }

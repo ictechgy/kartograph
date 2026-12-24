@@ -59,10 +59,11 @@ internal data class RetrofitBaseUrl(val authority: String, val path: String) {
  *
  * @param files 스캔한 source 파일 전체다(테스트 파일 포함 가능)
  * @param buildConfig `BuildConfig` 필드 해석기다
+ * @param declarations [files] 중 production source의 선언 색인이다
  */
-internal class RetrofitBaseIndex(files: List<RouteSourceFile>, buildConfig: BuildConfigFields) {
-    private val production = files.filter { !it.isTest }
-    private val resolver = RetrofitInstanceResolver(production, buildConfig)
+internal class RetrofitBaseIndex(files: List<RouteSourceFile>, buildConfig: BuildConfigFields, declarations: SourceDeclarations) {
+    private val production = declarations.files
+    private val resolver = RetrofitInstanceResolver(production, buildConfig, declarations)
 
     /** Retrofit 동사 어노테이션을 가진 서비스 인터페이스 FQN이다. */
     private val services: Set<String> = files.filter { it.source.isNotEmpty() }.flatMap { file ->

@@ -21,7 +21,7 @@ import java.nio.file.Path
  */
 internal object RoutesCommand {
     /** 값을 받는 옵션이다. */
-    private val VALUE_OPTIONS = setOf("--role", "--project", "--format", "--wrappers", "--service", "--graph-file", "--input-bindings")
+    private val VALUE_OPTIONS = setOf("--role", "--project", "--format", "--wrappers", "--service", "--graph-file", "--input-bindings", "--snapshot-max-mib")
 
     /** 값 없이 켜는 옵션이다. */
     private val FLAG_OPTIONS = setOf("--include-tests")
@@ -40,6 +40,8 @@ internal object RoutesCommand {
         if (role == "server" && options.flag("--wrappers")) return usage(error, "--wrappers applies to --role client only")
         if (options.single("--format")?.let { it != "json" } == true) return usage(error, "invalid routes format")
         if (options.flag("--input-bindings") && !options.flag("--graph-file")) return usage(error, "--input-bindings requires --graph-file")
+        if (options.flag("--snapshot-max-mib") && !options.flag("--graph-file")) return usage(error, "--snapshot-max-mib requires --graph-file")
+        val snapshotLimit = SnapshotFiles.limit(options.values["--snapshot-max-mib"].orEmpty()) ?: return usage(error, SnapshotFiles.LIMIT_USAGE)
         val service = options.single("--service")
         if (service != null && (service.isBlank() || service.any(Char::isISOControl))) return usage(error, "invalid --service value")
         val project = try {
@@ -59,7 +61,7 @@ internal object RoutesCommand {
         }
         val conflicting = wrappers.any { it.language == "kotlin" && service != null && it.service != null && it.service != service }
         if (conflicting) return usage(error, "a kotlin wrapper service differs from --service; drop one of them")
-        return scan(project, roots, wrappers, options, service, role, output, error)
+        return scan(project, roots, wrappers, options, snapshotLimit, service, role, output, error)
     }
 
     /** 입력 검증 결과다. 실패는 원인에 맞는 종료 코드를 싣고 오류 문구는 이미 출력됐다. */
@@ -73,12 +75,13 @@ internal object RoutesCommand {
         roots: List<Path>,
         wrappers: List<HttpWrapperDeclaration>,
         options: RoutesOptions,
+        snapshotLimit: SnapshotFileLimit,
         service: String?,
         role: String,
         output: PrintStream,
         error: PrintStream,
     ): Int = try {
-        val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it) }
+        val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it, snapshotLimit.maximumBytes) }
         // plugin·merge가 만든 로컬 연결이 있어야 project 밖 입력(의존성 JAR, 옮긴 build 디렉터리)의 신선도를 확인한다.
         val bindings = options.single("--input-bindings")?.let { path ->
             ExternalInputBindingsCodec.parse(SnapshotFiles.readText(path, 1024 * 1024)).mapValues { Path.of(it.value) }
@@ -97,10 +100,13 @@ internal object RoutesCommand {
         } ?: scanned.copy(limitations = (scanned.limitations + listOfNotNull(missing)).distinct().sorted())
         output.print(AgentDocumentRenderer.bridges(document))
         ExitStatus.SUCCESS.code
+    } catch (unreadable: SnapshotReadException) {
+        failure(error, "unable to scan ${subject(role)}: ${unreadable.message}")
     } catch (_: Exception) {
-        val subject = if (role == "server") "route declarations" else "route calls"
-        failure(error, "unable to scan $subject; check the project inputs and source roots")
+        failure(error, "unable to scan ${subject(role)}; check the project inputs and source roots")
     }
+
+    private fun subject(role: String): String = if (role == "server") "route declarations" else "route calls"
 
     /**
      * snapshot provenance의 class root 중 지금 있는 것이다. `external/` 슬롯은 `--input-bindings`로 연결한 것만 쓴다.
@@ -191,9 +197,10 @@ internal object RoutesCommand {
 
         Usage:
           kartograph routes --role client --project <directory> [--format json] [--wrappers <http-wrappers.json>] \
-            [--include-tests] [--service <name>] [--graph-file <snapshot>] [--input-bindings <file>] [<source-root>...]
+            [--include-tests] [--service <name>] [--graph-file <snapshot>] [--snapshot-max-mib <1..1024>] \
+            [--input-bindings <file>] [<source-root>...]
           kartograph routes --role server --project <directory> [--format json] [--include-tests] [--service <name>] \
-            [--graph-file <snapshot>] [--input-bindings <file>] [<source-root>...]
+            [--graph-file <snapshot>] [--snapshot-max-mib <1..1024>] [--input-bindings <file>] [<source-root>...]
 
         --role server emits "roles": ["server"], "dispatch": "specificity" and one route-decl fact per Spring MVC or
         WebFlux handler mapping (@RequestMapping, @GetMapping..., @HttpExchange... and custom annotations meta-annotated
@@ -219,10 +226,13 @@ internal object RoutesCommand {
         scanned. Test source sets (src/test, src/androidTest, src/*Test, ...) are excluded unless
         --include-tests is given, which marks those facts testSource.
         Literal URLs lose userinfo, query and fragment, and high-entropy or webhook segments are masked.
+        Client paths fold string constants (const val, static final) declared in any scanned file. Constants declared
+        outside the scanned sources stay dynamic; for --role client, --graph-file only adds symbol.usr.
         --graph-file attaches JVM symbol identities unless the snapshot is stale. --input-bindings passes the local bindings
         written with the snapshot (Gradle plugin or `snapshot merge`) so inputs outside --project can be verified; without it
         such inputs report graph-file-freshness-unverified (missing-external-input). Facts left without an identity
         are counted by missing-route-usrs, which names a snapshot/routes --project root mismatch when the source paths
         show one; capture the snapshot and run routes with the same --project.
+        --snapshot-max-mib <n> bounds the --graph-file read to 1..1024 MiB (default 64).
     """.trimIndent() + "\n"
 }

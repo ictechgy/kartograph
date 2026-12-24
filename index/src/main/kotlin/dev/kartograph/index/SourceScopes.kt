@@ -22,6 +22,11 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
         return null
     }
 
+    /** 참조 `qualifier.name`이 가리키는 속성이다. 한정자가 없거나 `this`면 [propertyInScope], 그다음 다른 파일의 최상위 속성 순이다. */
+    fun property(file: RouteSourceFile, qualifier: String, name: String, offset: Int): Pair<RouteSourceFile, SourceProperty>? =
+        if (qualifier.isEmpty() || qualifier == "this") propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
+        else declarations.findMemberProperty(file, qualifier, name, offset)
+
     /** 가변 속성·필드에 대한 같은 파일의 대입(`name = …`, `this.name = …`) 우변 범위다. `null` 대입과 명명 인자는 뺀다. */
     fun assignments(file: RouteSourceFile, property: SourceProperty): List<IntRange> {
         val owner = property.containers.lastOrNull()?.name
@@ -86,22 +91,34 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     }
 
     /**
-     * 같은 함수에서 [offset] 앞에 선언된 지역 변수의 (val 여부, 초기식 범위)다. Kotlin `val`·`var`, Java `Retrofit x =`·`var x =`·
-     * `String x =`를 본다.
+     * [offset]에서 쓴 이름 [name]의 가장 가까운 지역 선언이다. 지역 이름이 아니거나 감싸는 함수의 매개변수([parameter])면 null이고, 그때만
+     * 호출자가 매개변수·상수·속성으로 넘어간다.
      */
-    fun localInitializer(file: RouteSourceFile, name: String, offset: Int): Pair<Boolean, IntRange>? {
+    fun local(file: RouteSourceFile, name: String, offset: Int): LocalName? {
+        if (file.isJava) return javaInitializer(file, name, offset)
+        // 뒤에 선언한 멤버도 바깥 타입의 같은 이름 속성보다 가깝다.
+        val binding = file.localBinding(name, offset) ?: return if (file.declaredByLocalType(name, offset)) LocalName.Hidden else null
+        binding.declaration?.let { return LocalName.Declared(it.isVal, it.initializerOffset until it.initializerOffset + it.initializer.length) }
+        val own = binding.parameterOf != null && binding.parameterOf === file.enclosingFunction(offset) && parameter(file, name, offset) != null
+        return if (own) null else LocalName.Hidden
+    }
+
+    /** [local]이 초기식 있는 선언일 때 그 (val 여부, 초기식 범위)다. 가려진 이름도 null이므로 다른 후보로 넘어가는 호출자는 [local]을 쓴다. */
+    fun localInitializer(file: RouteSourceFile, name: String, offset: Int): Pair<Boolean, IntRange>? =
+        (local(file, name, offset) as? LocalName.Declared)?.let { it.isVal to it.initializer }
+
+    /** 같은 함수에서 [offset] 앞에 선언된 Java 지역 변수(`Retrofit x =`·`var x =`·`String x =`)다. */
+    private fun javaInitializer(file: RouteSourceFile, name: String, offset: Int): LocalName.Declared? {
         val function = file.enclosingFunction(offset) ?: return null
         val escaped = Regex.escape(name)
-        val pattern = if (file.isJava) Regex("\\b(final\\s+)?(?:[A-Za-z_][\\w.]*(?:<[^;=()]*>)?)\\s+$escaped\\s*=(?!=)")
-        else Regex("\\b(val|var)\\s+$escaped\\b\\s*(?::[^=\\n]+)?=(?!=)")
+        val pattern = Regex("\\b(final\\s+)?(?:[A-Za-z_][\\w.]*(?:<[^;=()]*>)?)\\s+$escaped\\s*=(?!=)")
         val searchStart = function.bodyStart.coerceAtLeast(function.start)
         val match = pattern.findAll(file.masked.substring(0, offset.coerceAtMost(file.masked.length)), searchStart)
             .lastOrNull { file.inScope(it.range.first, offset) } ?: return null
         val start = match.range.last + 1
         // Java 지역 변수는 다시 대입되지 않았을 때만(사실상 final) 값으로 본다.
-        val isVal = if (file.isJava) !Regex("(?<![\\w.])$escaped\\s*=(?![=>])").containsMatchIn(file.masked.substring(start, offset.coerceAtLeast(start)))
-        else match.groupValues[1] == "val"
-        return isVal to (start until file.statementEnd(start))
+        val isVal = !Regex("(?<![\\w.])$escaped\\s*=(?![=>])").containsMatchIn(file.masked.substring(start, offset.coerceAtLeast(start)))
+        return LocalName.Declared(isVal, start until file.statementEnd(start))
     }
 
     /** [offset]을 감싸는 함수의 [name] 매개변수다. */
@@ -114,11 +131,7 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     fun constructorParameter(file: RouteSourceFile, name: String, offset: Int): Pair<String, SourceParameter>? {
         if (file.isJava) return null
         for (type in file.enclosingTypes(offset).reversed()) {
-            val header = file.masked.substring(type.start, type.bodyStart.coerceAtLeast(type.start))
-            val open = header.indexOf('(').takeIf { it >= 0 }?.plus(type.start) ?: continue
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: continue
-            val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: continue
-            return file.code.substring(type.start, open) to parameter
+            primaryConstructorParameter(file, type, name)?.let { return it }
         }
         return null
     }
@@ -147,4 +160,40 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
     private companion object {
         val RETURN = Regex("\\breturn\\b(?!@)")
     }
+}
+
+/** 지역 이름 하나를 찾은 결과다([SourceScopes.local]). */
+internal sealed interface LocalName {
+    /** 초기식 있는 지역 선언이다. [isVal]이 거짓이면 값을 증명하지 않는다. */
+    class Declared(val isVal: Boolean, val initializer: IntRange) : LocalName
+
+    /**
+     * 더 가까운 람다 매개변수(암시적 `it` 포함)·반복 변수·멤버나 캡처한 매개변수가 이름을 묶었고 값은 모른다. 같은 이름의 다른 선언으로
+     * 넘어가면 안 된다.
+     */
+    data object Hidden : LocalName
+}
+
+/** Kotlin [type]의 주 생성자 매개변수 [name]이다. 결과의 첫 값은 생성자 머리 원문이다. */
+internal fun primaryConstructorParameter(file: RouteSourceFile, type: RouteTypeDecl, name: String): Pair<String, SourceParameter>? {
+    val (open, close) = primaryConstructorRange(file, type) ?: return null
+    val parameter = callArguments(file.code, open, close).mapNotNull(::kotlinSourceParameter).firstOrNull { it.name == name } ?: return null
+    return file.code.substring(type.start, open) to parameter
+}
+
+/**
+ * Kotlin [type]의 주 생성자가 [name]을 선언했을 수 있는지 본다. 읽지 못한 매개변수(모르는 어노테이션 모양 등)는 그 원문에 이름이 있으면
+ * 선언했다고 본다 — 없다고 읽으면 호출자가 다른 파일의 같은 이름 상수로 넘어간다.
+ */
+internal fun primaryConstructorMayDeclare(file: RouteSourceFile, type: RouteTypeDecl, name: String): Boolean {
+    val (open, close) = primaryConstructorRange(file, type) ?: return false
+    return callArguments(file.masked, open, close).any { text ->
+        kotlinSourceParameter(text)?.let { it.name == name } ?: Regex("\\b${Regex.escape(name)}\\b").containsMatchIn(text)
+    }
+}
+
+private fun primaryConstructorRange(file: RouteSourceFile, type: RouteTypeDecl): Pair<Int, Int>? {
+    if (file.isJava) return null
+    val open = primaryConstructorOpen(file.masked, type) ?: return null
+    return balancedEnd(file.code, open).takeIf { it > open }?.let { open to it }
 }

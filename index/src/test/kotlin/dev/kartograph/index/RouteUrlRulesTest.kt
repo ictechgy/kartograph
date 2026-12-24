@@ -153,6 +153,19 @@ class RouteUrlRulesTest {
     }
 
     @Test
+    fun `a value piece keeps its public shape and ignores the source offset`() {
+        // 공개 data class라 생성자·copy의 JVM 시그니처가 배포된 모양이다. 위치는 해석기만 쓰므로 여기에 넣지 않는다.
+        val known = UrlPart.Value("host", 7)
+        assertEquals(7, known.offset)
+        assertEquals(value("host"), known)
+        assertEquals(value("host").hashCode(), known.hashCode())
+        assertEquals("Value(expression=host)", known.toString())
+        val copy = UrlPart.Value::class.java.getMethod("copy", String::class.java)
+        assertEquals(value("other"), copy.invoke(known, "other"))
+        assertEquals(value("host"), UrlPart.Value::class.java.getConstructor(String::class.java).newInstance("host"))
+    }
+
+    @Test
     fun `network path references split authority and drop userinfo`() {
         val literal = RouteUrlRules.compose(listOf(literal("//user:pw@CDN.example.com/x?y=1")), JoinMode.PathOnly)
         assertEquals("/x", literal.template)

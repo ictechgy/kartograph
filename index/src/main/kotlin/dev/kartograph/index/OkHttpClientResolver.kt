@@ -273,8 +273,8 @@ internal class OkHttpClientResolver(files: List<RouteSourceFile>, declarations: 
         declarations.resolveType(file, single.name)?.takeIf { fqn ->
             declarations.type(fqn)?.let { (owner, type) -> owner.masked.startsWith("object", type.start) } == true
         }?.let { return typeClean(it, visiting) && (!authenticator || typeReturnsResponseRequest(it)) }
-        scopes.localInitializer(file, single.name, from)?.let { (isVal, range) ->
-            return isVal && implementationClean(file, range.first, range.last + 1, visiting, authenticator)
+        scopes.local(file, single.name, from)?.let { local ->
+            return local is LocalName.Declared && local.isVal && implementationClean(file, local.initializer.first, local.initializer.last + 1, visiting, authenticator)
         }
         val (owner, property) = scopes.propertyInScope(file, single.name, from) ?: declarations.findTopLevelProperty(file, single.name) ?: return false
         val initializer = property.initializer?.takeUnless { property.mutable } ?: return false
@@ -466,29 +466,74 @@ internal fun singleArgument(file: RouteSourceFile, arguments: IntRange): IntRang
     return from..to
 }
 
-/** 타입 머리의 상위 타입 이름들이다(Kotlin `: A, B<T>`, Java `extends A implements B`). */
-internal fun typeSupertypes(file: RouteSourceFile, type: RouteTypeDecl): List<String> {
-    val headerEnd = if (type.bodyStart >= 0) type.bodyStart else file.statementEnd(type.start)
-    val header = file.masked.substring(type.start, headerEnd.coerceAtLeast(type.start))
-    val list = if (file.isJava) {
-        listOfNotNull(JAVA_EXTENDS_LIST.find(header)?.groupValues?.get(1), JAVA_IMPLEMENTS_LIST.find(header)?.groupValues?.get(1)).joinToString(",")
-    } else {
-        // 주 생성자 괄호를 건너뛴 뒤 첫 `:`부터가 상위 타입 목록이다.
-        var depth = 0
-        var colon = -1
-        for ((index, character) in header.withIndex()) {
-            when (character) {
-                '(', '<' -> depth++
-                ')' -> depth--
-                '>' -> if (header.getOrNull(index - 1) != '-') depth--
-                ':' -> if (depth == 0) { colon = index; break }
-            }
+/** 타입 머리의 상위 타입 이름들이다(Kotlin `: A, B<T>`, Java `extends A implements B`). 이름으로 읽지 못한 항목은 뺀다. */
+internal fun typeSupertypes(file: RouteSourceFile, type: RouteTypeDecl): List<String> = supertypeEntries(file, type).mapNotNull { it.name }
+
+/**
+ * 타입 머리에 쓴 상위 타입 하나다.
+ *
+ * @property name 이름(한정 이름 포함)이다. 읽지 못하는 모양이면 null이다
+ * @property mayBeClass 인터페이스라고 확신하지 못하면 참이다. Kotlin에서 끝까지 읽었고 상위 생성자 호출이 없는 항목만 인터페이스다
+ */
+internal data class SupertypeEntry(val name: String?, val mayBeClass: Boolean)
+
+/** 타입 머리(익명 타입 포함)의 상위 타입 항목들이다. */
+internal fun supertypeEntries(file: RouteSourceFile, type: RouteTypeDecl): List<SupertypeEntry> {
+    val header = file.masked.substring(type.start, type.headerEnd.coerceAtLeast(type.start))
+    if (file.isJava) return javaSupertypes(header).map { name -> SupertypeEntry(name.trim().takeIf(SUPERTYPE_NAME::matches), mayBeClass = true) }
+    // 주 생성자 괄호를 건너뛴 뒤 첫 `:`부터 제약절(`where T : A`) 앞까지가 상위 타입 목록이다. 괄호 안의 꺾쇠는 비교 연산일 수 있어 세지 않는다.
+    var parentheses = 0
+    var angles = 0
+    var colon = -1
+    var end = header.length
+    for ((index, character) in header.withIndex()) {
+        val outside = parentheses == 0 && angles == 0
+        when (character) {
+            '(', '[', '{' -> parentheses++
+            ')', ']', '}' -> parentheses--
+            '<' -> if (parentheses == 0) angles++
+            '>' -> if (parentheses == 0 && header.getOrNull(index - 1) != '-') angles--
+            ':' -> if (outside && colon < 0) colon = index
+            'w' -> if (outside && startsConstraints(header, index)) { end = index; break }
         }
-        if (colon < 0) "" else header.substring(colon + 1)
     }
-    return splitTopLevel(list).map { it.substringBefore('<').substringBefore('(').substringBefore(" by ").trim() }.filter { SUPERTYPE_NAME.matches(it) }
+    if (colon < 0) return emptyList()
+    // 주 생성자 없이 보조 생성자만 있으면 상위 클래스도 괄호 없이 적는다.
+    val secondaryOnly = type.bodyStart >= 0 && primaryConstructorOpen(file.masked, type) == null &&
+        SECONDARY_CONSTRUCTOR.containsMatchIn(file.masked.substring(type.bodyStart, type.bodyEnd.coerceAtLeast(type.bodyStart)))
+    return splitTopLevel(header.substring(colon + 1, end)).map { entry ->
+        val declared = withoutAnnotations(entry).trim()
+        val name = SUPERTYPE_NAME.matchAt(declared, 0)?.value ?: return@map SupertypeEntry(null, mayBeClass = true)
+        var next = skipSpaces(declared, name.length)
+        if (declared.getOrNull(next) == '<') next = skipSpaces(declared, skipBalanced(declared, next, declared.length))
+        val called = declared.getOrNull(next) == '('
+        // 이름 뒤에 생성자 호출이나 위임이 아닌 것이 남으면 이름을 끝까지 읽지 못했다.
+        if (!called && next < declared.length && KOTLIN_BY.matchAt(declared, next) == null) SupertypeEntry(null, mayBeClass = true)
+        else SupertypeEntry(name.filterNot(Char::isWhitespace), secondaryOnly || called)
+    }
 }
 
-private val JAVA_EXTENDS_LIST = Regex("\\bextends\\s+([^{]+?)(?:\\bimplements\\b|$)")
-private val JAVA_IMPLEMENTS_LIST = Regex("\\bimplements\\s+([^{]+)$")
-private val SUPERTYPE_NAME = Regex("[A-Za-z_][\\w.]*")
+/**
+ * [header]의 [index]에 있는 `where`가 제약절의 시작인지 본다. `where`는 이름으로도 쓰이므로(`app.where.Root()`) 이름이 올 자리(`.`, `:`,
+ * `,` 뒤)가 아니고 `T :`가 이어질 때만 제약절이다.
+ */
+private fun startsConstraints(header: String, index: Int): Boolean =
+    KOTLIN_CONSTRAINTS.matchAt(header, index) != null && header.substring(0, index).trimEnd().lastOrNull()?.let { it in ".:," } != true
+
+/** Java 타입 머리(`class A<T> extends B implements C`, `new B<>(…)`)의 상위 타입 원문이다. 타입 인자는 지운다. */
+private fun javaSupertypes(header: String): List<String> {
+    if (header.startsWith("new")) return listOf(header.removePrefix("new").substringBefore('(').substringBefore('<'))
+    var index = (JAVA_TYPE_HEAD.matchAt(header, 0) ?: return emptyList()).range.last + 1
+    val clauses = StringBuilder()
+    while (index < header.length) {
+        if (header[index] in "<(") { index = skipBalanced(header, index, header.length); clauses.append(' ') } else clauses.append(header[index++])
+    }
+    return JAVA_SUPERTYPE_CLAUSE.findAll(clauses).flatMap { splitTopLevel(it.groupValues[1]) }.toList()
+}
+
+private val KOTLIN_CONSTRAINTS = Regex("\\bwhere\\s+(?:@[^:]*\\s)?$DECLARED_NAME\\s*:")
+private val KOTLIN_BY = Regex("\\bby\\b")
+private val SECONDARY_CONSTRUCTOR = Regex("\\bconstructor\\s*\\(")
+private val JAVA_TYPE_HEAD = Regex("(?:class|interface|enum|record)\\s+[A-Za-z_]\\w*")
+private val JAVA_SUPERTYPE_CLAUSE = Regex("\\b(?:extends|implements)\\s+([^{]+?)\\s*(?=\\b(?:extends|implements|permits)\\b|$)")
+private val SUPERTYPE_NAME = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")

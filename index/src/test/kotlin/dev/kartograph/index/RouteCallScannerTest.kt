@@ -647,7 +647,7 @@ class RouteCallScannerTest {
 
     @Test
     fun `retrofit paths that cannot be proven stay dynamic instead of becoming parameters`() {
-        write("src/main/kotlin/dev/example/api/Paths.kt", "package dev.example.api\nobject Paths { const val MEMBERS = \"orgs/members\" }")
+        // `lib.Paths`는 프로젝트 소스에 없다. 소스가 선언한 상수는 RouteConstantResolutionTest가 본다.
         write(
             "src/main/kotlin/dev/example/api/Service.kt",
             """
@@ -657,9 +657,9 @@ class RouteCallScannerTest {
             import retrofit2.http.Path
 
             interface Service {
-                @GET(Paths.MEMBERS)
+                @GET(lib.Paths.MEMBERS)
                 fun members(): Any
-                @GET("orgs/" + Paths.MEMBERS)
+                @GET("orgs/" + lib.Paths.MEMBERS)
                 fun nested(): Any
                 @GET("docs/{path}/raw")
                 fun doc(@Path(value = "path", encoded = true) path: String): Any
@@ -667,7 +667,7 @@ class RouteCallScannerTest {
                 fun escape(): Any
                 @retrofit2.http.DELETE("./users/{id}")
                 fun remove(@Path("id") id: String): Any
-                @GET("search?q=" + Paths.MEMBERS)
+                @GET("search?q=" + lib.Paths.MEMBERS)
                 fun search(): Any
             }
             """,
@@ -1163,7 +1163,7 @@ class RouteCallScannerTest {
 
     @Test
     fun `local declarations match the per-name regex lookup on random kotlin text`() {
-        // 지역 선언 색인의 보존 대조: 함수마다 한 번 만든 색인이 예전처럼 이름마다 정규식으로 사용 위치 앞까지 훑은 결과와 같아야 한다.
+        // 지역 선언 색인의 보존 대조: 범위마다 한 번 만든 색인이 예전처럼 이름마다 정규식으로 사용 위치 앞까지 훑은 결과와 같아야 한다.
         // 한 줄의 같은 이름 선언(예전 정규식의 겹치지 않는 찾기), 닫힌 블록, 중첩 함수, 식 몸체, 함수 머리 안 위치를 섞는다.
         val random = Random(20_261_020)
         val tokens = listOf("fun f(x: String) {", "fun g() = run {", "fun h(y: Int)", " = ", "{", "}", "\n", "; ", " ", "val x = ", "var x = ",
@@ -1189,16 +1189,32 @@ class RouteCallScannerTest {
         assertTrue(found > 5_000 && hidden > 5_000, "found $found, hidden $hidden")
     }
 
-    /** 색인 전 [RouteSourceFile.localDeclaration]을 그대로 옮긴 대조용 구현이다. */
+    /** 안쪽 범위부터 [regexLocalDeclaration]으로 찾고, 값을 모르는 모양으로 묶은 자리나 매개변수(머리의 `이름:`)가 더 가까우면 멈춘다. */
     private fun regexLocalDeclaration(file: RouteSourceFile, name: String, offset: Int): RouteLocal? {
-        val function = file.enclosingFunction(offset) ?: return null
+        val uninitialized = Regex("\\b(?:val|var)\\s+${Regex.escape(name)}\\b(?!\\s*(?::[^=\\n]+)?=(?!=))")
+        val parameter = Regex("\\b${Regex.escape(name)}\\s*:")
+        for (scope in file.localScopes(offset)) {
+            val nearest = uninitialized.findAll(file.masked.substring(0, scope.end.coerceAtMost(file.masked.length)), scope.start)
+                .lastOrNull { it.range.last < offset && file.inScope(it.range.first, offset) }
+            regexLocalDeclaration(file, scope, name, offset)?.let { local -> return local.takeIf { nearest == null || nearest.range.first < it.offset } }
+            val header = file.masked.substring(0, scope.bodyStart.coerceAtLeast(scope.start))
+            val named = parameter.findAll(header, scope.start).any { it.range.first < offset && file.inScope(it.range.first, offset) }
+            if (nearest != null || named || scope.parameters.any { it.name == name }) return null
+        }
+        return null
+    }
+
+    /** 색인 전 [RouteSourceFile.localDeclaration]이 함수 하나를 훑던 방법을 그대로 옮긴 대조용 구현이다. */
+    private fun regexLocalDeclaration(file: RouteSourceFile, function: RouteFunctionDecl, name: String, offset: Int): RouteLocal? {
         val searchStart = function.bodyStart.coerceAtLeast(function.start)
         val prefix = file.masked.substring(0, offset.coerceAtMost(file.masked.length))
         if (searchStart > prefix.length) return null
         val pattern = Regex("\\b(val|var)\\s+${Regex.escape(name)}\\b\\s*(?::[^=\\n]+)?=(?!=)")
         val match = pattern.findAll(prefix, searchStart).lastOrNull { file.inScope(it.range.first, offset) } ?: return null
         val initializerStart = match.range.last + 1
-        return RouteLocal(match.groupValues[1] == "val", file.code.substring(initializerStart, file.statementEnd(initializerStart)).trim())
+        val initializer = file.code.substring(initializerStart, file.statementEnd(initializerStart))
+        val leading = file.code.substring(initializerStart).takeWhile { it.isWhitespace() }.length
+        return RouteLocal(match.groupValues[1] == "val", initializer.trim(), match.range.first, initializerStart + leading)
     }
 
     private companion object {

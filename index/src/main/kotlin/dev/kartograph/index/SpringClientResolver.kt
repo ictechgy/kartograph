@@ -48,15 +48,14 @@ internal data class SpringStringValue(val text: String?, val ref: String? = null
  * 매개변수 이름으로 고름), Spring Boot가 주입하는 빌더(`RestClient.Builder` 등 — base 없음, 프로젝트에 customizer가 있으면 모름).
  * base 값은 리터럴·템플릿·상수·읽기 전용 속성·`@Value("\${key}")`(저장소 안 기본 프로필 설정)를 푼다. 그 밖은 모르는 base다.
  *
- * @param files 스캔한 production source 파일이다
+ * @param declarations 스캔한 production source의 선언 색인이다
  * @param placeholdersFor 소스 파일의 설정 후보로 만든 플레이스홀더 해석기다
  */
 internal class SpringClientResolver(
-    files: List<RouteSourceFile>,
+    val declarations: SourceDeclarations,
     private val placeholdersFor: (RouteSourceFile) -> SpringPlaceholders,
 ) {
-    /** 파일 밖 선언 색인이다. */
-    val declarations: SourceDeclarations = SourceDeclarations(files)
+    private val files: List<RouteSourceFile> = declarations.files
 
     /** 값 원천을 찾는 공유 어휘 도구다. */
     val scopes: SourceScopes = SourceScopes(declarations)
@@ -182,14 +181,17 @@ internal class SpringClientResolver(
     /** 참조 `qualifier.name`을 지역 선언·매개변수·속성·주 생성자 매개변수로 따라간다. */
     private fun reference(file: RouteSourceFile, qualifier: String, name: String, offset: Int, ref: String?, budget: Budget): SpringClientInstance? {
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                val resolved = instance(file, range.first, range.last + 1, ref, budget) ?: return null
-                return if (isVal) resolved else resolved.copy(bases = listOf(SpringClientBase.unknown(ref)))
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared -> {
+                    val resolved = instance(file, local.initializer.first, local.initializer.last + 1, ref, budget) ?: return null
+                    return if (local.isVal) resolved else resolved.copy(bases = listOf(SpringClientBase.unknown(ref)))
+                }
+                LocalName.Hidden -> return null
+                null -> Unit
             }
             scopes.parameter(file, name, offset)?.let { (function, parameter) -> return parameterInstance(file, function, parameter, budget) }
         }
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
+        val property = scopes.property(file, qualifier, name, offset)
         if (property != null) return propertyInstance(property.first, property.second, budget)
         if (qualifier.isEmpty() || qualifier == "this") {
             scopes.constructorParameter(file, name, offset)?.let { (_, parameter) ->
@@ -391,7 +393,7 @@ internal class SpringClientResolver(
                 when (part) {
                     is UrlPart.Literal -> part.text
                     is UrlPart.Value -> {
-                        val resolved = part.expression.takeIf(REFERENCE::matches)?.let { referenceValue(file, it.replace(WHITESPACE, ""), offset, budget) }
+                        val resolved = part.expression.takeIf(REFERENCE::matches)?.let { referenceValue(file, it.replace(WHITESPACE, ""), part.offset ?: offset, budget) }
                         profileDependent = profileDependent || resolved?.profileDependent == true
                         resolved?.text ?: return SpringStringValue(null, resolved?.ref)
                     }
@@ -418,14 +420,21 @@ internal class SpringClientResolver(
         val name = expression.substringAfterLast('.')
         val qualifier = expression.substringBeforeLast('.', "")
         if (qualifier.isEmpty()) {
-            scopes.localInitializer(file, name, offset)?.let { (isVal, range) ->
-                return if (isVal) stringValue(file, file.code.substring(range), range.first, budget) else SpringStringValue(null)
+            when (val local = scopes.local(file, name, offset)) {
+                is LocalName.Declared ->
+                    return if (local.isVal) stringValue(file, file.code.substring(local.initializer), local.initializer.first, budget) else SpringStringValue(null)
+                LocalName.Hidden -> return SpringStringValue(null)
+                null -> Unit
             }
             scopes.parameter(file, name, offset)?.let { (_, parameter) -> return placeholder(file, parameter.annotations, null) ?: SpringStringValue(null) }
         }
-        declarations.findConstant(file, qualifier, name)?.let { (owner, constant) -> return stringValue(owner, constant.expression, 0, budget) }
-        val property = if (qualifier.isEmpty() || qualifier == "this") scopes.propertyInScope(file, name, offset) ?: declarations.findTopLevelProperty(file, name)
-        else declarations.findMemberProperty(file, qualifier, name)
+        val property = when (val lookup = declarations.findConstant(file, qualifier, name, offset)) {
+            is ConstantLookup.Found -> return stringValue(lookup.file, lookup.constant.expression, lookup.constant.offset, budget)
+            is ConstantLookup.Declared -> lookup.property?.let { lookup.file to it }
+            // 가려졌거나 물려받았을 수 있거나 선언이 여럿인 이름을 속성으로 다시 찾으면 그중 하나를 확정한다.
+            ConstantLookup.Blocked, ConstantLookup.Unproven -> return SpringStringValue(null)
+            ConstantLookup.Absent -> scopes.property(file, qualifier, name, offset)
+        }
         if (property != null) {
             val (owner, declaration) = property
             val ref = propertyId(owner, declaration)

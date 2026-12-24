@@ -125,7 +125,9 @@ class CompilerCallPositionCliTest {
         ).redirectErrorStream(true).start()
         val oldOutput = old.inputStream.readAllBytes().toString(Charsets.UTF_8)
         assertEquals(0, old.waitFor(), oldOutput)
-        assertEquals(oldOutput, live.output)
+        // 0.19.0에는 `sourceDeclaration` 필드가 없다. 그 필드만 걷어 내고 나머지 출력은 바이트까지 같은지 본다.
+        assertFalse("sourceDeclaration" in oldOutput)
+        assertEquals(oldOutput, live.output.replace(Regex("\"sourceDeclaration\": \\{[^{}]*\\}, "), ""))
     }
 
     @Test

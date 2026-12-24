@@ -196,8 +196,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
                 file.localDeclaration(trimmed, start)?.takeIf { it.isVal }?.let { local ->
                     val initializer = local.initializer
                     if (initializer.contains("UriComponentsBuilder") || URI_WRAPPER.matches(initializer.trim())) {
-                        val position = file.code.lastIndexOf(initializer, start).takeIf { it >= 0 } ?: return null
-                        return urlExpression(initializer, position, depth + 1)
+                        return urlExpression(initializer, local.initializerOffset, depth + 1)
                     }
                 }
             }
@@ -211,7 +210,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
             var leadingRef: String? = null
             val parts = paths.parts(text, offset).mapIndexed { index, part ->
                 if (part !is UrlPart.Value || !REFERENCE.matches(part.expression)) return@mapIndexed part
-                val value = resolver.stringValue(file, part.expression, offset)
+                val value = resolver.stringValue(file, part.expression, part.offset ?: offset)
                 profileDependent = profileDependent || value.profileDependent
                 if (value.text == null && index == 0) leadingRef = value.ref
                 value.text?.let { UrlPart.Literal(it) } ?: part
@@ -401,15 +400,15 @@ internal class SpringClientSetup(val calls: SpringClientCalls, val exchanges: Sp
          * Spring 클라이언트나 `@HttpExchange`를 쓰는 파일이 있을 때만 구성을 만든다. 설정은 저장소 안 기본 프로필(`application*.yml`·
          * `.properties`)이고, 앱 모듈(`@SpringBootApplication`·Boot 실행 호출)이 있으면 그 모듈 설정을 후보로 쓴다.
          */
-        fun of(root: java.nio.file.Path, files: List<RouteSourceFile>): SpringClientSetup? {
+        fun of(root: java.nio.file.Path, files: List<RouteSourceFile>, declarations: SourceDeclarations): SpringClientSetup? {
             if (files.none(::mentionsSpring)) return null
             val config = SpringProjectConfig.read(root)
-            val production = files.filter { !it.isTest }
+            val production = declarations.files
             val launchers = SpringProjectSignals.of(production).applicationLaunchers
             val annotated = production.filter { BOOT_APPLICATION.containsMatchIn(it.masked) }.map { it.relative }
             val appRoots = (annotated + launchers).mapNotNullTo(sortedSetOf()) { config.moduleOf(it)?.root }
             val cache = java.util.IdentityHashMap<RouteSourceFile, SpringPlaceholders>()
-            val resolver = SpringClientResolver(production) { file ->
+            val resolver = SpringClientResolver(declarations) { file ->
                 cache.getOrPut(file) { SpringPlaceholders(config.candidatesFor(file.relative, appRoots)) }
             }
             val exchanges = SpringExchangeIndex(files, resolver)

@@ -21,8 +21,19 @@ public object RouteUrlRules {
         /** 디코드된 문자열 리터럴 조각이다. */
         public data class Literal(val text: String) : UrlPart
 
-        /** 값을 모르는 보간·연결 조각이다. [expression]은 표시용 원문이다. */
-        public data class Value(val expression: String) : UrlPart
+        /**
+         * 값을 모르는 보간·연결 조각이다. [expression]은 표시용 원문이다.
+         */
+        public data class Value(val expression: String) : UrlPart {
+            /**
+             * 그 식을 쓴 소스 위치다. 조각을 만든 쪽이 모르면 null이다. 지역 `val`이나 상수의 초기식에서 온 조각의 이름은 호출 위치가 아니라 이
+             * 위치에서 보이는 선언이다. 해석기만 쓰는 값이라 공개 생성자·`copy`·동등성에 넣지 않는다.
+             */
+            internal var offset: Int? = null
+                private set
+
+            internal constructor(expression: String, offset: Int) : this(expression) { this.offset = offset }
+        }
 
         /** 초기식이 `?`로 시작하거나 빈 값임을 증명한 지역 변수 보간이다(`compose.suffix`). */
         public data class QueryTail(val expression: String) : UrlPart

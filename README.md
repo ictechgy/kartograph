@@ -227,6 +227,14 @@ kartograph snapshot --classes path/to/classes --project . \
 kartograph query UserService --graph-file graph.snapshot.json --depth 2 --limit 100
 ```
 
+Snapshots are written and read up to 64 MiB by default. For a large app, write the lossless compact form and raise the
+bound on both sides; `routes`, `bridges` and `schema` accept `--snapshot-max-mib` with `--graph-file` too (unreleased).
+
+```bash
+kartograph snapshot --compact --snapshot-max-mib 1024 --classes path/to/classes --project . > graph.snapshot.json
+kartograph routes --role client --project . --graph-file graph.snapshot.json --snapshot-max-mib 1024
+```
+
 Saved queries do not reread current sources or rules and report a `saved-graph` limitation. Recapture after changes.
 Ordinary `graph --format json` output lacks retention context and cannot be used as a query snapshot.
 
@@ -386,10 +394,12 @@ call expression. It recognizes calls of wrappers declared in an isthmus `http-wr
 and method, and Retrofit verb annotations in Kotlin and Java (named elements, `@HTTP`, fully qualified
 `@retrofit2.http.*`). Retrofit paths follow RFC 3986 resolution as OkHttp applies it: `/x` is root, `x` is relative
 to the base URL, and `.`/`..` segments are removed; `@Url`, `@Path(encoded = true)`, a `..` above an unknown base
-path, and annotation constants declared in another file stay dynamic. The templates agree with the requests Retrofit 2.12.0
+path, and constants whose value the scanned sources do not prove (declared outside the project or the given source roots,
+computed, or declared once per build flavor) stay dynamic. The templates agree with the requests Retrofit 2.12.0
 sent to OkHttp MockWebServer for a synthetic service corpus
 ([experiments/phase4-retrofit](experiments/phase4-retrofit/README.md)). String resolution covers literals,
-same-file constants (including Java interface fields), Kotlin templates whose interpolation fills a whole segment,
+constants of any scanned file (Kotlin `const val` and top-level `val`, Java `static final String` and interface fields)
+chosen in language scope order, Kotlin templates whose interpolation fills a whole segment,
 and query tails (a literal `?`, or a trailing local proven to start with `?`). Literal URLs lose userinfo, query and fragment, and high-entropy
 or webhook segments are masked. Test source sets are excluded unless `--include-tests` marks those facts
 `testSource`. Other clients (OkHttp, Ktor, …), stale wrapper declarations, and undeclared sinks surface as

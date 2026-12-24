@@ -305,7 +305,8 @@ internal object AgentCommand {
                             compact = options.values("--compact").isNotEmpty(), maximumBytes = selectedLimit.maximumBytes)
                     } catch (_: QuerySnapshotSizeException) {
                         renderNanos = System.nanoTime() - renderStarted
-                        error.println("error: query snapshot exceeds ${selectedLimit.maximumMiB} MiB; use --compact, increase --snapshot-max-mib up to ${QuerySnapshotCodec.MAX_MIB}, or capture a narrower input scope")
+                        val advice = SnapshotFiles.oversizeAdvice(selectedLimit, options.values("--compact").isNotEmpty(), "capture a narrower input scope")
+                        error.println("error: query snapshot exceeds ${selectedLimit.maximumMiB} MiB; $advice")
                         return ExitStatus.FAILURE.code
                     }
                     renderNanos = System.nanoTime() - renderStarted
@@ -412,6 +413,9 @@ internal object AgentCommand {
             ExitStatus.FAILURE.code
         } catch (_: InvalidPathException) {
             usage(error, "invalid graph file path")
+        } catch (unreadable: SnapshotReadException) {
+            error.println("error: unable to read query snapshot: ${unreadable.message}")
+            ExitStatus.FAILURE.code
         } catch (_: Exception) {
             error.println("error: unable to read query snapshot (maximum ${snapshotLimit.maximumMiB} MiB); capture a valid file with `kartograph snapshot`")
             ExitStatus.FAILURE.code
@@ -423,7 +427,7 @@ internal object AgentCommand {
             output.print(BRIDGES_HELP)
             return ExitStatus.SUCCESS.code
         }
-        val options = parsePaths(arguments, setOf("--project", "--format", "--target", "--graph-file", "--messages", "--events", "--rn-events"), error)
+        val options = parsePaths(arguments, setOf("--project", "--format", "--target", "--graph-file", "--snapshot-max-mib", "--messages", "--events", "--rn-events"), error)
             ?: return ExitStatus.USAGE.code
         val project = try {
             options.single("--project")?.let(Path::of)?.toAbsolutePath()?.normalize()
@@ -432,6 +436,7 @@ internal object AgentCommand {
             return usage(error, "invalid path")
         }
         if (options.single("--format")?.let { it != "json" } == true) return usage(error, "invalid bridges format")
+        val snapshotLimit = graphFileLimit(options, error) ?: return ExitStatus.USAGE.code
         val rnEvents = options.values("--rn-events").isNotEmpty()
         val messages = options.values("--messages").isNotEmpty()
         val events = options.values("--events").isNotEmpty()
@@ -452,7 +457,7 @@ internal object AgentCommand {
             return ExitStatus.FAILURE.code
         }
         return try {
-            val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it) }
+            val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it, snapshotLimit.maximumBytes) }
             val freshness = snapshot?.let { SavedSnapshotOperations.freshness(it, project, null, emptyMap()) }
             val graph = snapshot?.takeUnless { freshness?.status == "stale" }?.graph
             val scanner = BridgeFactScanner(project)
@@ -468,6 +473,9 @@ internal object AgentCommand {
             } ?: scanned
             output.print(AgentDocumentRenderer.bridges(document))
             ExitStatus.SUCCESS.code
+        } catch (unreadable: SnapshotReadException) {
+            error.println("error: unable to scan bridge facts: ${unreadable.message}")
+            ExitStatus.FAILURE.code
         } catch (_: Exception) {
             error.println("error: unable to scan bridge facts; check the project inputs")
             ExitStatus.FAILURE.code
@@ -479,7 +487,7 @@ internal object AgentCommand {
             output.print(SCHEMA_HELP)
             return ExitStatus.SUCCESS.code
         }
-        val options = parsePaths(arguments, setOf("--project", "--format", "--graph-file", "--jpa-naming"), error)
+        val options = parsePaths(arguments, setOf("--project", "--format", "--graph-file", "--snapshot-max-mib", "--jpa-naming"), error)
             ?: return ExitStatus.USAGE.code
         val project = try {
             options.single("--project")?.let(Path::of)?.toAbsolutePath()?.normalize()
@@ -488,6 +496,7 @@ internal object AgentCommand {
             return usage(error, "invalid path")
         }
         if (options.single("--format")?.let { it != "json" } == true) return usage(error, "invalid schema format")
+        val snapshotLimit = graphFileLimit(options, error) ?: return ExitStatus.USAGE.code
         val jpaNaming = options.single("--jpa-naming")
         if (jpaNaming != null && jpaNaming !in JPA_NAMING_PROFILES) {
             return usage(error, "invalid --jpa-naming; use one of ${JPA_NAMING_PROFILES.joinToString(", ")}")
@@ -497,7 +506,7 @@ internal object AgentCommand {
             return ExitStatus.FAILURE.code
         }
         return try {
-            val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it) }
+            val snapshot = options.single("--graph-file")?.let { SnapshotFiles.read(it, snapshotLimit.maximumBytes) }
             val freshness = snapshot?.let { SavedSnapshotOperations.freshness(it, project, null, emptyMap()) }
             val graph = snapshot?.takeUnless { freshness?.status == "stale" }?.graph
             val scanned = SchemaFactScanner(project, jpaNaming).scan(graph = graph)
@@ -507,10 +516,23 @@ internal object AgentCommand {
             } ?: scanned
             output.print(AgentDocumentRenderer.bridges(document))
             ExitStatus.SUCCESS.code
+        } catch (unreadable: SnapshotReadException) {
+            error.println("error: unable to scan schema facts: ${unreadable.message}")
+            ExitStatus.FAILURE.code
         } catch (_: Exception) {
             error.println("error: unable to scan schema facts; check the project inputs")
             return ExitStatus.FAILURE.code
         }
+    }
+
+    /** 저장 snapshot을 선택으로 받는 명령의 읽기 상한이다. 읽을 snapshot이 없으면 상한도 받지 않는다. */
+    private fun graphFileLimit(options: ParsedOptions, error: PrintStream): SnapshotFileLimit? {
+        val values = options.values("--snapshot-max-mib")
+        if (values.isNotEmpty() && options.single("--graph-file") == null) {
+            usage(error, "--snapshot-max-mib requires --graph-file")
+            return null
+        }
+        return SnapshotFiles.limit(values) ?: null.also { usage(error, SnapshotFiles.LIMIT_USAGE) }
     }
 
     private fun parsePaths(arguments: List<String>, allowed: Set<String>, error: PrintStream): ParsedOptions? {
@@ -589,6 +611,8 @@ internal object AgentCommand {
         --source-root <directory> and --build-input <file> capture additional explicit source/config inputs.
         --index-cache <directory> reuses content-verified class parse facts; relative paths use --project.
         --snapshot-max-mib <n> sets the output maximum to 1..1024 MiB (default 64).
+        For a large app, combine both: kartograph snapshot --compact --snapshot-max-mib 1024 ... > graph.snapshot.json
+        Commands that read a snapshot over 64 MiB need --snapshot-max-mib too.
         Global analysis, retention and current input checks still run on every capture.
         --timings reports fingerprint, index/cache phases and render time to stderr.
         verify-snapshot reports comparison time. Cache and timing settings do not change snapshot facts.
@@ -611,6 +635,7 @@ internal object AgentCommand {
           kartograph bridges --project <directory> --target flutter --messages [--graph-file <snapshot>]
           kartograph bridges --project <directory> --target flutter --events [--graph-file <snapshot>]
           kartograph bridges --project <directory> --rn-events [--target react-native] [--graph-file <snapshot>]
+          Add --snapshot-max-mib <1..1024> to any form that reads --graph-file.
 
         --messages emits opt-in bridge-facts v2 for Kotlin/JVM BasicMessageChannel native handlers.
         --events emits opt-in bridge-facts v2 for Kotlin/JVM EventChannel stream handlers and cannot
@@ -618,6 +643,7 @@ internal object AgentCommand {
         --rn-events emits core React Native global event emissions in a separate v2 document. It cannot
         be combined with Flutter channel flags. Expo module events and emitter aliases are not resolved.
         --graph-file may attach a compiler snapshot JVM symbol at the observed or enclosing source location.
+        --snapshot-max-mib <n> bounds the --graph-file read to 1..1024 MiB (default 64).
         Static literals only; dynamic channel names and unattributed handlers are reported as limitations.
         generatedAt is the newest scanned source modification time (Unix epoch for an empty source tree).
     """.trimIndent() + "\n"
@@ -627,7 +653,7 @@ internal object AgentCommand {
 
         Usage:
           kartograph schema --project <directory> [--format json] [--graph-file <snapshot>]
-                            [--jpa-naming <spring-boot-3|spring-boot-4|hibernate-6|hibernate-7>]
+                            [--snapshot-max-mib <1..1024>] [--jpa-naming <spring-boot-3|spring-boot-4|hibernate-6|hibernate-7>]
 
         Covers Room annotations (@Entity, @DatabaseView, @Query, @ColumnInfo, @ForeignKey, DAO
         operation annotations), JDBC call arguments, Spring JDBC template calls, Exposed Table
@@ -639,6 +665,7 @@ internal object AgentCommand {
         files (Spring Boot 3/4 or plain Hibernate 6/7); --jpa-naming fixes it. Names that differ
         across the candidate strategies, or depend on a custom strategy, stay dynamic.
         With --graph-file, repository call sites are attributed to the calling method's JVM id.
+        --snapshot-max-mib <n> bounds the --graph-file read to 1..1024 MiB (default 64).
         Dynamic or unresolved evidence stays in the document as dynamic facts and limitations.
         Facts carry the persistence target; an empty scan emits target=null.
         generatedAt is the scan time; the newest scanned source modification time is kept
