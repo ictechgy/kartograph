@@ -465,12 +465,13 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   인자도 견주지 않는다.
      *
      * 표의 타입은 상위 타입으로 올라가도 타입 인자의 자리가 같다(`MutableList<E>` → `List<E>` → `Iterable<E>`, `MutableMap<K, V>` →
-     * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다.
+     * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다. 같은
+     * 타입이어야 하는 자리에서는 변성과 상관없이 견준다(`MutableList<Comparable<Int>>`는 `MutableList<Comparable<Number>>`가 아니다).
      *
      * @param exact 참이면 [value]와 [receiver]가 같은 타입이어야 하는 자리다(불변인 자리의 안쪽). 모든 타입 인자를 불변으로 견준다
      */
     private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard, exact: Boolean = false): Boolean {
-        if (receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
+        if (!exact && receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
         val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
         return value.arguments.indices.all { index ->
             val given = value.arguments[index]

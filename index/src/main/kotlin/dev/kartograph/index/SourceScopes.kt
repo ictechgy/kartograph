@@ -143,8 +143,9 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
                     return typed(name, local.offset, annotated)
                 }
                 val scope = binding.parameterOf ?: return NearestType.Unknown
-                return typed(functionParameters(file, scope).firstOrNull { it.name == name }?.rawType?.let(::plainTypeName), scope.start,
-                    functionParameterType(file, scope, name))
+                // 이름은 타입 표기 전체에서 읽는다 — 괄호로 묶은 타입(`(MutableList<Int>)`)은 `<` 앞만 봐서는 읽히지 않는다.
+                val type = functionParameterType(file, scope, name)
+                return typed((type ?: functionParameters(file, scope).firstOrNull { it.name == name }?.rawType)?.let(::plainTypeName), scope.start, type)
             }
             if (file.declaredByLocalType(name, offset)) return NearestType.Unknown
         }

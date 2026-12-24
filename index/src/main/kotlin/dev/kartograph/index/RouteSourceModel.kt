@@ -708,7 +708,7 @@ internal class RouteSourceFile(
 
     /**
      * [close]의 `>`가 타입 인자 목록을 닫으면 짝이 되는 `<`의 위치다. 아니면 -1이다. 짝이 되는 `<`까지 타입 인자에 쓰는 문자만 있고 그
-     * `<` 앞에 이름이 올 때다 — 이름, `.`, `,`, `?`, `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와
+     * `<` 앞에 이름이 올 때다 — 이름, `.`, `,`, `?`, 한 자리를 혼자 차지한 `*`, `@`(타입 어노테이션), 공백과 줄바꿈(`Map<\n*,\n*\n>`), 함수 타입의 괄호와
      * 화살표(`List<() -> String>`), 그 괄호 안의 매개변수 이름 뒤 `:`(`List<(id: Int) -> String>`)다. 이름과 `<` 사이에는 공백이 올 수
      * 있다(`List <*>`).
      *
@@ -748,7 +748,13 @@ internal class RouteSourceFile(
                 character == ':' -> if (parentheses == 0 || masked.getOrNull(index - 1).let { it == '?' || it == ':' } || masked.getOrNull(index + 1) == ':') return -1
                 // 숫자로 시작하는 토큰은 타입 이름이 아니라 수 리터럴이다.
                 character.isDigit() -> if (masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) != true) return -1
-                Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?*@" -> Unit
+                // 별표 프로젝션은 타입 인자 한 자리를 혼자 차지한다(`<*>`, `<String, *>`). 그 밖의 `*`는 곱셈이다(`a < (b * scale), b >`).
+                character == '*' -> {
+                    val before = masked.getOrNull(skipWhitespaceBack(index - 1))
+                    val after = masked.getOrNull(skipWhitespace(index + 1))
+                    if (before != '<' && before != ',' || after != '>' && after != ',') return -1
+                }
+                Character.isJavaIdentifierPart(character) || character.isWhitespace() || character in ".,?@" -> Unit
                 else -> return -1
             }
             index--
@@ -782,7 +788,8 @@ internal class RouteSourceFile(
 
     /**
      * [open]의 `(`가 타입이 시작할 수 있는 자리에 있는지 본다 — 타입 인자 목록의 `<`와 `,` 뒤, 함수 타입의 `(`·`:`·`->` 뒤, 변성 표기
-     * `in`·`out` 뒤, 인자를 쓴 타입 어노테이션 뒤다(`@Tag(1) (Int)`). 그 밖의 이름 뒤는 함수 호출이다.
+     * `in`·`out` 뒤, 인자를 쓴 타입 어노테이션 뒤다(`@Tag(1) (Int)`). 그 밖의 이름 뒤는 함수 호출이다. 변성 표기는 타입 인자 한
+     * 자리의 맨 앞에만 온다(`List<out (Int)>`) — 다른 식 뒤의 `out`·`in`은 호출이나 연산자다(`scale.out()`, `x in (list)`).
      */
     private fun startsType(open: Int): Boolean {
         val before = skipWhitespaceBack(open - 1)
@@ -791,7 +798,11 @@ internal class RouteSourceFile(
             '<', ',', ':', '(' -> true
             '>' -> masked.getOrNull(before - 1) == '-'
             ')' -> parenthesisOpen(before).let { it >= 0 && isAnnotationArguments(it) }
-            else -> Character.isJavaIdentifierPart(character) && wordEndingAt(before) in VARIANCE_KEYWORDS
+            else -> {
+                if (!Character.isJavaIdentifierPart(character)) return false
+                val word = wordEndingAt(before)
+                word in VARIANCE_KEYWORDS && masked.getOrNull(skipWhitespaceBack(before - word.length)).let { it == '<' || it == ',' }
+            }
         }
     }
 
@@ -1458,16 +1469,38 @@ internal class ImplicitReceiver(val typeName: String?, val expression: String?, 
 
 /**
  * 타입 표기에서 제네릭 인자와 `?`를 뗀 이름이다(`pkg.Site<T>?` → `pkg.Site`). 점으로 이은 식별자가 아니면(함수 타입 등) null이다.
+ * 타입 전체를 묶은 괄호는 벗기고 읽는다(`(Site)?` → `Site`).
  */
 internal fun plainTypeName(text: String): String? =
-    text.trim().substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "")
+    withoutTypeParentheses(text).substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "")
+
+/**
+ * 타입 표기 전체를 묶은 괄호를 벗긴 표기다(`(Int)` → `Int`, `(List<Int>)?` → `List<Int>?`). 괄호 뒤의 `?`는 남긴다. 표기 일부만 묶은
+ * 괄호(`(Int) -> String`)와 함수 타입을 묶은 괄호(`((Int) -> String)?`, 그 `?`는 함수 타입 전체의 것이다)는 그대로 둔다.
+ */
+internal fun withoutTypeParentheses(text: String): String {
+    var type = text.trim()
+    while (type.startsWith('(')) {
+        val grouped = type.trimEnd('?').trimEnd()
+        var depth = 0
+        val close = grouped.indices.firstOrNull { index ->
+            when (grouped[index]) { '(' -> depth++; ')' -> depth-- }
+            depth == 0
+        }
+        val inner = grouped.substring(1, close ?: break)
+        if (close != grouped.lastIndex || "->" in inner) break
+        type = inner.trim() + type.substring(grouped.length).trim()
+    }
+    return type
+}
 
 /**
  * 이름 하나로 된 타입 표기 끝에 적은 타입 인자 원문들이다(`Map<String, List<Int>>?` → `String`, `List<Int>`). 타입 인자가 없거나 이름
- * 하나에 붙은 모양이 아니면(`Outer<A>.Inner`, 함수 타입) 빈 목록이다. 표기는 여러 줄에 걸쳐도 되고 끝 쉼표가 있어도 된다.
+ * 하나에 붙은 모양이 아니면(`Outer<A>.Inner`, 함수 타입) 빈 목록이다. 표기는 여러 줄에 걸쳐도 되고 끝 쉼표가 있어도 된다. 타입 전체를
+ * 묶은 괄호는 표기와 각 인자에서 벗긴다(`MutableList<(List<Int>)?>` → `List<Int>?`).
  */
 internal fun typeArgumentTexts(text: String): List<String> {
-    val type = text.trim().trimEnd('?').trimEnd()
+    val type = withoutTypeParentheses(text).trimEnd('?').trimEnd()
     val open = type.indexOf('<')
     if (open < 0 || !type.endsWith('>') || plainTypeName(type) == null) return emptyList()
     val arguments = mutableListOf<String>()
@@ -1480,10 +1513,10 @@ internal fun typeArgumentTexts(text: String): List<String> {
         '>' -> if (type[index - 1] != '-' && --depth == 0) {
             if (index != type.lastIndex) return emptyList()
             // 마지막 쉼표 뒤의 빈자리(`MutableList<Int,>`)는 인자가 아니다.
-            val last = type.substring(start, index).trim()
+            val last = withoutTypeParentheses(type.substring(start, index))
             return if (last.isEmpty() && arguments.isNotEmpty()) arguments else arguments + last
         }
-        ',' -> if (depth == 1) { arguments += type.substring(start, index).trim(); start = index + 1 }
+        ',' -> if (depth == 1) { arguments += withoutTypeParentheses(type.substring(start, index)); start = index + 1 }
     }
     return emptyList()
 }
