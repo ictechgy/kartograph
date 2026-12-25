@@ -49,8 +49,10 @@
   타입이어도(`(Map<Int, () -> String>)`) 같다 — 매개변수든 속성이든, 수신 타입의 타입 인자든
   (`fun Map<String, () -> String>.invoke(…)`, 그 안의 탭과 줄바꿈 포함) 같다. 타입 인자인 함수 타입도 견준다 —
   `Map<String, () -> String>`의 확장 함수는 `Map<String, String>` 값이나 매개변수 수, 반환 타입이 다른 함수의 맵을 받지 않고,
-  반환 타입이 더 좁은 함수의 맵은 받는다(수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 견주지 않는다). 함수 타입을 상한으로 둔
-  타입 매개변수가 있는 확장 함수(`fun <T : () -> String> Map<String, T>.invoke(…)`)도 읽는다. 이 비교는 Kotlin 표준 타입의 타입 인자가
+  반환 타입이 더 좁은 함수의 맵은 받는다(수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 견주지 않는다 — 제네릭 수신 타입을 쓴
+  `List<String>.() -> Int`도 `List`가 아니라 함수 타입이다). 함수 타입을 상한으로 둔
+  타입 매개변수가 있는 확장 함수(`fun <T : () -> String> Map<String, T>.invoke(…)`)도 읽고, 그 자리는 상한의 하위 타입만
+  받는다(`Map<String, String>`이나 `Map<String, () -> Int>` 값은 받지 않고 `Map<String, () -> Nothing>` 값은 받는다). 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
@@ -62,7 +64,8 @@
   (`mapOf<String, Int>(…)`, `options: Map<String, Int>`)는 인자를 가르지 않는다. 함수 호출과 견주는 `a < min(), b > 2`는 타입 인자가
   아니라 인자 둘이고, 곱셈(`a < (b * scale), b > 2`)이나 멤버 호출 `out`(`a < scale.out(), b > 2`), 중위 호출(`a < scale out b, b > 2`,
   `a < scale shl b, b > 2`)이 있어도 같다. 한정한 타입 어노테이션 이름은 점 양쪽에 공백이나 주석을 두어도(`@app. Tag Int`)
-  어노테이션이고, 이름에 붙여 쓴 `@`는 라벨이라(`a < this@Bounds .min(), b > 2`) 어노테이션이 아니다. 타입 하나를 묶은
+  어노테이션이고, 이름에 붙여 쓴 `@`는 라벨이라(`a < this@Bounds .min(), b > 2`) 어노테이션이 아니다. 어노테이션 이름에 붙여 쓴
+  `@`는 다음 어노테이션이다(`emptyMap<String, @Tag@Label Int>()`). 타입 하나를 묶은
   괄호(`mapOf<String, (Int)>(…)`)와 한 자리를 혼자 차지한 별표(`Map<String, *>`)는 타입 인자다. 색인에 없는 타입은 Kotlin 표준 타입만 부를 수 없다고
   본다. 래퍼와 같은 패키지의 함수 안에 쓴 같은 이름의 지역 타입은 래퍼 타입이 아니다. 별표 타입 인자를 가진 수신 타입의 확장
   함수(`fun Comparable<*>.name()`)도 함수로 읽는다.
@@ -78,7 +81,7 @@
   (`fun prefix() = "request"`)는 자기 문장에서 끝나므로 그 뒤 바깥 함수의 `return`은 그대로 반환 값이고(식이 후위 `!!`·`++`, 타입
   인자를 닫는 `>`, nullable 표기 `?`로 끝나도 같다. 타입 인자는 여러 줄에 걸치거나 이름과 `<` 사이에 공백이 있거나 함수 타입을
   품어도 읽고, 그 함수 타입의 매개변수에 이름이 있어도(`List<(id: Int) -> String>`), 타입 어노테이션에 인자가 있어도
-  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)`, 한정한 이름의 점 뒤에 공백을 둔 `@app. Tag` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
+  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)`, 한정한 이름의 점 뒤에 공백을 둔 `@app. Tag`, 붙여 쓴 `@Tag@Label` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
   함수(`fun 임시(): Retrofit { … }`)도 함수로 읽는다.
 - `query`·`snapshot`의 `--baseline`을 `dead`와 같은 64 MiB 상한으로 읽고, 초과를 `baseline file exceeds the 64 MiB limit`로 알린다.
   저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. `query`·`mcp`뿐 아니라 `reach`·
