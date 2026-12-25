@@ -416,15 +416,21 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *
      * Kotlin 표준 타입([STANDARD_SUPERTYPES])은 멤버 `invoke`가 없고 상위 타입을 알므로 확장 함수만 본다. 수신 타입은 타입 인자까지
      * 견준다([typeArgumentsMayMatch]). 라이브러리 타입, typealias, 색인에 없는 상위 타입을 가진 타입, 이름으로 읽지 못한 표기는 부를 수
-     * 있다고 본다.
+     * 있다고 본다. [declared]에서 보이는 타입 매개변수([RouteSourceFile.typeParametersAt])도 그렇다 — 같은 이름의 import 별칭이나 타입
+     * 선언이 있어도 그 타입이 아니다.
      *
      * @param typeText 타입 인자와 `?`를 포함한 표기다(`MutableList<Int>?`). 이름만 넘겨도 된다
      */
     fun mayBeInvocable(file: RouteSourceFile, typeText: String, declared: Int, call: InvokeCall): Boolean {
         val typeName = plainTypeName(typeText) ?: return true
-        return when (val type = resolveTypeName(file, typeName, declared, typeArgumentTexts(typeText))) {
-            is ResolvedType.Standard -> invokeExtensionApplies(file, call) { receiver ->
-                receiver is ResolvedType.Standard && standardReceives(receiver.name, type.name) && typeArgumentsMayMatch(type, receiver)
+        if (typeName in file.typeParametersAt(declared)) return true
+        val arguments = file.typeArgumentsAt(typeArgumentTexts(typeText), declared, bounds = true)
+        return when (val type = resolveTypeName(file, typeName, declared, arguments)) {
+            is ResolvedType.Standard -> {
+                val value = ResolvedType.Standard(type.name, type.arguments.map(::declaredTypeParameters), type.nullable)
+                invokeExtensionApplies(file, call) { receiver ->
+                    receiver is ResolvedType.Standard && standardReceives(receiver.name, value.name) && typeArgumentsMayMatch(value, receiver)
+                }
             }
             is ResolvedType.Project -> {
                 val visited = LinkedHashSet<TypeRef>()
@@ -444,6 +450,18 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             }
             else -> true
         }
+    }
+
+    /**
+     * 값의 타입 인자 [type]에서 타입 매개변수의 자리([ResolvedType.UpperBound])를 그 선언이 정한 타입([ResolvedType.TypeParameter])으로
+     * 바꾼다. 값은 타입 매개변수를 선언한 함수나 타입 안에서 부르므로 그 자리의 타입은 고를 수 없다.
+     */
+    private fun declaredTypeParameters(type: ResolvedType): ResolvedType = when (type) {
+        is ResolvedType.Standard -> ResolvedType.Standard(type.name, type.arguments.map(::declaredTypeParameters), type.nullable)
+        is ResolvedType.Function -> ResolvedType.Function(type.parameters.map(::declaredTypeParameters), declaredTypeParameters(type.result), type.nullable)
+        is ResolvedType.Projection -> ResolvedType.Projection(declaredTypeParameters(type.type), type.contravariant)
+        is ResolvedType.UpperBound -> ResolvedType.TypeParameter(declaredTypeParameters(type.bound))
+        else -> type
     }
 
     /** 표준 타입 [receiver]가 표준 타입 [value]의 값을 받는지 본다 — `Any`이거나, 같은 타입이거나, 그 상위 타입이다. 타입 인자는 보지 않는다. */
@@ -474,7 +492,13 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * - 함수 타입의 `in`·`out` 프로젝션([ResolvedType.Projection])은 함수 타입이 아니라 그 상위·하위 타입의 자리다:
      *   `MutableList<in () -> Int>`는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 값의 타입에 쓴 프로젝션은
      *   같은 방향의 프로젝션에만 견주고, 프로젝션이 아닌 자리에는 그 안의 타입으로 견준다. 같은 타입이어야 하는 자리([exact])에서는
-     *   프로젝션도 표기가 같아야 한다 — `MutableList<MutableList<in () -> Int>>`는 `MutableList<MutableList<Any>>` 값을 받지 않는다.
+     *   프로젝션도 같아야 한다 — `MutableList<MutableList<in () -> Int>>`는 `MutableList<MutableList<Any>>` 값을 받지 않는다.
+     * - 타입 매개변수를 선언한 변성 그대로 다시 쓴 프로젝션은 없는 것과 같다. 불변([INVARIANT_ARGUMENTS])이 아닌 자리는 `out`이고
+     *   `Comparable`만 `in`이다: `List<out () -> Int>`는 `List<() -> Int>`이고 `MutableList<out () -> Int>`는 `MutableList<() -> Int>`가
+     *   아니다. 양쪽에서 그 프로젝션을 벗기고 견준다.
+     * - 값의 타입 인자에 쓴 타입 매개변수는 값을 선언한 자리에서 보이는 것이면([RouteSourceFile.typeParametersAt]) 같은 이름의 import
+     *   별칭이나 타입 선언보다 먼저다. 함수 타입을 상한으로 둔 것([ResolvedType.TypeParameter])은 그 상한의 상위 타입에만 들고, 같은
+     *   타입이어야 하는 자리에서는 다른 타입과 같지 않다. 그 밖의 것은 읽지 못한 인자다.
      * - 확장 함수를 감싸는 타입의 타입 매개변수([ENCLOSING_PARAMETER])는 부르는 자리가 그 타입에 준 타입 인자를 알면 그 타입이고
      *   ([enclosingTypeArguments]), 모르면 함수 자신의 타입 매개변수처럼 함수 타입 상한만 견준다.
      * - `*`, 함수 타입이 아닌 변성 표기(`out T`), 함수 상한이 없는 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고
@@ -489,7 +513,13 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard, exact: Boolean = false): Boolean {
         if (!exact && receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
         val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
-        return value.arguments.indices.all { index -> typeMayReceive(value.arguments[index], receiver.arguments[index], exact || index in invariant, exact) }
+        // 선언한 변성 그대로 다시 쓴 프로젝션은 벗긴다: `List<out () -> Int>`는 `List<() -> Int>`다.
+        fun plain(argument: ResolvedType, index: Int): ResolvedType =
+            if (argument is ResolvedType.Projection && index !in invariant && argument.contravariant == (receiver.name == "Comparable")) argument.type
+            else argument
+        return value.arguments.indices.all { index ->
+            typeMayReceive(plain(value.arguments[index], index), plain(receiver.arguments[index], index), exact || index in invariant, exact)
+        }
     }
 
     /**
@@ -498,7 +528,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *
      * @param same 참이면 두 타입이 같은 타입이어야 하는 자리다(불변인 자리와 그 안쪽)
      * @param exact 참이면 이 타입 인자를 가진 타입부터 같은 타입이어야 한다(불변인 자리의 안쪽). 그 자리의 프로젝션은 받는 범위가 아니라
-     *   표기가 같아야 한다 — `MutableList<Any>`는 `MutableList<in () -> Int>`의 값이지만 같은 타입은 아니다
+     *   프로젝션끼리 같아야 한다 — `MutableList<Any>`는 `MutableList<in () -> Int>`의 값이지만 같은 타입은 아니다
      */
     private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean, exact: Boolean = same): Boolean = when {
         // 거꾸로 견주는 자리(함수 타입의 매개변수)에 온 타입 매개변수는 상한보다 좁을 수 있어 견주지 않는다.
@@ -519,6 +549,10 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         // 프로젝션한 값은 그 안의 타입으로 견준다. 프로젝션이 아닌 자리가 받는 것은 많아야 그 타입을 받을 때다. 같은 타입이어야 하는
         // 자리에서는 프로젝션이 아닌 타입과 같을 수 없다.
         given is ResolvedType.Projection -> if (exact) expected == ResolvedType.Unknown || expected == ResolvedType.Other else typeMayReceive(given.type, expected, same, exact = false)
+        // 값의 타입 매개변수는 그 상한의 상위 타입에만 들고, 같은 타입이어야 하는 자리에서는 다른 타입과 같을 수 없다.
+        given is ResolvedType.TypeParameter ->
+            if (same) expected !is ResolvedType.Standard && expected !is ResolvedType.Project && expected !is ResolvedType.FunctionType
+            else typeMayReceive(given.bound, expected, same = false)
         expected is ResolvedType.Standard -> when (given) {
             is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
                 if (same) expected.name == given.name && expected.nullable == given.nullable
@@ -576,9 +610,15 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
         /**
          * 확장 함수의 수신 타입에서 함수 타입을 상한으로 둔 타입 매개변수의 자리다(`<T : () -> String> Map<String, T>`의 `T`,
-         * [UPPER_BOUND_ARGUMENT]). [bound]는 그 상한을 푼 것이다. 값의 타입 인자에는 나오지 않는다.
+         * [UPPER_BOUND_ARGUMENT]). [bound]는 그 상한을 푼 것이다. 값의 타입 인자에서는 [TypeParameter]로 바꿔 쓴다.
          */
         class UpperBound(val bound: ResolvedType) : ResolvedType
+
+        /**
+         * 값의 타입 인자에 쓴, 함수 타입을 상한으로 둔 타입 매개변수다(`fun <T : () -> String> use(call: Map<String, T>)`의 `T`).
+         * [UpperBound]와 달리 고를 수 있는 자리가 아니라 정해진 타입 하나다 — [bound]의 상위 타입에만 들고 다른 타입과 같지 않다.
+         */
+        class TypeParameter(val bound: ResolvedType) : ResolvedType
 
         /**
          * 함수 타입 [type]의 변성 프로젝션이다 — `out`은 그 하위 타입, `in`([contravariant])은 그 상위 타입의 자리다

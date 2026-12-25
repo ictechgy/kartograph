@@ -1992,17 +1992,346 @@ class RouteCallScannerTest {
 
     @Test
     fun `a chain of function type bounds does not multiply the receiver type text`() {
-        // 앞의 타입 매개변수를 두 번씩 쓰는 상한(`B : (A) -> A`)을 이어 펼치면 표기가 단계마다 곱절이 된다. 한도를 넘는 상한은 `*`로 둔다.
-        val names = ('A'..'P').map(Char::toString)
-        val parameters = names.mapIndexed { index, name -> if (index == 0) "$name : () -> Int" else "$name : (${names[index - 1]}) -> ${names[index - 1]}" }
-        val source = "package demo\noperator fun <${parameters.joinToString()}> Map<String, ${names.last()}>.invoke(path: String) = path.length\n"
-        val function = RouteSourceFile("src/main/kotlin/demo/Chain.kt", isJava = false, isTest = false, source = source).functions.single()
+        // 앞의 타입 매개변수를 두 번씩 쓰는 상한(`B : (A) -> A`)을 이어 펼치면 표기가 단계마다 곱절이 된다. 한도를 넘으면 안쪽 이름부터
+        // `*`로 두고, 바깥 상한이 함수이고 그 반환 타입도 함수라는 것은 남긴다.
+        for (levels in listOf(6, 7, 8, 16)) {
+            val source = "package demo\noperator fun <${boundChain(levels)}> Map<String, ${'A' + levels - 1}>.invoke(path: String) = path.length\n"
+            val function = RouteSourceFile("src/main/kotlin/demo/Chain.kt", isJava = false, isTest = false, source = source).functions.single()
 
-        assertEquals("Map", function.receiverType)
-        assertEquals("String", function.receiverArguments.first())
-        val bound = function.receiverArguments.last()
-        assertTrue(bound.startsWith(UPPER_BOUND_ARGUMENT), bound.take(40))
-        assertTrue(bound.length <= 2048, "the expanded bound is ${bound.length} characters long")
+            assertEquals("Map", function.receiverType)
+            assertEquals("String", function.receiverArguments.first())
+            val bound = function.receiverArguments.last()
+            assertTrue(bound.startsWith("$UPPER_BOUND_ARGUMENT((* : ((* : ("), "$levels levels: ${bound.take(40)}")
+            assertTrue(bound.contains(") -> * : (("), "$levels levels: ${bound.takeLast(40)}")
+            assertTrue(bound.length <= 1100, "$levels levels: the expanded bound is ${bound.length} characters long")
+        }
+    }
+
+    /** `A : () -> Int, B : (A) -> A, C : (B) -> B, …`로 [levels]단계까지 이은 타입 매개변수 목록이다. */
+    private fun boundChain(levels: Int): String =
+        (0 until levels).joinToString { index -> if (index == 0) "A : () -> Int" else "${'A' + index} : (${'A' + index - 1}) -> ${'A' + index - 1}" }
+
+    @Test
+    fun `a long chain of function type bounds still tells a function from other values`() {
+        val wrappers = shadowingWrappers()
+        val names = mapOf(6 to "six", 7 to "seven", 8 to "eight", 16 to "sixteen")
+        // 한도 안에서 맞는 값은 `(Any?) -> (Any?) -> … -> () -> Int`다: 단계마다 매개변수 하나를 받고 앞 단계의 함수를 돌려준다.
+        fun matching(levels: Int): String = (1 until levels).fold("() -> Int") { result, _ -> "(Any?) -> ($result)" }
+        write(
+            "src/main/kotlin/dev/example/feature/Chains.kt",
+            "package dev.example.feature\nimport dev.example.net.call\n" + names.entries.joinToString("\n") { (levels, name) ->
+                """
+                class Chain$levels {
+                    operator fun <${boundChain(levels)}> Map<String, ${'A' + levels - 1}>.invoke(path: String) = path.length
+                    fun text(call: Map<String, String>) = call("/real-$name-bounds-on-text-values")
+                    fun arity(call: Map<String, () -> Int>) = call("/real-$name-bounds-on-other-arity")
+                    fun result(call: Map<String, (Any) -> String>) = call("/real-$name-bounds-on-text-result")
+                    fun second(call: Map<String, (Any?) -> ((Any?, Any?) -> Int)>) = call("/real-$name-bounds-on-other-result-arity")
+                    fun matching(call: Map<String, ${matching(levels)}>) = call("/shadowed-$name-bounds")
+                }
+                class Enclosing$levels<${boundChain(levels)}> {
+                    operator fun Map<String, ${'A' + levels - 1}>.invoke(path: String) = path.length
+                    fun text(call: Map<String, String>) = call("/real-$name-enclosing-bounds-on-text-values")
+                    fun arity(call: Map<String, () -> Int>) = call("/real-$name-enclosing-bounds-on-other-arity")
+                    fun same(call: Map<String, ${'A' + levels - 1}>) = call("/shadowed-$name-enclosing-bounds")
+                }
+                """.trimIndent()
+            },
+        )
+        val document = scan(wrappers)
+
+        // 상한을 몇 단계로 이었든 바깥 상한은 매개변수 하나를 받아 함수를 돌려주는 함수다. `String`의 맵, 매개변수 없는 함수의 맵,
+        // `String`을 돌려주는 함수의 맵은 그 확장 함수에 들지 못한다.
+        assertEquals(
+            names.values.flatMap { name ->
+                listOf(
+                    "/real-$name-bounds-on-other-arity", "/real-$name-bounds-on-other-result-arity", "/real-$name-bounds-on-text-result",
+                    "/real-$name-bounds-on-text-values", "/real-$name-enclosing-bounds-on-other-arity", "/real-$name-enclosing-bounds-on-text-values",
+                )
+            }.sorted(),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a type parameter in the value's type is not an import alias or a type of the same name`() {
+        val wrappers = shadowingWrappers()
+        // 함수와 클래스의 타입 매개변수 `T`와 이름이 같은 표준 타입 별칭이 있다. `T`를 선언하지 않은 자리의 `T`만 그 별칭(`Int`)이다.
+        write(
+            "src/main/kotlin/dev/example/feature/Alias.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            import kotlin.Int as T
+            open class Scope<R> { operator fun Map<String, R>.invoke(path: String) = path.length }
+            fun <T : () -> String> Scope<() -> String>.bounded(call: Map<String, T>) = call("/shadowed-value-type-parameter")
+            fun <T : () -> String> Scope<() -> Any>.wider(call: Map<String, T>) = call("/shadowed-value-type-parameter-on-wider-result")
+            fun <T : () -> String> Scope<T>.same(call: Map<String, T>) = call("/shadowed-value-type-parameter-as-type-argument")
+            fun <T : () -> String> Scope<Any>.any(call: Map<String, T>) = call("/shadowed-value-type-parameter-on-any")
+            fun <T : () -> String> Scope<(() -> String)?>.nullable(call: Map<String, T?>) = call("/shadowed-nullable-value-type-parameter")
+            fun <T : () -> String> Scope<List<() -> String>>.nested(call: Map<String, List<T>>) = call("/shadowed-nested-value-type-parameter")
+            fun <T : () -> String> Scope<String>.text(call: Map<String, T>) = call("/real-value-type-parameter-on-text")
+            fun <T : () -> Any> Scope<() -> String>.narrower(call: Map<String, T>) = call("/real-value-type-parameter-on-narrower-result")
+            fun <T : () -> String> Scope<() -> String>.notNull(call: Map<String, T?>) = call("/real-nullable-value-type-parameter")
+            fun <T : () -> String> Scope<() -> String>.list(call: Map<String, List<T>>) = call("/real-nested-value-type-parameter")
+            fun <T : () -> String> Scope<MutableList<() -> String>>.invariant(call: Map<String, MutableList<T>>) =
+                call("/real-value-type-parameter-in-invariant-list")
+            fun <T : () -> String> Scope<(String) -> String>.arity(call: Map<String, T>) = call("/real-value-type-parameter-other-arity")
+            fun Scope<T>.alias(call: Map<String, T>) = call("/shadowed-alias-not-type-parameter")
+            fun Scope<String>.aliasText(call: Map<String, T>) = call("/real-alias-not-type-parameter")
+            fun Scope<() -> String>.aliasFunction(call: Map<String, T>) = call("/real-alias-not-type-parameter-on-function")
+            class Sub<T : () -> String> : Scope<() -> String>() { fun use(call: Map<String, T>) = call("/shadowed-class-value-type-parameter") }
+            class TextSub<T : () -> String> : Scope<String>() { fun use(call: Map<String, T>) = call("/real-class-value-type-parameter-on-text") }
+            class AliasSub : Scope<T>() { fun use(call: Map<String, T>) = call("/shadowed-class-alias-not-type-parameter") }
+            class AliasTextSub : Scope<String>() { fun use(call: Map<String, T>) = call("/real-class-alias-not-type-parameter") }
+            fun <T : () -> String> scoped(scope: Scope<() -> String>, call: Map<String, T>) = with(scope) { call("/shadowed-value-type-parameter-with") }
+            fun <T : () -> String> scopedText(scope: Scope<String>, call: Map<String, T>) = with(scope) { call("/real-value-type-parameter-with-text") }
+            fun scopedAlias(scope: Scope<T>, call: Map<String, T>) = with(scope) { call("/shadowed-alias-not-type-parameter-with") }
+            fun scopedAliasText(scope: Scope<String>, call: Map<String, T>) = with(scope) { call("/real-alias-not-type-parameter-with") }
+            """,
+        )
+        // 감싸는 클래스의 타입 매개변수 `R`과 이름이 같은 별칭이다. 속성의 타입에 쓴 `R`도 그 클래스의 것이다.
+        write(
+            "src/main/kotlin/dev/example/feature/enclosing/Enclosing.kt",
+            """
+            package dev.example.feature.enclosing
+            import dev.example.net.call
+            import kotlin.Boolean as R
+            class Calls<R : () -> Int> {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+                fun use(call: Map<String, R>) = call("/shadowed-enclosing-value-type-parameter")
+                fun <R : () -> String> own(call: Map<String, R>) = call("/real-own-type-parameter-before-enclosing")
+                inner class Inner { fun use(call: Map<String, R>) = call("/shadowed-enclosing-value-type-parameter-inner") }
+                class Nested { fun use(calls: Calls<() -> Int>, call: Map<String, R>) = with(calls) { call("/real-nested-class-alias-not-type-parameter") } }
+            }
+            class Holder<R : () -> Int>(val call: Map<String, R>) {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-constructor-property-type-parameter")
+            }
+            class TextHolder<R : () -> Int>(val call: Map<String, R>) {
+                operator fun Map<String, String>.invoke(path: String) = path.length
+                fun use() = call("/real-constructor-property-type-parameter-on-text")
+            }
+            class BodyHolder<R : () -> Int> {
+                val call: Map<String, R> = emptyMap()
+                operator fun Map<String, () -> Any>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-body-property-type-parameter")
+            }
+            class OtherBodyHolder<R : () -> Int> {
+                val call: Map<String, R> = emptyMap()
+                operator fun Map<String, () -> String>.invoke(path: String) = path.length
+                fun use() = call("/real-body-property-type-parameter-on-other-result")
+            }
+            class AliasHolder(val call: Map<String, R>) {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-constructor-property-alias")
+            }
+            class AliasTextHolder(val call: Map<String, R>) {
+                operator fun Map<String, String>.invoke(path: String) = path.length
+                fun use() = call("/real-constructor-property-alias-on-text")
+            }
+            """,
+        )
+        // 래퍼를 별표로 import해 같은 패키지의 최상위 확장 `invoke`가 먼저다. `T`는 `String`의 별칭이면서 타입 매개변수 이름이다.
+        write(
+            "src/main/kotlin/dev/example/feature/star/Star.kt",
+            """
+            package dev.example.feature.star
+            import dev.example.net.*
+            import kotlin.String as T
+            operator fun Map<Long, T>.invoke(path: T) = path.length
+            operator fun List<() -> Number>.invoke(path: T, extra: Int = 0) = path.length
+            fun alias(call: Map<Long, T>) = call("/shadowed-alias-values")
+            fun <T : () -> Long> bounded(call: Map<Long, T>) = call("/real-bounded-values-on-alias-values")
+            fun <T : () -> Long> elements(call: List<T>) = call("/shadowed-bounded-elements")
+            fun <T : () -> Long> mutable(call: MutableList<out T>) = call("/shadowed-projected-bounded-elements")
+            fun <T : () -> Any> wider(call: List<T>) = call("/real-wider-bounded-elements")
+            fun <T : () -> Long> local() { val call: Map<Long, T> = emptyMap(); call("/real-local-bounded-values") }
+            fun <T : () -> Long> localElements() { val call: List<T> = emptyList(); call("/shadowed-local-bounded-elements") }
+            fun <T : (kotlin.String) -> Long> direct(call: T) = call("/shadowed-bounded-value")
+            fun <T> constrained(call: List<T>) where T : () -> Long = call("/shadowed-constrained-elements")
+            fun <A : () -> Long, B : (A) -> A> chain(call: List<B>) = call("/real-chained-bound-other-arity")
+            fun <A : () -> Long, B : () -> A> chainResult(call: List<B>) = call("/real-chained-bound-other-result")
+            fun <A : () -> Long, B : () -> A> chainNested(call: List<() -> B>) = call("/real-chained-bound-in-function")
+            class Box<T : () -> Long> {
+                fun use(call: Map<Long, T>) = call("/real-class-bounded-values")
+                fun <U : T> chained(call: List<U>) = call("/shadowed-type-parameter-bound-elements")
+                class Nested { fun use(call: Map<Long, T>) = call("/shadowed-nested-class-alias-values") }
+                inner class Inner { fun use(call: Map<Long, T>) = call("/real-inner-class-bounded-values") }
+                companion object { fun use(call: Map<Long, T>) = call("/shadowed-companion-alias-values") }
+                fun local() { class Local { fun use(call: Map<Long, T>) = call("/real-local-class-bounded-values") } }
+                fun anonymous() = object { fun use(call: Map<Long, T>) = call("/real-anonymous-object-bounded-values") }
+            }
+            fun <T : () -> Long> outer() {
+                fun inner(call: Map<Long, T>) = call("/real-local-function-bounded-values")
+                class Local { fun use(call: List<T>) = call("/shadowed-local-class-bounded-elements") }
+            }
+            """,
+        )
+        // 타입 매개변수 `V`와 이름이 같은 프로젝트 타입이다.
+        write(
+            "src/main/kotlin/dev/example/feature/named/Named.kt",
+            """
+            package dev.example.feature.named
+            import dev.example.net.call
+            class V
+            open class Scope<R> { operator fun Map<String, R>.invoke(path: String) = path.length }
+            fun <V : () -> String> Scope<() -> String>.bounded(call: Map<String, V>) = call("/shadowed-value-type-parameter-not-project-type")
+            fun <V : () -> String> Scope<MutableList<() -> String>>.invariant(call: Map<String, MutableList<V>>) =
+                call("/real-value-type-parameter-not-project-type-in-invariant-list")
+            fun Scope<V>.project(call: Map<String, V>) = call("/shadowed-project-type-not-type-parameter")
+            fun Scope<String>.projectText(call: Map<String, V>) = call("/real-project-type-not-type-parameter-on-text")
+            """,
+        )
+        val document = scan(wrappers)
+
+        // 값을 선언한 자리에서 보이는 타입 매개변수는 같은 이름의 import 별칭이나 프로젝트 타입보다 먼저다. 함수 타입을 상한으로 둔 것은
+        // 그 상한의 상위 타입에만 든다 — `T : () -> String`의 `Map<String, T>`는 `Map<String, () -> Any>`의 확장 함수에 들고
+        // `Map<String, String>`이나 `Map<String, (String) -> String>`의 것에는 들지 못한다. 타입 매개변수는 다른 타입과 같은 타입이 아니어서
+        // 불변인 자리(`MutableList<T>`)에서는 상한과 같은 함수 타입의 리스트도 아니다. 바깥 타입의 타입 매개변수는 `inner` 클래스, 지역
+        // 클래스, 익명 객체에서 보이고 일반 중첩 클래스와 동반 객체에서는 보이지 않아, 거기서는 별칭이다.
+        assertEquals(
+            listOf(
+                "/real-alias-not-type-parameter", "/real-alias-not-type-parameter-on-function", "/real-alias-not-type-parameter-with",
+                "/real-anonymous-object-bounded-values", "/real-body-property-type-parameter-on-other-result", "/real-bounded-values-on-alias-values",
+                "/real-chained-bound-in-function", "/real-chained-bound-other-arity", "/real-chained-bound-other-result",
+                "/real-class-alias-not-type-parameter", "/real-class-bounded-values", "/real-class-value-type-parameter-on-text",
+                "/real-constructor-property-alias-on-text", "/real-constructor-property-type-parameter-on-text", "/real-inner-class-bounded-values",
+                "/real-local-bounded-values", "/real-local-class-bounded-values", "/real-local-function-bounded-values",
+                "/real-nested-class-alias-not-type-parameter", "/real-nested-value-type-parameter", "/real-nullable-value-type-parameter",
+                "/real-own-type-parameter-before-enclosing", "/real-project-type-not-type-parameter-on-text",
+                "/real-value-type-parameter-in-invariant-list", "/real-value-type-parameter-not-project-type-in-invariant-list",
+                "/real-value-type-parameter-on-narrower-result", "/real-value-type-parameter-on-text", "/real-value-type-parameter-other-arity",
+                "/real-value-type-parameter-with-text", "/real-wider-bounded-elements",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a projection that repeats the declared variance of a type parameter names the same type`() {
+        val wrappers = shadowingWrappers()
+        write(
+            "src/main/kotlin/dev/example/feature/Feature.kt",
+            """
+            package dev.example.feature
+            import dev.example.net.call
+            class ProjectedElements {
+                operator fun MutableList<List<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<List<() -> Int>>) = call("/shadowed-plain-elements-on-out-elements")
+                fun same(call: MutableList<List<out () -> Int>>) = call("/shadowed-out-elements-on-out-elements")
+                fun wider(call: MutableList<List<() -> Number>>) = call("/real-wider-elements-on-out-elements")
+                fun widerOut(call: MutableList<List<out () -> Number>>) = call("/real-wider-out-elements-on-out-elements")
+                fun mutable(call: MutableList<MutableList<() -> Int>>) = call("/real-mutable-elements-on-out-elements")
+            }
+            class PlainElements {
+                operator fun MutableList<List<() -> Int>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<List<out () -> Int>>) = call("/shadowed-out-elements-on-plain-elements")
+                fun same(call: MutableList<List<() -> Int>>) = call("/shadowed-plain-elements-on-plain-elements")
+                fun wider(call: MutableList<List<out () -> Number>>) = call("/real-wider-out-elements-on-plain-elements")
+            }
+            class ProjectedMutableElements {
+                operator fun MutableList<MutableList<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<MutableList<() -> Int>>) = call("/real-plain-mutable-elements-on-out-elements")
+                fun same(call: MutableList<MutableList<out () -> Int>>) = call("/shadowed-out-mutable-elements-on-out-elements")
+            }
+            class PlainMutableElements {
+                operator fun MutableList<MutableList<() -> Int>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<MutableList<out () -> Int>>) = call("/real-out-mutable-elements-on-plain-elements")
+            }
+            class ProjectedMapValues {
+                operator fun MutableList<Map<String, out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Map<String, () -> Int>>) = call("/shadowed-plain-values-on-out-values")
+                fun wider(call: MutableList<Map<String, () -> Number>>) = call("/real-wider-values-on-out-values")
+                fun mutable(call: MutableList<MutableMap<String, () -> Int>>) = call("/real-mutable-map-on-out-values")
+            }
+            class ProjectedMapKeys {
+                operator fun MutableList<Map<out () -> Int, String>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Map<() -> Int, String>>) = call("/real-plain-keys-on-out-keys")
+                fun same(call: MutableList<Map<out () -> Int, String>>) = call("/shadowed-out-keys-on-out-keys")
+            }
+            class PlainSets {
+                operator fun MutableList<Set<() -> Int>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<Set<out () -> Int>>) = call("/shadowed-out-set-on-plain-set")
+                fun mutable(call: MutableList<MutableSet<out () -> Int>>) = call("/real-out-mutable-set-on-plain-set")
+            }
+            class ProjectedSequences {
+                operator fun MutableList<Sequence<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Sequence<() -> Int>>) = call("/shadowed-plain-sequence-on-out-sequence")
+            }
+            class ProjectedCollections {
+                operator fun MutableList<Collection<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Collection<() -> Int>>) = call("/shadowed-plain-collection-on-out-collection")
+                fun iterable(call: MutableList<Iterable<() -> Int>>) = call("/real-iterable-on-out-collection")
+            }
+            class PlainIterables {
+                operator fun MutableList<Iterable<() -> Int>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<Iterable<out () -> Int>>) = call("/shadowed-out-iterable-on-plain-iterable")
+            }
+            class ProjectedPairs {
+                operator fun MutableList<Pair<out () -> Int, () -> Int>>.invoke(path: String) = path.length
+                fun other(call: MutableList<Pair<() -> Int, out () -> Int>>) = call("/shadowed-pair-other-out-slot")
+            }
+            class ProjectedTriples {
+                operator fun MutableList<Triple<out () -> Int, String, out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Triple<() -> Int, String, () -> Int>>) = call("/shadowed-plain-triple-on-out-triple")
+            }
+            class ContravariantComparables {
+                operator fun MutableList<Comparable<in () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<Comparable<() -> Int>>) = call("/shadowed-plain-comparable-on-in-comparable")
+                fun wider(call: MutableList<Comparable<() -> Number>>) = call("/real-wider-comparable-on-in-comparable")
+            }
+            class PlainComparables {
+                operator fun MutableList<Comparable<() -> Int>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<Comparable<in () -> Int>>) = call("/shadowed-in-comparable-on-plain-comparable")
+            }
+            class ProjectedMutableMapValues {
+                operator fun MutableMap<String, List<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: MutableMap<String, List<() -> Int>>) = call("/shadowed-plain-elements-in-mutable-map")
+            }
+            class ProjectedArrayElements {
+                operator fun Array<List<out () -> Int>>.invoke(path: String) = path.length
+                fun plain(call: Array<List<() -> Int>>) = call("/shadowed-plain-elements-in-array")
+                fun wider(call: Array<List<() -> Number>>) = call("/real-wider-elements-in-array")
+            }
+            class NestedProjectedElements {
+                operator fun MutableList<List<List<out () -> Int>>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<List<List<() -> Int>>>) = call("/shadowed-plain-nested-elements")
+                fun projected(call: MutableList<List<out List<out () -> Int>>>) = call("/shadowed-out-nested-elements")
+            }
+            class ProjectedParameterElements {
+                operator fun MutableList<List<(List<out () -> Int>) -> Unit>>.invoke(path: String) = path.length
+                fun plain(call: MutableList<List<(List<() -> Int>) -> Unit>>) = call("/shadowed-plain-elements-in-parameter")
+            }
+            class TopProjectedElements {
+                operator fun List<out () -> Int>.invoke(path: String) = path.length
+                fun plain(call: List<() -> Int>) = call("/shadowed-plain-list-on-out-list")
+                fun mutable(call: MutableList<() -> Int>) = call("/shadowed-mutable-list-on-out-list")
+                fun wider(call: List<() -> Number>) = call("/real-wider-list-on-out-list")
+            }
+            class TopPlainElements {
+                operator fun List<() -> Int>.invoke(path: String) = path.length
+                fun projected(call: List<out () -> Int>) = call("/shadowed-out-list-on-plain-list")
+                fun mutable(call: MutableList<out () -> Int>) = call("/shadowed-out-mutable-list-on-plain-list")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        // `List<out E>`처럼 타입 매개변수를 `out`으로 선언한 자리에 다시 쓴 `out`은 뜻을 바꾸지 않는다 — `List<out () -> Int>`와
+        // `List<() -> Int>`는 같은 타입이라 불변인 자리의 안쪽에서도 서로 받는다(`Set`, `Collection`, `Iterable`, `Sequence`, `Pair`,
+        // `Triple`, `Map`의 값, `Comparable`의 `in`도 같다). 불변으로 선언한 자리(`MutableList`, `MutableSet`, `Map`의 키)의 프로젝션은
+        // 다른 타입이고, 프로젝션을 벗긴 안쪽 타입이 다르면(`() -> Number`) 받지 않는다.
+        assertEquals(
+            listOf(
+                "/real-iterable-on-out-collection", "/real-mutable-elements-on-out-elements", "/real-mutable-map-on-out-values",
+                "/real-out-mutable-elements-on-plain-elements", "/real-out-mutable-set-on-plain-set", "/real-plain-keys-on-out-keys",
+                "/real-plain-mutable-elements-on-out-elements", "/real-wider-comparable-on-in-comparable", "/real-wider-elements-in-array",
+                "/real-wider-elements-on-out-elements", "/real-wider-list-on-out-list", "/real-wider-out-elements-on-out-elements",
+                "/real-wider-out-elements-on-plain-elements", "/real-wider-values-on-out-values",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
     }
 
     @Test
