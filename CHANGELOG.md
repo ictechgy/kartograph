@@ -56,7 +56,10 @@
   타입 매개변수가 있는 확장 함수(`fun <T : () -> String> Map<String, T>.invoke(…)`)도 읽고, 그 자리는 상한의 하위 타입만
   받는다(`Map<String, String>`이나 `Map<String, () -> Int>` 값은 받지 않고 `Map<String, () -> Nothing>` 값은 받는다). 수신 타입과
   상한에 쓴 함수 자신의 타입 매개변수(`fun <R, T : () -> R> Map<String, T>.invoke(…)`의 `R`)는 같은 이름의 프로젝트 타입이 있어도
-  타입 매개변수다. 이 비교는 Kotlin 표준 타입의 타입 인자가
+  타입 매개변수다. 감싸는 타입의 타입 매개변수(`class Scope<R>` 안의 `fun Map<String, R>.invoke(…)`)도 같다 — 인스턴스마다 다른
+  타입이라 견주지 않고 받는다고 본다. 안쪽에 쓴 타입 매개변수도 함수 타입 상한을 지킨다(`fun <R : () -> Int> Map<String, List<R>>.invoke(…)`는
+  `Map<String, List<String>>` 값을 받지 않는다). 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
+  `MutableList<in () -> Int>`의 확장 함수는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
