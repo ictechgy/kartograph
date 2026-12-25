@@ -79,7 +79,12 @@
   타입으로 쓴 확장 `invoke`(`class Scope<T : () -> String> { operator fun T.invoke(…) }`)는 같은 이름의 import 별칭이나 타입 선언이
   있어도 그 타입 매개변수의 값을 받는다. 다른 선언의 타입 매개변수(`fun <U : () -> String> use(call: U)`, 안쪽에서 다시 선언한 `T`)의
   값은 받지 않는다 — 그 타입의 인스턴스가 다른 타입 인자로 보일 수 있는 자리(하위 타입의 몸체, 그 타입의 수신 객체, 람다·익명
-  함수·제어문 블록 안)에서는 전처럼 받는다고 본다. `invoke`의 매개변수 타입이 그 함수나 감싸는 타입의 타입 매개변수면
+  함수·제어문 블록 안)에서는 전처럼 받는다고 본다. 호출 자리에서 값이 다른 타입으로 좁혀졌으면 그 타입의 `invoke`도 본다 —
+  `if (call !is Child) return` 뒤, `if (call === other)` 안, `require(call is Child)`나 `call as Child` 뒤의 `call(…)`은 `Child`나
+  `other`의 타입의 `invoke`가 받으면 연산자 호출이다. 좁혀지지 않은 자리(조건의 반대쪽 가지, `==`로 견준 가지, 끝까지 가는 가지를
+  지난 뒤, 닫힌 람다·`for`·`else` 없는 `if` 블록의 뒤)는 전처럼 선언한 타입으로만 본다. 타입 이름은 같은 패키지의 `typealias`가
+  암시적으로 import한 `kotlin.*`의 같은 이름보다 먼저다 — `typealias Number = String`이 있는 패키지의 `Holder<Number>`는
+  `Holder<String>`이다. `invoke`의 매개변수 타입이 그 함수나 감싸는 타입의 타입 매개변수면
   (`fun <P : Comparable<P>> (() -> String).invoke(path: P)`) 같은 이름의 `class P`로 읽지 않는다. 그 타입 매개변수는 상한이 함수
   타입이거나(`P : () -> Int`), 부르는 값의 타입 인자가 정한 타입이 리터럴을 받지 못할 때만 리터럴 인자를 거절한다 — `Holder<Int>`의
   `invoke(path: P)`와 `MutableList<Int>`를 부르는 `fun <P> MutableList<P>.invoke(path: P)`는 문자열을 받지 않는다. 확장 함수의 타입
