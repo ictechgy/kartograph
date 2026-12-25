@@ -162,7 +162,7 @@ elif command == "gh":
         fail()
 elif command == "gradlew":
     version = (workspace / "VERSION").read_text().strip()
-    if args == ["--no-daemon", "clean", "test", ":koverVerify"]:
+    if args == ["--no-daemon", "-Pkotlin.daemon.jvmargs=-Xmx1g", "clean", "test", ":koverVerify"]:
         sys.exit(state.get("coverage_exit", 0))
     elif args == ["--no-daemon", "clean", ":cli:distZip", ":cli:distTar", ":gradle-plugin:jar",
                 ":gradle-plugin:generatePomFileForPluginMavenPublication", ":gradle-plugin:validatePlugins",
@@ -896,7 +896,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 release.configure(coverage_exit=status)
                 result = release.pipeline(verified=self.verified)
                 self.assertEqual(status, result.returncode, result.stderr)
-                self.assertIn(["gradlew", "--no-daemon", "clean", "test", ":koverVerify"],
+                self.assertIn(["gradlew", "--no-daemon", "-Pkotlin.daemon.jvmargs=-Xmx1g", "clean", "test", ":koverVerify"],
                               release.calls("coverage"))
                 if status:
                     self.assert_no_mutation()
