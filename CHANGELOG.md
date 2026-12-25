@@ -61,10 +61,18 @@
   `class Sub : Scope<String>()`, `scope: Scope<String>`인 `with(scope)`) 그 타입으로 견주며, 그 밖에는 받는다고 본다. 바깥 타입의
   타입 매개변수는 `inner` 클래스에서만 보인다 — 일반 중첩 클래스, 동반 객체, `object`, 중첩 인터페이스 안의 같은 이름은 타입
   선언이다. 안쪽에 쓴 타입 매개변수도 함수 타입 상한을 지킨다(`fun <R : () -> Int> Map<String, List<R>>.invoke(…)`는
-  `Map<String, List<String>>` 값을 받지 않는다). 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
+  `Map<String, List<String>>` 값을 받지 않는다). 앞의 타입 매개변수를 여러 번 쓰는 상한이 길게 이어져도(`B : (A) -> A`,
+  `C : (B) -> B`, …) 바깥 상한이 함수이고 매개변수가 몇 개이며 반환 타입도 함수라는 것은 남기고, 한도를 넘는 안쪽 상한만 견주지
+  않는다. 값의 타입에 쓴 타입 매개변수도 같은 이름의 import 별칭이나 타입 선언보다 먼저다
+  (`import kotlin.Int as T`가 있어도 `fun <T : () -> String> use(call: Map<String, T>)`의 `T`는 타입 매개변수다). 함수 타입을 상한으로
+  둔 것은 그 상한의 상위 타입에만 들고 불변인 자리에서는 다른 타입과 같지 않다고 읽으며, 상한이 없거나 함수 타입이 아니거나
+  `where` 절로 적은 것은 견주지 않고 받는다고 본다. 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
   `MutableList<in () -> Int>`의 확장 함수는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 불변인 자리의
-  안쪽에서는 프로젝션도 같은 표기여야 한다(`MutableList<MutableList<in () -> Int>>`의 확장 함수는 `MutableList<MutableList<Any>>`
-  값을 받지 않는다). 이 비교는 Kotlin 표준 타입의 타입 인자가
+  안쪽에서는 프로젝션도 같아야 한다(`MutableList<MutableList<in () -> Int>>`의 확장 함수는 `MutableList<MutableList<Any>>`
+  값을 받지 않는다). 다만 타입 매개변수를 선언한 변성 그대로 다시 쓴 프로젝션은 없는 것과 같은 타입이다 —
+  `MutableList<List<out () -> Int>>`와 `MutableList<List<() -> Int>>`는 서로 받고(`Set`, `Collection`, `Iterable`, `Sequence`, `Pair`,
+  `Triple`, `Map`의 값, `Comparable`의 `in`도 같다), `MutableList<MutableList<out () -> Int>>`와 `MutableList<MutableList<() -> Int>>`,
+  `List<out () -> Int>`와 `List<() -> Number>`는 불변인 자리의 안쪽에서 서로 받지 않는다. 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
