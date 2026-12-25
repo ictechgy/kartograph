@@ -473,9 +473,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   안쪽에 쓴 타입 매개변수도 같다(`<R : () -> Int> Map<String, List<R>>`는 `Map<String, List<String>>` 값을 받지 않는다).
      * - 함수 타입의 `in`·`out` 프로젝션([ResolvedType.Projection])은 함수 타입이 아니라 그 상위·하위 타입의 자리다:
      *   `MutableList<in () -> Int>`는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 값의 타입에 쓴 프로젝션은
-     *   같은 방향의 프로젝션에만 견주고, 프로젝션이 아닌 자리에는 그 안의 타입으로 견준다.
-     * - `*`, 함수 타입이 아닌 변성 표기(`out T`), 함수 상한이 없는 타입 매개변수(감싸는 타입의 것 포함), 라이브러리 타입처럼 읽지 못한
-     *   인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인 인자도 견주지 않는다.
+     *   같은 방향의 프로젝션에만 견주고, 프로젝션이 아닌 자리에는 그 안의 타입으로 견준다. 같은 타입이어야 하는 자리([exact])에서는
+     *   프로젝션도 표기가 같아야 한다 — `MutableList<MutableList<in () -> Int>>`는 `MutableList<MutableList<Any>>` 값을 받지 않는다.
+     * - 확장 함수를 감싸는 타입의 타입 매개변수([ENCLOSING_PARAMETER])는 부르는 자리가 그 타입에 준 타입 인자를 알면 그 타입이고
+     *   ([enclosingTypeArguments]), 모르면 함수 자신의 타입 매개변수처럼 함수 타입 상한만 견준다.
+     * - `*`, 함수 타입이 아닌 변성 표기(`out T`), 함수 상한이 없는 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고
+     *   본다(`List<*>`). 둘 다 프로젝트 타입인 인자도 견주지 않는다.
      *
      * 표의 타입은 상위 타입으로 올라가도 타입 인자의 자리가 같다(`MutableList<E>` → `List<E>` → `Iterable<E>`, `MutableMap<K, V>` →
      * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다. 같은
@@ -486,7 +489,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     private fun typeArgumentsMayMatch(value: ResolvedType.Standard, receiver: ResolvedType.Standard, exact: Boolean = false): Boolean {
         if (!exact && receiver.name == "Comparable" || value.arguments.size != receiver.arguments.size) return true
         val invariant = INVARIANT_ARGUMENTS[receiver.name].orEmpty()
-        return value.arguments.indices.all { index -> typeMayReceive(value.arguments[index], receiver.arguments[index], exact || index in invariant) }
+        return value.arguments.indices.all { index -> typeMayReceive(value.arguments[index], receiver.arguments[index], exact || index in invariant, exact) }
     }
 
     /**
@@ -494,20 +497,28 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * ([typeArgumentsMayMatch]의 규칙이다).
      *
      * @param same 참이면 두 타입이 같은 타입이어야 하는 자리다(불변인 자리와 그 안쪽)
+     * @param exact 참이면 이 타입 인자를 가진 타입부터 같은 타입이어야 한다(불변인 자리의 안쪽). 그 자리의 프로젝션은 받는 범위가 아니라
+     *   표기가 같아야 한다 — `MutableList<Any>`는 `MutableList<in () -> Int>`의 값이지만 같은 타입은 아니다
      */
-    private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean): Boolean = when {
+    private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean, exact: Boolean = same): Boolean = when {
         // 거꾸로 견주는 자리(함수 타입의 매개변수)에 온 타입 매개변수는 상한보다 좁을 수 있어 견주지 않는다.
         given is ResolvedType.UpperBound -> true
         // 타입 매개변수의 자리는 불변인 자리여도 상한의 하위 타입을 받는다: `T : () -> Number`의 `MutableList<T>`는 `MutableList<() -> Int>`다.
         expected is ResolvedType.UpperBound -> given is ResolvedType.Projection || typeMayReceive(given, expected.bound, same = false)
         // `out` 프로젝션은 하위 타입을 받고 `in` 프로젝션은 거꾸로 상위 타입을 받는다: `MutableList<in () -> Int>`는 `MutableList<Any>`다.
         // 값도 프로젝션이면 방향이 같을 때만 그 안의 타입끼리 견준다.
-        expected is ResolvedType.Projection -> {
-            val element = if (given is ResolvedType.Projection) given.type.takeIf { given.contravariant == expected.contravariant } else given
-            element == null || if (expected.contravariant) typeMayReceive(expected.type, element, same = false) else typeMayReceive(element, expected.type, same = false)
+        // 같은 타입이어야 하는 자리([exact])에서는 양쪽이 같은 방향의 프로젝션이고 그 안의 타입도 같아야 한다.
+        expected is ResolvedType.Projection -> when {
+            exact -> if (given is ResolvedType.Projection) given.contravariant == expected.contravariant && typeMayReceive(given.type, expected.type, same = true)
+                else given == ResolvedType.Unknown || given == ResolvedType.Other
+            else -> {
+                val element = if (given is ResolvedType.Projection) given.type.takeIf { given.contravariant == expected.contravariant } else given
+                element == null || if (expected.contravariant) typeMayReceive(expected.type, element, same = false) else typeMayReceive(element, expected.type, same = false)
+            }
         }
-        // 프로젝션한 값은 그 안의 타입으로 견준다. 프로젝션이 아닌 자리가 받는 것은 많아야 그 타입을 받을 때다.
-        given is ResolvedType.Projection -> typeMayReceive(given.type, expected, same)
+        // 프로젝션한 값은 그 안의 타입으로 견준다. 프로젝션이 아닌 자리가 받는 것은 많아야 그 타입을 받을 때다. 같은 타입이어야 하는
+        // 자리에서는 프로젝션이 아닌 타입과 같을 수 없다.
+        given is ResolvedType.Projection -> if (exact) expected == ResolvedType.Unknown || expected == ResolvedType.Other else typeMayReceive(given.type, expected, same, exact = false)
         expected is ResolvedType.Standard -> when (given) {
             is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
                 if (same) expected.name == given.name && expected.nullable == given.nullable
@@ -588,14 +599,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     /**
      * [file]의 [offset]에서 쓴 타입 이름 [typeName]이 가리키는 타입이다. 프로젝트 타입, 그 파일의 import 별칭을 푼 Kotlin 표준 타입
      * (`import kotlin.String as Text`의 `Text`), typealias 순으로 본다. [arguments]는 그 이름에 붙여 쓴 타입 인자 원문이고 표준 타입일
-     * 때만 푼다([ResolvedType.Standard.arguments]).
+     * 때만 푼다([ResolvedType.Standard.arguments]). [bindings]는 [resolveTypeArgument]에 넘긴다.
      */
-    private fun resolveTypeName(file: RouteSourceFile, typeName: String, offset: Int, arguments: List<String> = emptyList()): ResolvedType {
+    private fun resolveTypeName(
+        file: RouteSourceFile,
+        typeName: String,
+        offset: Int,
+        arguments: List<String> = emptyList(),
+        bindings: Map<String, ResolvedType> = emptyMap(),
+    ): ResolvedType {
         val head = typeName.substringBefore('.')
         val refs = typesNamed(file, typeName.split('.'), offset)
         if (!refs.isNullOrEmpty()) return ResolvedType.Project(refs)
         standardTypeName(file, typeName)?.let { name ->
-            return ResolvedType.Standard(name, arguments.map { resolveTypeArgument(file, it, offset) })
+            return ResolvedType.Standard(name, arguments.map { resolveTypeArgument(file, it, offset, bindings) })
         }
         // import한 이름을 색인이 모르면 라이브러리 타입이다. 그 밖에 답을 못 낸 이름은 더 가까운 선언이 있다는 뜻이다.
         return if (head in typeAliasNames || refs == null && explicitImports(file, head).isEmpty()) ResolvedType.Unknown else ResolvedType.Other
@@ -605,17 +622,36 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. 함수 타입인데
      * 매개변수 목록으로 시작하지 않는 표기는 [ResolvedType.AnyFunction]이다. 변성 표기는 함수 타입인지 보기 전에 뗀다 — `in () -> Int`는
      * 함수 타입이 아니라 그 상위 타입의 자리다. 함수 타입이 아닌 타입의 프로젝션(`out Number`)은 전처럼 견주지 않는다.
+     *
+     * @param bindings 확장 함수를 감싸는 타입의 타입 매개변수([ENCLOSING_PARAMETER])에 부르는 자리가 준 타입이다. 없는 이름은 그
+     *   타입 매개변수의 상한만 안다
      */
-    private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType {
-        if (argument.startsWith(UPPER_BOUND_ARGUMENT)) return ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset))
+    private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int, bindings: Map<String, ResolvedType> = emptyMap()): ResolvedType {
+        ENCLOSING_PARAMETER.matchAt(argument, 0)?.let { marker ->
+            val rest = argument.substring(marker.range.last + 1)
+            val bound = bindings[marker.groupValues[1]] ?: return resolveTypeArgument(file, "*$rest", offset, bindings)
+            return if (!rest.trimEnd().endsWith('?')) bound else when (bound) {
+                is ResolvedType.Standard -> ResolvedType.Standard(bound.name, bound.arguments, nullable = true)
+                is ResolvedType.Function -> ResolvedType.Function(bound.parameters, bound.result, nullable = true)
+                is ResolvedType.AnyFunction -> ResolvedType.AnyFunction(nullable = true)
+                else -> bound
+            }
+        }
+        if (argument.startsWith(UPPER_BOUND_ARGUMENT)) {
+            return ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset, bindings))
+        }
         VARIANCE.find(argument)?.let { variance ->
             val projected = argument.substring(variance.range.last + 1)
             return if (!isFunctionType(projected)) ResolvedType.Unknown
-            else ResolvedType.Projection(resolveTypeArgument(file, projected, offset), contravariant = variance.groupValues[1] == "in")
+            else ResolvedType.Projection(resolveTypeArgument(file, projected, offset, bindings), contravariant = variance.groupValues[1] == "in")
         }
-        return when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
+        return when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument), bindings) }) {
             null -> functionTypeTexts(argument)?.let { function ->
-                ResolvedType.Function(function.parameters.map { resolveTypeArgument(file, it, offset) }, resolveTypeArgument(file, function.result, offset), function.nullable)
+                ResolvedType.Function(
+                    function.parameters.map { resolveTypeArgument(file, it, offset, bindings) },
+                    resolveTypeArgument(file, function.result, offset, bindings),
+                    function.nullable,
+                )
             } ?: if (isFunctionType(argument)) ResolvedType.AnyFunction(isNullableFunctionType(argument)) else ResolvedType.Unknown
             is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
             else -> resolved
@@ -735,15 +771,72 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * [file]에서 값을 부르는 [call]이 확장 `invoke`로 풀릴 수 있는지 본다. 그 확장 함수는 [call]의 자리에서 래퍼보다 먼저 보이고
      * ([invokeExtensionRank]가 [InvokeCall.rank]보다 작다), 수신 타입이 값의 타입을 받고([receives]), [call]의 인자를 받아야 한다
      * ([accepts]). 수신 타입을 읽지 못했거나(자기 타입 매개변수, 함수 타입) 무엇인지 모르면(typealias) 받는다고 본다. 라이브러리 타입이나
-     * 감싸는 타입의 타입 매개변수를 받는 확장 함수는 프로젝트 타입이나 표준 타입의 값에 적용되지 않는다.
+     * 감싸는 타입의 타입 매개변수를 받는 확장 함수는 프로젝트 타입이나 표준 타입의 값에 적용되지 않는다. 수신 타입의 타입 인자에 쓴
+     * 감싸는 타입의 타입 매개변수는 [call]의 자리에서 정해지는 타입으로 읽는다([enclosingTypeArguments]).
      */
     private fun invokeExtensionApplies(file: RouteSourceFile, call: InvokeCall, receives: (ResolvedType) -> Boolean): Boolean =
         invokeExtensions.any { (owner, function) ->
             val rank = invokeExtensionRank(file, call.use, owner, function) ?: return@any false
             if (rank >= call.rank) return@any false
-            val receiver = function.receiverType?.let { resolveTypeName(owner, it, function.start, function.receiverArguments) }
-            (receiver == null || receiver == ResolvedType.Unknown || receives(receiver)) && accepts(owner, function, call)
+            val name = function.receiverType
+            val applies = name == null || enclosingTypeArguments(file, call.use, owner, function).any { bindings ->
+                val receiver = resolveTypeName(owner, name, function.start, function.receiverArguments, bindings)
+                receiver == ResolvedType.Unknown || receives(receiver)
+            }
+            applies && accepts(owner, function, call)
         }
+
+    /**
+     * [owner]의 멤버 확장 함수 [function]을 [file]의 [use]에서 부를 때 그 함수를 감싸는 타입의 타입 매개변수에 들어가는 타입들이다
+     * (이름 → 타입). 그 타입의 인스턴스가 암시적 수신 객체가 되는 길([memberExtensionInScope])마다 하나다: `class Scope<R>`의 멤버
+     * 확장 함수는 `fun Scope<String>.use(…)`, `class Sub : Scope<String>()`, `with(scope)`(`scope: Scope<String>`) 안에서 `R`이
+     * `String`이다. 어느 한 길에서 받으면 그 확장 함수는 후보다.
+     *
+     * 타입 인자를 직접 적은 자리만 읽는다. 그 타입의 몸체 안, 직접 상위 타입이 아닌 상속(`class Deep : Sub()`), 타입을 모르는 수신
+     * 객체, 타입 매개변수나 프로젝션, 읽지 못한 타입 인자는 정하지 않는다 — 빈 맵 하나를 돌려주고, 그 자리는 타입 매개변수의 상한만
+     * 견준다. 정하지 못한 길이 하나라도 있으면 나머지 길도 버린다(정한 타입이 받는 값은 상한도 받는다).
+     */
+    private fun enclosingTypeArguments(file: RouteSourceFile, use: Int, owner: RouteSourceFile, function: RouteFunctionDecl): List<Map<String, ResolvedType>> {
+        val unbound = listOf(emptyMap<String, ResolvedType>())
+        if (function.receiverArguments.none { ENCLOSING_PARAMETER.containsMatchIn(it) }) return unbound
+        val type = owner.memberScopeTypes(function.start).firstOrNull() ?: return unbound
+        val names = owner.typeParameterNames(type).ifEmpty { return unbound }
+        val target = TypeRef(owner, type)
+        fun bind(site: RouteSourceFile, arguments: List<String>, offset: Int): Map<String, ResolvedType> {
+            if (arguments.size != names.size) return emptyMap()
+            return names.indices.mapNotNull { index ->
+                val argument = resolveTypeArgument(site, arguments[index], offset)
+                (names[index] to argument).takeIf { argument is ResolvedType.Standard || argument is ResolvedType.Project || argument is ResolvedType.FunctionType }
+            }.toMap()
+        }
+        // [ref]의 인스턴스가 [target]의 인스턴스일 때의 타입 인자다. [ref]가 [target]이면 [written]이 그 타입에 적은 타입 인자를 푼다.
+        fun through(ref: TypeRef, written: (() -> Map<String, ResolvedType>)?): List<Map<String, ResolvedType>> =
+            if (ref == target) listOf(written?.invoke().orEmpty())
+            else supertypeEntries(ref.file, ref.type).flatMap { entry ->
+                val candidates = entry.name?.let { typesNamed(ref.file, it.split('.'), ref.type.start) }.orEmpty()
+                when {
+                    target in candidates -> listOf(bind(ref.file, ref.file.typeArgumentsAt(entry.arguments, ref.type.start + 1), ref.type.start))
+                    candidates.any { inherits(it, target) } -> unbound
+                    else -> emptyList()
+                }
+            }
+        val lexical = file.memberScopeTypes(use).map { TypeRef(file, it) }
+        val scopeTypes = lexical + lexical.mapNotNull { ref -> file.companions[ref.type.start]?.let { TypeRef(file, it) } } + lexical.flatMap { superclassCompanions(it) }
+        val found = scopeTypes.flatMap { through(it, null) } + file.implicitReceivers(use).flatMap { receiver ->
+            // 수신 객체의 타입 이름은 [memberExtensionInScope]와 같은 방법으로 읽는다([receiverExpressionType]).
+            val declared = receiver.expression?.takeIf { constructedTypeName(it) == null && SIMPLE_NAME.matches(it) }
+                ?.let { scopes.nearestType(file, it, receiver.start) as? NearestType.Known }
+            val typeName = receiver.typeName ?: receiver.expression?.let { receiverExpressionType(file, it, receiver.start) }
+            val refs = typeName?.let { typesNamed(file, it.split('.'), receiver.start) } ?: return unbound
+            val written: (() -> Map<String, ResolvedType>)? = when {
+                receiver.typeName != null -> { { bind(file, receiver.arguments, receiver.start) } }
+                declared != null -> { { bind(file, file.typeArgumentsAt(typeArgumentTexts(declared.type), declared.offset), declared.offset) } }
+                else -> null
+            }
+            refs.flatMap { through(it, written) }
+        }
+        return if (found.isEmpty() || found.any { it.isEmpty() }) unbound else found
+    }
 
     /**
      * [owner]가 선언한 확장 함수 [function]이 [file]의 [use]에서 이름 없이(연산자 호출로) 보이는 자리의 순위다([InvokeCall]의 상수).
@@ -791,22 +884,26 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         val lexical = file.memberScopeTypes(use).map { TypeRef(file, it) }
         val companions = lexical.mapNotNull { ref -> file.companions[ref.type.start]?.let { TypeRef(file, it) } }
         if (private && target !in lexical && target !in companions) return false
-        fun inherits(ref: TypeRef, visited: MutableSet<TypeRef> = HashSet()): Boolean =
-            supertypes(ref).any { supertype -> supertype.candidates.any { it == target || visited.add(it) && inherits(it, visited) } }
-        fun superclassCompanions(ref: TypeRef, visited: MutableSet<TypeRef> = HashSet()): List<TypeRef> =
-            supertypes(ref).flatMap { it.candidates }.filter { !it.file.isInterface(it.type) && visited.add(it) }.flatMap { superclass ->
-                listOfNotNull(superclass.file.companions[superclass.type.start]?.let { TypeRef(superclass.file, it) }) + superclassCompanions(superclass, visited)
-            }
         val direct = file.instanceScopeTypes(use).map { TypeRef(file, it) } + companions
         if (target in direct) return true
-        if (!private && (direct + lexical.flatMap { superclassCompanions(it) }).any { it == target || inherits(it) }) return true
-        if (protected && lexical.none { it == target || inherits(it) }) return false
+        if (!private && (direct + lexical.flatMap { superclassCompanions(it) }).any { it == target || inherits(it, target) }) return true
+        if (protected && lexical.none { it == target || inherits(it, target) }) return false
         return file.implicitReceivers(use).any { receiver ->
             val typeName = receiver.typeName ?: receiver.expression?.let { receiverExpressionType(file, it, receiver.start) }
             val refs = typeName?.let { typesNamed(file, it.split('.'), receiver.start) } ?: return@any true
-            refs.any { it == target || inherits(it) }
+            refs.any { it == target || inherits(it, target) }
         }
     }
+
+    /** [ref]가 [target]의 하위 타입인지 본다([ref] 자신은 아니다). */
+    private fun inherits(ref: TypeRef, target: TypeRef, visited: MutableSet<TypeRef> = HashSet()): Boolean =
+        supertypes(ref).any { supertype -> supertype.candidates.any { it == target || visited.add(it) && inherits(it, target, visited) } }
+
+    /** [ref]의 상위 클래스들이 가진 동반 객체다. 인터페이스의 동반 객체는 물려받지 않는다. */
+    private fun superclassCompanions(ref: TypeRef, visited: MutableSet<TypeRef> = HashSet()): List<TypeRef> =
+        supertypes(ref).flatMap { it.candidates }.filter { !it.file.isInterface(it.type) && visited.add(it) }.flatMap { superclass ->
+            listOfNotNull(superclass.file.companions[superclass.type.start]?.let { TypeRef(superclass.file, it) }) + superclassCompanions(superclass, visited)
+        }
 
     /** [ref]의 상위 타입들이다. 이름은 선언 위치에서 푼다. */
     private fun supertypes(ref: TypeRef): List<Supertype> {

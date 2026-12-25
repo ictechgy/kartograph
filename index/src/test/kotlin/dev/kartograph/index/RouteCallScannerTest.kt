@@ -1793,6 +1793,114 @@ class RouteCallScannerTest {
                 operator fun <R : () -> R> Map<String, List<R>>.invoke(path: String) = path.length
                 fun text(call: Map<String, List<String>>) = call("/real-recursive-bound-on-text-elements")
             }
+            class NestedOuter<R> {
+                class Nested {
+                    operator fun Map<String, R>.invoke(path: String) = path.length
+                    fun use(call: Map<String, () -> Int>) = call("/real-nested-class-outer-type-parameter")
+                    fun same(call: Map<String, R>) = call("/shadowed-nested-class-project-type")
+                }
+            }
+            class CompanionOuter<R> {
+                companion object {
+                    operator fun Map<String, R>.invoke(path: String) = path.length
+                    fun use(call: Map<String, () -> Int>) = call("/real-companion-outer-type-parameter")
+                }
+            }
+            class ObjectOuter<R> {
+                object Holder {
+                    operator fun Map<String, R>.invoke(path: String) = path.length
+                    fun use(call: Map<String, () -> Int>) = call("/real-object-outer-type-parameter")
+                }
+            }
+            class InterfaceOuter<R> {
+                interface Face {
+                    operator fun Map<String, R>.invoke(path: String): Int
+                    fun use(call: Map<String, () -> Int>) = call("/real-interface-outer-type-parameter")
+                }
+            }
+            class StandardOuter<Int> {
+                class Nested {
+                    operator fun Map<String, Int>.invoke(path: String) = path.length
+                    fun same(call: Map<String, Int>) = call("/shadowed-nested-class-standard-type")
+                    fun text(call: Map<String, String>) = call("/real-nested-class-standard-type")
+                }
+            }
+            class InnerOuter<R> {
+                inner class Inner {
+                    operator fun Map<String, R>.invoke(path: String) = path.length
+                    fun use(call: Map<String, R>) = call("/shadowed-inner-class-outer-type-parameter")
+                }
+            }
+            class InvariantContravariantElements {
+                operator fun MutableList<MutableList<in () -> Int>>.invoke(path: String) = path.length
+                fun any(call: MutableList<MutableList<Any>>) = call("/real-invariant-in-function-on-any-elements")
+                fun same(call: MutableList<MutableList<in () -> Int>>) = call("/shadowed-invariant-in-function-on-in-function")
+                fun plain(call: MutableList<MutableList<() -> Int>>) = call("/real-invariant-in-function-on-function-elements")
+                fun other(call: MutableList<MutableList<in () -> Number>>) = call("/real-invariant-in-function-on-other-in-function")
+                fun out(call: MutableList<MutableList<out () -> Int>>) = call("/real-invariant-in-function-on-out-function")
+            }
+            class CovariantContravariantElements {
+                operator fun List<MutableList<in () -> Int>>.invoke(path: String) = path.length
+                fun any(call: List<MutableList<Any>>) = call("/shadowed-covariant-in-function-on-any-elements")
+                fun text(call: List<MutableList<String>>) = call("/real-covariant-in-function-on-text-elements")
+            }
+            class ContravariantKeyElements {
+                operator fun Map<MutableList<in () -> Int>, String>.invoke(path: String) = path.length
+                fun any(call: Map<MutableList<Any>, String>) = call("/real-invariant-key-in-function-on-any-elements")
+                fun same(call: Map<MutableList<in () -> Int>, String>) = call("/shadowed-invariant-key-in-function-on-in-function")
+            }
+            class InvariantAnyElements {
+                operator fun MutableList<MutableList<Any>>.invoke(path: String) = path.length
+                fun projected(call: MutableList<MutableList<in () -> Int>>) = call("/real-invariant-any-elements-on-in-function")
+            }
+            class InvariantCovariantElements {
+                operator fun MutableList<MutableList<out () -> Number>>.invoke(path: String) = path.length
+                fun narrower(call: MutableList<MutableList<() -> Int>>) = call("/real-invariant-out-function-on-narrower-result")
+                fun same(call: MutableList<MutableList<out () -> Number>>) = call("/shadowed-invariant-out-function-on-out-function")
+            }
+            class BoundedScope<R : () -> Int> {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-enclosing-bound-on-text-values")
+                fun same(call: Map<String, R>) = call("/shadowed-enclosing-bound-on-type-parameter")
+                fun nothing(call: Map<String, Nothing>) = call("/shadowed-enclosing-bound-on-nothing")
+                fun other(call: Map<String, () -> String>) = call("/real-enclosing-bound-on-other-result")
+            }
+            class NestedBoundedScope<R : () -> Int> {
+                operator fun Map<String, List<R>>.invoke(path: String) = path.length
+                fun text(call: Map<String, List<String>>) = call("/real-enclosing-nested-bound-on-text-elements")
+                inner class Inner {
+                    operator fun Map<Int, R>.invoke(path: String) = path.length
+                    fun text(call: Map<Int, String>) = call("/real-enclosing-bound-inner-class")
+                }
+                class Nested {
+                    operator fun Map<Int, R>.invoke(path: String) = path.length
+                    fun same(call: Map<Int, R>) = call("/shadowed-enclosing-bound-nested-class-project-type")
+                    fun text(call: Map<Int, String>) = call("/real-enclosing-bound-nested-class")
+                }
+            }
+            fun Scope<String>.scopedText(call: Map<String, () -> Int>) = call("/real-enclosing-type-argument-text")
+            fun Scope<String>.scopedTextSame(call: Map<String, String>) = call("/shadowed-enclosing-type-argument-text")
+            fun Scope<Any>.scopedAny(call: Map<String, () -> Int>) = call("/shadowed-enclosing-type-argument-any")
+            fun Scope<R>.scopedProject(call: Map<String, () -> Int>) = call("/real-enclosing-type-argument-project")
+            fun <T> Scope<T>.scopedGeneric(call: Map<String, T>) = call("/shadowed-enclosing-type-argument-type-parameter")
+            fun <R> Scope<R>.scopedNamed(call: Map<String, R>) = call("/shadowed-enclosing-type-argument-named-type-parameter")
+            class ScopeTextChild : Scope<String>() {
+                fun use(call: Map<String, () -> Int>) = call("/real-enclosing-type-argument-subclass")
+                fun same(call: Map<String, String>) = call("/shadowed-enclosing-type-argument-subclass")
+            }
+            class ScopeNamedChild<R> : Scope<R>() {
+                fun same(call: Map<String, R>) = call("/shadowed-enclosing-type-argument-subclass-type-parameter")
+            }
+            fun scopedWithText(scope: Scope<String>, call: Map<String, () -> Int>) = with(scope) { call("/real-enclosing-type-argument-with") }
+            fun scopedWithAny(scope: Scope<Any>, call: Map<String, () -> Int>) = with(scope) { call("/shadowed-enclosing-type-argument-with-any") }
+            fun scopedWithChild(scope: ScopeTextChild, call: Map<String, () -> Int>) = with(scope) { call("/real-enclosing-type-argument-with-subclass") }
+            fun scopedTwo(a: Scope<String>, b: Scope<() -> Int>, call: Map<String, () -> Int>) =
+                with(a) { with(b) { call("/shadowed-enclosing-type-argument-two-receivers") } }
+            class LongBoundChain {
+                operator fun <A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C) -> C, E : (D) -> D, F : (E) -> E> Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-long-bound-chain-on-text-values")
+                fun arity(call: Map<String, () -> Int>) = call("/real-long-bound-chain-on-other-arity")
+            }
             """,
         )
         // 함수 자신이나 감싸는 타입의 타입 매개변수 `R`과 이름이 같은 프로젝트 타입이다.
@@ -1823,6 +1931,12 @@ class RouteCallScannerTest {
         // `Map<String, List<String>>`을 받지 않는다). `in` 프로젝션(`MutableList<in () -> Int>`)은 함수 타입이 아니라 그 상위 타입의
         // 자리라 `Any`나 nullable 함수의 리스트를 받고 `String`의 리스트는 받지 않는다. `out` 프로젝션은 하위 타입을 받는다.
         // 값의 타입에 쓴 프로젝션도 같게 읽는다: `MutableList<in () -> Int>` 값은 `MutableList<Any>`의 확장 함수에 들지 못한다.
+        // 바깥 타입의 타입 매개변수는 `inner` 클래스에서만 보인다 — 일반 중첩 클래스, 동반 객체, `object`, 중첩 인터페이스 안의 `R`은
+        // 프로젝트 타입이다. 불변인 자리의 안쪽(`MutableList<MutableList<in () -> Int>>`)에서는 프로젝션도 같은 표기여야 해서
+        // `MutableList<MutableList<Any>>`를 받지 않고, 공변인 자리의 안쪽(`List<MutableList<in () -> Int>>`)에서는 받는다.
+        // 감싸는 타입의 타입 매개변수도 함수 타입 상한을 지키고(`class BoundedScope<R : () -> Int>`), 부르는 자리가 그 타입에 준 타입
+        // 인자를 알면 그 타입으로 견준다 — `Scope<String>`의 확장 함수, 하위 클래스, `with(scope)` 안에서는 함수의 맵을 받지 않는다.
+        // 그 타입 인자가 타입 매개변수면(`fun <T> Scope<T>.…`, `class Child<R> : Scope<R>()`) 정하지 않는다.
         assertEquals(
             listOf(
                 "/real-any-elements-on-in-function", "/real-body-property-map-of-functions", "/real-bound-in-bound-on-text-result",
@@ -1832,7 +1946,11 @@ class RouteCallScannerTest {
                 "/real-bounded-function-values-on-nullable-function", "/real-bounded-function-values-on-other-result",
                 "/real-bounded-function-values-on-text-body-property", "/real-bounded-function-values-on-text-constructor-property",
                 "/real-bounded-function-values-on-text-values", "/real-bounded-function-values-other-key", "/real-charsequence-colon-next-line",
-                "/real-charsequence-one-line", "/real-constructor-property-map-of-functions", "/real-enclosing-qualified-project-type",
+                "/real-charsequence-one-line", "/real-companion-outer-type-parameter", "/real-constructor-property-map-of-functions",
+                "/real-covariant-in-function-on-text-elements", "/real-enclosing-bound-inner-class", "/real-enclosing-bound-nested-class",
+                "/real-enclosing-bound-on-other-result", "/real-enclosing-bound-on-text-values", "/real-enclosing-nested-bound-on-text-elements",
+                "/real-enclosing-qualified-project-type", "/real-enclosing-type-argument-project", "/real-enclosing-type-argument-subclass",
+                "/real-enclosing-type-argument-text", "/real-enclosing-type-argument-with", "/real-enclosing-type-argument-with-subclass",
                 "/real-function-elements-on-text-elements", "/real-function-receiver-other-value", "/real-function-value-receiver",
                 "/real-function-values-nullable", "/real-function-values-on-number-values", "/real-function-values-on-other-arity",
                 "/real-function-values-on-other-key", "/real-function-values-on-other-parameter-element", "/real-function-values-on-other-result",
@@ -1841,14 +1959,19 @@ class RouteCallScannerTest {
                 "/real-grouped-function-value-receiver", "/real-grouped-list-receiver", "/real-grouped-map-of-functions",
                 "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value", "/real-grouped-receiver-plain-value",
                 "/real-in-function-on-other-result", "/real-in-function-on-text-elements", "/real-in-function-on-text-values",
-                "/real-in-grouped-function-on-text-elements", "/real-in-receiver-function-on-text-elements", "/real-invariant-bound-other-result",
-                "/real-invariant-comparable-key", "/real-invariant-comparable-other", "/real-invariant-comparable-wider",
-                "/real-invariant-function-narrower-result", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
-                "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-project-element-on-any",
-                "/real-invariant-supertype-element", "/real-list-of-grouped-maps", "/real-multi-line-function-value-receiver",
+                "/real-in-grouped-function-on-text-elements", "/real-in-receiver-function-on-text-elements", "/real-interface-outer-type-parameter",
+                "/real-invariant-any-elements-on-in-function", "/real-invariant-bound-other-result", "/real-invariant-comparable-key",
+                "/real-invariant-comparable-other", "/real-invariant-comparable-wider", "/real-invariant-function-narrower-result",
+                "/real-invariant-in-function-on-any-elements", "/real-invariant-in-function-on-function-elements",
+                "/real-invariant-in-function-on-other-in-function", "/real-invariant-in-function-on-out-function",
+                "/real-invariant-key-in-function-on-any-elements", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
+                "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-out-function-on-narrower-result",
+                "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-list-of-grouped-maps",
+                "/real-long-bound-chain-on-other-arity", "/real-long-bound-chain-on-text-values", "/real-multi-line-function-value-receiver",
                 "/real-named-function-value-receiver", "/real-nested-bound-body-property", "/real-nested-bound-constructor-property",
-                "/real-nested-bound-on-text-elements", "/real-nullable-bounded-argument-on-text", "/real-nullable-element",
-                "/real-nullable-function-value-receiver", "/real-nullable-receiver-function-on-text", "/real-other-element",
+                "/real-nested-bound-on-text-elements", "/real-nested-class-outer-type-parameter", "/real-nested-class-standard-type",
+                "/real-nullable-bounded-argument-on-text", "/real-nullable-element", "/real-nullable-function-value-receiver",
+                "/real-nullable-receiver-function-on-text", "/real-object-outer-type-parameter", "/real-other-element",
                 "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
                 "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
                 "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
@@ -1865,6 +1988,21 @@ class RouteCallScannerTest {
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
+    }
+
+    @Test
+    fun `a chain of function type bounds does not multiply the receiver type text`() {
+        // 앞의 타입 매개변수를 두 번씩 쓰는 상한(`B : (A) -> A`)을 이어 펼치면 표기가 단계마다 곱절이 된다. 한도를 넘는 상한은 `*`로 둔다.
+        val names = ('A'..'P').map(Char::toString)
+        val parameters = names.mapIndexed { index, name -> if (index == 0) "$name : () -> Int" else "$name : (${names[index - 1]}) -> ${names[index - 1]}" }
+        val source = "package demo\noperator fun <${parameters.joinToString()}> Map<String, ${names.last()}>.invoke(path: String) = path.length\n"
+        val function = RouteSourceFile("src/main/kotlin/demo/Chain.kt", isJava = false, isTest = false, source = source).functions.single()
+
+        assertEquals("Map", function.receiverType)
+        assertEquals("String", function.receiverArguments.first())
+        val bound = function.receiverArguments.last()
+        assertTrue(bound.startsWith(UPPER_BOUND_ARGUMENT), bound.take(40))
+        assertTrue(bound.length <= 2048, "the expanded bound is ${bound.length} characters long")
     }
 
     @Test

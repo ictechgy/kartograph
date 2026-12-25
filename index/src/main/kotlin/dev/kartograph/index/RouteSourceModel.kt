@@ -71,6 +71,23 @@ internal class RouteSourceFile(
     /** 문장이 오는 자리에 선언한 Kotlin 함수의 시작 위치들이다([isLocalFunction]). [functions]를 모으면서 채우므로 그보다 먼저 둔다. */
     private val localFunctions = HashSet<Int>()
 
+    /**
+     * 감싸는 타입의 몸체 바로 아래에 선언한 Kotlin 타입의 시작 위치들이다. 함수·초기화 블록·초기식 안에 쓴 지역 타입은 아니다.
+     * [functions]가 확장 함수의 수신 타입을 읽을 때 [staticNestedTypes]와 함께 쓰므로([enclosingTypeParameters]) 그보다 먼저 둔다.
+     */
+    private val nestedMemberTypes: Set<Int> by lazy {
+        if (isJava) emptySet() else {
+            val depths = nestingDepths(types.map { it.start } + types.map { it.bodyStart + 1 })
+            types.filter { type -> enclosingTypes(type.start).lastOrNull()?.let { depths[type.start] == depths[it.bodyStart + 1] } == true }
+                .mapTo(HashSet()) { it.start }
+        }
+    }
+
+    /** [nestedMemberTypes] 가운데 `inner`가 아닌 것이다([isStaticNested]). */
+    private val staticNestedTypes: Set<Int> by lazy {
+        nestedMemberTypes.filterTo(HashSet()) { start -> !INNER.containsMatchIn(modifiersBefore(start)) }
+    }
+
     /** 함수 선언이다. */
     val functions: List<RouteFunctionDecl> = if (isJava) collectJavaMethods() else collectKotlinFunctions()
 
@@ -203,15 +220,6 @@ internal class RouteSourceFile(
     fun enclosingTypes(offset: Int): List<RouteTypeDecl> =
         types.filter { it.bodyStart >= 0 && offset in it.bodyStart..it.bodyEnd }.sortedBy { it.start }
 
-    /** 감싸는 타입의 몸체 바로 아래에 선언한 Kotlin 타입의 시작 위치들이다. 함수·초기화 블록·초기식 안에 쓴 지역 타입은 아니다. */
-    private val nestedMemberTypes: Set<Int> by lazy {
-        if (isJava) emptySet() else {
-            val depths = nestingDepths(types.map { it.start } + types.map { it.bodyStart + 1 })
-            types.filter { type -> enclosingTypes(type.start).lastOrNull()?.let { depths[type.start] == depths[it.bodyStart + 1] } == true }
-                .mapTo(HashSet()) { it.start }
-        }
-    }
-
     /** Kotlin [type]이 감싸는 타입의 멤버로 선언한 중첩 타입인지 본다(`inner` 포함). 그 안에서는 바깥 타입의 주 생성자 매개변수가 보이지 않는다. */
     fun isNestedMember(type: RouteTypeDecl): Boolean = type.start in nestedMemberTypes
 
@@ -221,10 +229,6 @@ internal class RouteSourceFile(
      * 인스턴스를 붙잡으므로 아니다.
      */
     fun isStaticNested(type: RouteTypeDecl): Boolean = type.start in staticNestedTypes
-
-    private val staticNestedTypes: Set<Int> by lazy {
-        nestedMemberTypes.filterTo(HashSet()) { start -> !INNER.containsMatchIn(modifiersBefore(start)) }
-    }
 
     /** Kotlin [type]이 `object`(동반 객체 포함)인지 본다. 그 멤버는 안에 선언한 중첩 타입에서도 이름만으로 보인다. */
     fun isObject(type: RouteTypeDecl): Boolean = !isJava && (type.companion || masked.startsWith("object", type.start))
@@ -402,7 +406,7 @@ internal class RouteSourceFile(
      * 감싸는 타입 자신(`this`)은 [memberScopeTypes]가 따로 준다.
      */
     fun implicitReceivers(offset: Int): List<ImplicitReceiver> =
-        enclosingFunctions(offset).filter { it.isExtension }.map { ImplicitReceiver(it.receiverType, null, it.start) } +
+        enclosingFunctions(offset).filter { it.isExtension }.map { ImplicitReceiver(it.receiverType, null, it.start, it.receiverArguments) } +
             receiverLambdas.filter { offset in it.body }.map { ImplicitReceiver(null, it.expression, it.start) }
 
     /** [start]에 있는 선언 앞에 쓴 수식어들이다. 다음 줄에 쓴 선언의 수식어도 읽고, 사이의 어노테이션은 건너뛴다. */
@@ -1152,8 +1156,9 @@ internal class RouteSourceFile(
     /**
      * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름과 타입 인자 원문들이다(`<T> pkg.Site<T>?` → `pkg.Site`, `*`). 함수 타입, 자기 타입
      * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 타입 인자에 쓴 타입 매개변수는 그 자리가 받는
-     * 타입으로 바꾼다([withTypeParameterBounds]). 함수 자신의 것과, [start]를 감싸는 타입이 선언한 것이다 — `class Scope<R>` 안의
-     * `fun Map<String, R>.invoke`는 `Scope<() -> Int>`에서 `Map<String, () -> Int>`를 받는다.
+     * 타입으로 바꾼다([withTypeParameterBounds]). 함수 자신의 것과, [start]에서 보이는 감싸는 타입의 것이다([enclosingTypeParameters]) —
+     * `class Scope<R>` 안의 `fun Map<String, R>.invoke`는 `Scope<() -> Int>`에서 `Map<String, () -> Int>`를 받는다. 같은 이름이면 함수
+     * 자신의 것이 먼저다. 감싸는 타입의 것은 이름을 남겨([ENCLOSING_PARAMETER]) 부르는 자리가 그 타입에 준 타입 인자로 바꿔 읽게 한다.
      */
     private fun extensionReceiverType(text: String, start: Int): Pair<String, List<String>>? {
         var rest = text.trim()
@@ -1166,16 +1171,47 @@ internal class RouteSourceFile(
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
         val arguments = typeArgumentTexts(rest)
         if (arguments.isEmpty()) return name to arguments
-        // 감싸는 타입의 타입 매개변수는 그 타입의 인스턴스마다 다르다. 상한은 읽지 않는다. 같은 이름이면 함수 자신의 것이 먼저다.
-        val visible = enclosingTypes(start).flatMap(::typeParameterNames).associateWith { "" } + parameters
-        return name to arguments.map { withTypeParameterBounds(it, visible) }
+        val enclosing = enclosingTypeParameters(start)
+        return name to arguments.map { withTypeParameterBounds(it, enclosing + parameters, enclosing.keys - parameters.keys) }
     }
 
-    /** [type]의 머리에 선언한 타입 매개변수 이름들이다(`class Scope<in R, T : Any>` → `R`, `T`). */
-    private fun typeParameterNames(type: RouteTypeDecl): List<String> {
+    /**
+     * [offset]에서 보이는 감싸는 타입들의 타입 매개변수다(이름 → 상한 원문, 상한이 없으면 빈 문자열). 같은 이름이면 안쪽 타입의 것이다.
+     * 바깥 타입의 인스턴스 없이 있는 중첩 타입([isStaticNested]: `inner`가 아닌 중첩 클래스, 인터페이스, `object`, 동반 객체) 안에서는
+     * 바깥 타입의 타입 매개변수가 보이지 않는다 — `class Outer<R> { class Nested { … } }`의 `Nested`에서 `R`은 다른 선언이다. 타입
+     * 머리(상위 타입 목록)에서도 그 타입의 것이 보인다.
+     */
+    private fun enclosingTypeParameters(offset: Int): Map<String, String> {
+        val parameters = LinkedHashMap<String, String>()
+        for (type in memberScopeTypes(offset)) {
+            declaredTypeParameters(type).forEach { (name, bound) -> parameters.putIfAbsent(name, bound) }
+            if (isStaticNested(type)) break
+        }
+        return parameters
+    }
+
+    /** [type]의 머리에 선언한 타입 매개변수의 (이름, 상한 원문)들이다(`class Scope<in R, T : Any>` → `R`, `T`와 `Any`). */
+    private fun declaredTypeParameters(type: RouteTypeDecl): List<Pair<String, String>> {
         val open = skipWhitespace((TYPE_DECL.matchAt(masked, type.start) ?: return emptyList()).range.last + 1)
         val close = if (masked.getOrNull(open) == '<') angleEnd(masked, open) else -1
-        return if (close < 0) emptyList() else typeParameters(masked.substring(open, close + 1)).map { it.first }
+        return if (close < 0) emptyList() else typeParameters(masked.substring(open, close + 1))
+    }
+
+    /** [type]의 머리에 선언한 타입 매개변수 이름들이다(선언한 순서). */
+    fun typeParameterNames(type: RouteTypeDecl): List<String> = declaredTypeParameters(type).map { it.first }
+
+    /**
+     * [offset]에서 쓴 타입 인자 원문 [arguments]에서, 거기서 보이는 타입 매개변수(감싸는 함수 자신의 것과 [enclosingTypeParameters])를
+     * 무엇인지 모르는 `*`로 바꾼 표기들이다. 타입 매개변수는 같은 이름의 타입 선언보다 먼저다.
+     */
+    fun typeArgumentsAt(arguments: List<String>, offset: Int): List<String> {
+        if (isJava || arguments.isEmpty()) return arguments
+        val names = enclosingTypeParameters(offset).keys + enclosingFunctions(offset).flatMap { function ->
+            val open = skipWhitespace(function.start + "fun".length)
+            val close = if (masked.getOrNull(open) == '<') angleEnd(masked, open) else -1
+            if (close < 0) emptyList() else typeParameters(masked.substring(open, close + 1)).map { it.first }
+        }
+        return if (names.isEmpty()) arguments else arguments.map { withTypeParameterBounds(it, names.associateWith { "" }) }
     }
 
     /**
@@ -1185,21 +1221,28 @@ internal class RouteSourceFile(
      * - 함수 타입을 상한으로 둔 이름은 그 상한의 하위 타입만 받으므로 상한을 남긴다([UPPER_BOUND_ARGUMENT]): `<R : () -> Int>`의
      *   `List<R>` → `List<* : (() -> Int)>`, `R?` → `* : (() -> Int)?`. 상한 안의 이름도 같은 방법으로 바꾼다(`<R : () -> Int, T : () -> R>`의
      *   `T` → `* : (() -> * : (() -> Int))`).
-     * - 그 밖의 이름과, 자기 상한 안에 다시 나온 이름([expanding], `<R : () -> R>`)은 무엇이든 받는 `*`다.
+     * - 그 밖의 이름과, 자기 상한 안에 다시 나온 이름([expanding], `<R : () -> R>`)은 무엇이든 받는 `*`다. 상한을 [BOUND_DEPTH]번 넘게
+     *   이어 펼치거나 펼친 표기가 [BOUND_LENGTH]자를 넘어도 `*`다 — 앞의 이름을 여러 번 쓰는 상한이 이어지면
+     *   (`B : (A) -> A`, `C : (B) -> B`, …) 펼친 표기가 곱절씩 는다.
+     * - [named]의 이름(감싸는 타입의 타입 매개변수)은 `*` 뒤에 이름을 붙여 남긴다([ENCLOSING_PARAMETER]): `*R`, `*R : (() -> Int)`.
      * - 한정한 이름의 일부(`app.R`, `R.() -> Int`)와 함수 타입의 매개변수 이름(`(R: Int) -> String`)은 타입 매개변수로 보지 않는다.
      */
-    private fun withTypeParameterBounds(type: String, parameters: Map<String, String>, expanding: Set<String> = emptySet()): String =
-        IDENTIFIER.replace(type) { match ->
-            val name = match.value
-            val bound = parameters[name]
-            val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
-            val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
-            when {
-                bound == null || before == '.' || after == '.' || after == ':' -> name
-                name in expanding || !isFunctionType(bound) -> "*"
-                else -> "$UPPER_BOUND_ARGUMENT(${withTypeParameterBounds(bound, parameters, expanding + name)})"
-            }
-        }
+    private fun withTypeParameterBounds(
+        type: String,
+        parameters: Map<String, String>,
+        named: Set<String> = emptySet(),
+        expanding: Set<String> = emptySet(),
+    ): String = IDENTIFIER.replace(type) { match ->
+        val name = match.value
+        val bound = parameters[name]
+        val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
+        val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
+        if (bound == null || before == '.' || after == '.' || after == ':') return@replace name
+        val marker = if (name in named) "*$name" else "*"
+        val expanded = if (name in expanding || expanding.size >= BOUND_DEPTH || !isFunctionType(bound)) null
+        else withTypeParameterBounds(bound, parameters, named, expanding + name).takeIf { it.length <= BOUND_LENGTH }
+        if (expanded == null) marker else "$marker : ($expanded)"
+    }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
     private fun angleEnd(text: String, open: Int): Int {
@@ -1496,6 +1539,10 @@ internal class RouteSourceFile(
         )
         val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
         val INNER = Regex("\\binner\\b")
+
+        /** 타입 매개변수의 상한을 이어 펼치는 깊이와, 펼친 상한 표기의 길이 한도다([withTypeParameterBounds]). */
+        const val BOUND_DEPTH = 8
+        const val BOUND_LENGTH = 1024
         val IDENTIFIER = Regex("[A-Za-z_]\\w*")
 
         /** Kotlin `for`·`catch` 매개변수다. 앞에 어노테이션이 올 수 있다. 머리 괄호에서 묶고 이어지는 몸체에서 보인다([headBodyEnd]). */
@@ -1555,8 +1602,9 @@ internal data class RouteTypeDecl(
  * 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다.
  *
  * @property receiverType 확장 함수의 수신 타입 이름이다(제네릭 인자·`?` 제외). 이름으로 읽지 못한 수신 타입이면 null이다
- * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신과 감싸는 타입의 타입
- *   매개변수는 `*`이고, 함수 타입을 상한으로 둔 것은 [UPPER_BOUND_ARGUMENT]와 그 상한이다
+ * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신의 타입 매개변수는
+ *   `*`이고, 함수 타입을 상한으로 둔 것은 [UPPER_BOUND_ARGUMENT]와 그 상한이다. 감싸는 타입의 것은 `*` 뒤에 이름이 붙는다
+ *   ([ENCLOSING_PARAMETER])
  */
 internal data class RouteFunctionDecl(
     val name: String,
@@ -1574,6 +1622,13 @@ internal data class RouteFunctionDecl(
  * 수 있는 타입 표기가 아니어서 소스의 타입 인자와 겹치지 않는다. 그 자리는 상한과 같은 타입이 아니라 상한의 하위 타입을 받는다.
  */
 internal const val UPPER_BOUND_ARGUMENT = "* : "
+
+/**
+ * [RouteFunctionDecl.receiverArguments]에서 감싸는 타입의 타입 매개변수 자리에 붙는 표시다(`*R`, `*R?`, `*R : (() -> Int)`). 첫
+ * 묶음이 그 이름이다. 부르는 자리가 감싸는 타입에 준 타입 인자를 알면(`Scope<String>`) 그 타입으로 읽고, 모르면 이름을 뗀 표기(`*`,
+ * [UPPER_BOUND_ARGUMENT])로 읽는다. 소스에 쓸 수 있는 타입 표기가 아니다.
+ */
+internal val ENCLOSING_PARAMETER = Regex("\\*([A-Za-z_]\\w*)")
 
 /**
  * Kotlin 문자열 템플릿의 단순 이름 보간(`$name`, `` $`name` ``)이 [start]에서 시작하면 그 끝(다음 문자 위치)이다. 보간이 아니면
@@ -1603,8 +1658,9 @@ internal fun kotlinTemplateNameEnd(body: String, start: Int): Int {
  * @property typeName 확장 함수 머리에 쓴 수신 타입 이름이다. 람다 수신 객체이거나 읽지 못했으면 null이다
  * @property expression 수신 객체 람다의 수신 객체 식(가려진 원문)이다. 확장 함수면 null이다
  * @property start 타입 이름이나 식의 이름을 푸는 위치다
+ * @property arguments 확장 함수 머리의 수신 타입에 적은 타입 인자들이다([RouteFunctionDecl.receiverArguments])
  */
-internal class ImplicitReceiver(val typeName: String?, val expression: String?, val start: Int)
+internal class ImplicitReceiver(val typeName: String?, val expression: String?, val start: Int, val arguments: List<String> = emptyList())
 
 /**
  * 타입 표기에서 제네릭 인자와 `?`를 뗀 이름이다(`pkg.Site<T>?` → `pkg.Site`). 점으로 이은 식별자가 아니면(함수 타입 등) null이다.
