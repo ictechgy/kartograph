@@ -8,6 +8,129 @@
 
 ### Fixed
 
+- git을 부르는 모든 경로(`dead --since`, snapshot `revision` 자동 조사, `impact --git-base`, MCP `change_impact`)가 자식 git의 표준
+  입력을 null 장치에 묶고 물려받은 `GIT_*` 환경 변수를 지운다. 저장소 config의 `include.path=/dev/stdin` 한 줄로 명령이 끝나지
+  않았고, `GIT_DIR`을 정한 셸에서는 `--project`가 아닌 저장소를 조사했다. 설정 조회(30초·4 MiB), 변경 파일 조회(300초·64 MiB),
+  revision 조사(60초, 흘려 읽는 index 목록 256 MiB·status 64 MiB)에 기한과 출력 상한을 두고, 넘으면 자식을 강제 종료한 뒤 일부
+  결과 없이 실패한다. revision 조사는 그때 revision을 싣지 않는다. `GIT_CONFIG_GLOBAL`·
+  `GIT_CONFIG_COUNT`처럼 환경 변수로만 준 git 설정(예: `safe.directory`)은 이제 적용되지 않으므로 설정 파일에 둔다.
+- `snapshot merge`가 도달성에 달린 보존 근거(범위가 열린 private 인라인 상수, `--include-private-members`의 외부 진입 member)를
+  합친 그래프에서 다시 넓힌다. 진입점이 다른 모듈에 있으면 한 번에 캡처할 때 `retained`인 선언이 병합본에서는 `unreachable`로 나왔다.
+  외부 진입 member 근거는 구성원 것을 옮기지 않고 합친 그래프에서 다시 계산하므로, 같은 정점에 경로 표기만 다른 근거가 둘 남지 않는다.
+- `snapshot merge --include-paths`가 수동 `--source-root` 캡처의 project 기준 경로와 `routes`의 경로 기반 USR을 유지한다.
+  compiler witness가 없는 구성원은 capture가 지문을 남긴 소스 루트에서 소스를 읽는다. 정점의 파일은 그 class를 내놓은 구성원(같은
+  class가 여럿이면 앞선 구성원)의 소스 안에서만 찾으므로, 모듈마다 같은 package·같은 이름의 파일이 있어도 각자의 파일로 확정한다.
+  자동 캡처는 지금처럼 witness 소스만 읽고 수동 구성원의 `aggregate-member-unverified:`도 그대로다. 소스 입력이 없는 구성원은
+  `aggregate-member-sources-missing:`으로 알리고, 그 구성원의 정점에 다른 모듈의 파일을 붙이지 않는다.
+- `routes --role client`가 암시적 수신자의 속성을 먼 상수로 확정하지 않는다. `fun Site.load() { URL(API) }`, `with(site) { … }`,
+  `site.run { … }`에서 수신 타입이 그 이름의 속성을 주거나 타입을 모르면 dynamic이다. 이름의 대소문자로 가르지 않으며, 수신 타입과
+  그 상위 타입에 이름이 없다고 증명한 때만 import한 상수나 같은 파일의 최상위 상수를 고른다. 그래서 확정되던 일부 사실이 dynamic으로
+  바뀔 수 있다(HTTP 라이브러리 빌더와, 대문자 이름에 한해 Kotlin 기본 타입의 수신 객체는 그대로 확정한다). Java 수신 타입이 직접
+  선언한 인자 없는 인스턴스 메서드 `getRoot()`는 속성 `root`로, `isUrl()`은 속성 `isUrl`로 본다(`throws` 절에 타입 어노테이션이
+  있어도 같다). 그 타입의 메서드 몸체에 쓴 `site.getRoot()` 호출이나 중첩 타입의 getter는 그 타입의 속성이 아니다.
+- `http-wrappers` 호출 판정이 호출 위치에서 보이는 가장 가까운 선언 하나의 타입만 본다. 같은 파일의 다른 함수가 같은 이름의 변수를
+  래퍼 타입으로 선언했다는 이유로 `client.send(…)`를 래퍼 호출로 내지 않는다. 지역 이름·매개변수·지역 함수·감싸는 타입의 멤버
+  함수와 속성(주 생성자의 `val`·`var` 포함)·중첩 타입이 최상위 래퍼 이름, 생성자 이름, 동반 객체 한정자를 가리면 래퍼 호출이
+  아니다. 수신자의 타입 이름은 선언 위치에서 풀어, 거기서 더 가까운 같은 이름의 중첩 타입이면 래퍼 소유 타입으로 보지 않는다.
+  가림은 호출 위치에서 보이는 선언만 센다. 다른 람다의 매개변수나 이미 닫힌 블록의 지역 클래스는 그 밖의 래퍼 호출과 멤버 수신자
+  (`client.get(…)`)를 지우지 않는다. 속성은 선언한 타입의 것이고(중첩 타입의 주 생성자 `val`은 바깥 타입의 속성이 아니다), `inner`가
+  아닌 중첩 타입 안에서는 바깥 클래스의 인스턴스 속성과 멤버 함수를 세지 않는다. `val`·`var`가 없는 주 생성자 매개변수는 초기식과
+  초기화 블록(거기에 선언한 지역 함수 포함)에서만 보인다. 호출 이름은 그 호출을 받는 `invoke`가 있는 값만 가린다 — 타입(리터럴은
+  그 리터럴의 타입이고, `Int`에 들지 않는 정수 리터럴은 `Long`이다)과 상위 타입에 `operator fun invoke` 선언이 없고, 호출 위치에서
+  래퍼보다 먼저 보이면서 그 타입을 받는 확장 `invoke`도 없는 속성·매개변수는 같은 이름의 함수·생성자 호출을 가리지 않는다. 확장
+  `invoke`의 수신 타입은 타입 관계로 맞춘다: import 별칭을 풀고, `List`의 확장 함수는 `MutableList` 값을 받으며, `Any`가 아닌
+  `Number`·`Collection`의 확장 함수는 `String` 값을 받지 않는다. 배열은 `Serializable`·`Cloneable`의 확장 함수가 받는다. 양쪽에
+  적은 타입 인자가 맞지 않으면 받지 않는다 — `List<String>`의 확장 함수는 `MutableList<Int>` 값을 받지 않고, `List<*>`와
+  `List<Any>`의 확장 함수는 받는다. 타입 표기를 여러 줄로 쓰거나 끝 쉼표를 붙이거나 속성 이름과 `:` 사이, `:` 뒤에서
+  줄을 바꿔도 같다. 타입 매개변수가 불변인 자리(`MutableList`의 원소, `Map`의 키)는 안쪽 타입 인자까지 같은 타입만 받는다 —
+  `MutableList<List<Number>>`의 확장 함수는 `MutableList<List<Int>>` 값을 받지 않고, `MutableList<Comparable<Number>>`의 확장 함수는
+  `MutableList<Comparable<Int>>` 값을 받지 않는다. 타입 표기를 묶은 괄호(`List<(Int)>`, `(List<Int>)?`)는 값의 타입과 확장 함수의 수신
+  타입(`fun (String).invoke(…)`, `fun List<(String)>.invoke(…)`) 어느 쪽에서든 벗기고 읽고, 묶은 타입의 타입 인자가 함수
+  타입이어도(`(Map<Int, () -> String>)`) 같다 — 매개변수든 속성이든, 수신 타입의 타입 인자든
+  (`fun Map<String, () -> String>.invoke(…)`, 그 안의 탭과 줄바꿈 포함) 같다. 타입 인자인 함수 타입도 견준다 —
+  `Map<String, () -> String>`의 확장 함수는 `Map<String, String>` 값이나 매개변수 수, 반환 타입이 다른 함수의 맵을 받지 않고,
+  반환 타입이 더 좁은 함수의 맵은 받는다. 수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 매개변수와 반환 타입을 견주지 않지만
+  함수 타입이라는 것은 안다 — 제네릭 수신 타입을 쓴 `List<String>.() -> Int`도 `List`가 아니라 함수 타입이라, 어느 쪽에 있든
+  `Map<String, String>`과는 맞지 않고 `Map<String, (List<String>) -> Int>`와는 맞는다. 프로젝트 타입의 맵(`Map<String, Ticket>`)의
+  확장 함수도 함수의 맵을 받지 않는다. 함수 타입을 상한으로 둔
+  타입 매개변수가 있는 확장 함수(`fun <T : () -> String> Map<String, T>.invoke(…)`)도 읽고, 그 자리는 상한의 하위 타입만
+  받는다(`Map<String, String>`이나 `Map<String, () -> Int>` 값은 받지 않고 `Map<String, () -> Nothing>` 값은 받는다). 수신 타입과
+  상한에 쓴 함수 자신의 타입 매개변수(`fun <R, T : () -> R> Map<String, T>.invoke(…)`의 `R`)는 같은 이름의 프로젝트 타입이 있어도
+  타입 매개변수다. 감싸는 타입의 타입 매개변수(`class Scope<R>` 안의 `fun Map<String, R>.invoke(…)`)도 같다 — 함수 타입 상한
+  (`class Scope<R : () -> Int>`)은 지키고, 부르는 자리가 그 타입에 준 타입 인자를 직접 적었으면(`fun Scope<String>.use(…)`,
+  `class Sub : Scope<String>()`, `scope: Scope<String>`인 `with(scope)`) 그 타입으로 견주며, 그 밖에는 받는다고 본다. 바깥 타입의
+  타입 매개변수는 `inner` 클래스에서만 보인다 — 일반 중첩 클래스, 동반 객체, `object`, 중첩 인터페이스 안의 같은 이름은 타입
+  선언이다. 안쪽에 쓴 타입 매개변수도 함수 타입 상한을 지킨다(`fun <R : () -> Int> Map<String, List<R>>.invoke(…)`는
+  `Map<String, List<String>>` 값을 받지 않는다). 앞의 타입 매개변수를 여러 번 쓰는 상한이 길게 이어져도(`B : (A) -> A`,
+  `C : (B) -> B`, …) 바깥 상한이 함수이고 매개변수가 몇 개이며 반환 타입도 함수라는 것은 남기고, 한도를 넘는 안쪽 상한만 견주지
+  않는다. 한 가지가 길어 한도를 넘어도 짧은 가지와 반환 타입의 상한은 그대로 견준다(`F : (Triple<…>) -> A`의 `A`) — 반환 타입의
+  상한이 고르게 나눈 몫보다 조금 길어도 그것이 함수이고 매개변수가 몇 개인지는 먼저 남긴다. 남은 길이는 더 펼칠 상한이 있는
+  이름만 나눠 쓰므로, 다 펼쳐도 한도 안인 상한(`R : () -> A`, `A : () -> Int`를 돌려주는 924자짜리 `F`)은 하나도 버리지 않는다. 상한에 쓴
+  이름은 그 상한을 적은 선언에서 읽는다 — `class Scope<T : () -> Int, R : () -> T>` 안의 함수가 `T`를 다시 선언해도 `R`은
+  `() -> Int`를 돌려주는 함수다. 값의 타입에 쓴 타입 매개변수도 같은 이름의 import 별칭이나 타입 선언보다 먼저다
+  (`import kotlin.Int as T`가 있어도 `fun <T : () -> String> use(call: Map<String, T>)`의 `T`는 타입 매개변수다). 함수 타입을 상한으로
+  둔 것은 그 상한의 상위 타입에만 들고 불변인 자리에서는 다른 타입과 같지 않다고 읽으며, 상한이 없거나 함수 타입이 아니거나
+  `where` 절로 적은 것은 견주지 않고 받는다고 본다. 함수 타입의 매개변수나 `in` 프로젝션처럼 거꾸로 견주는 자리에서는 그 타입
+  매개변수에 다른 타입이 들지 못한다(`Map<String, (String) -> String>`의 확장 함수는 `Map<String, (T) -> String>` 값을 받지 않는다).
+  `where`는 매개변수 목록 뒤에 온 제약절일 때만 그렇게 읽고, 함수나 매개변수의 이름인 `where`는 상한을 가리지 않는다. 값의 타입이
+  타입 매개변수 자체면(`call: T`) 상한인 함수 타입이 호출의 인자를 받을 때만 가린다 — `T : () -> String`의 `call("/path")`는 함수
+  타입의 값을 받는 확장 `invoke`가 보이지 않으면 래퍼 호출이다. 그 상한에 쓴 이름은 상한을 적은 선언의 머리에서 읽어,
+  `class Scope<T : (String) -> Int> { class String }`의 `String`은 몸체의 중첩 타입이 아니다. 함수 상한인 타입 매개변수를 수신
+  타입으로 쓴 확장 `invoke`(`class Scope<T : () -> String> { operator fun T.invoke(…) }`)는 같은 이름의 import 별칭이나 타입 선언이
+  있어도 그 타입 매개변수의 값을 받는다. 다른 선언의 타입 매개변수(`fun <U : () -> String> use(call: U)`, 안쪽에서 다시 선언한 `T`)의
+  값은 받지 않는다 — 그 타입의 인스턴스가 다른 타입 인자로 보일 수 있는 자리(하위 타입의 몸체, 그 타입의 수신 객체, 람다·익명
+  함수·제어문 블록 안)에서는 전처럼 받는다고 본다. 호출 자리에서 값이 다른 타입으로 좁혀졌으면 그 타입의 `invoke`도 본다 —
+  `if (call !is Child) return` 뒤, `if (call === other)` 안, `require(call is Child)`나 `call as Child` 뒤의 `call(…)`은 `Child`나
+  `other`의 타입의 `invoke`가 받으면 연산자 호출이다. 좁혀지지 않은 자리(조건의 반대쪽 가지, `==`로 견준 가지, 끝까지 가는 가지를
+  지난 뒤, 닫힌 람다·`for`·`else` 없는 `if` 블록의 뒤)는 전처럼 선언한 타입으로만 본다. 타입 이름은 같은 패키지의 `typealias`가
+  암시적으로 import한 `kotlin.*`의 같은 이름보다 먼저다 — `typealias Number = String`이 있는 패키지의 `Holder<Number>`는
+  `Holder<String>`이다. `invoke`의 매개변수 타입이 그 함수나 감싸는 타입의 타입 매개변수면
+  (`fun <P : Comparable<P>> (() -> String).invoke(path: P)`) 같은 이름의 `class P`로 읽지 않는다. 그 타입 매개변수는 상한이 함수
+  타입이거나(`P : () -> Int`), 부르는 값의 타입 인자가 정한 타입이 리터럴을 받지 못할 때만 리터럴 인자를 거절한다 — `Holder<Int>`의
+  `invoke(path: P)`와 `MutableList<Int>`를 부르는 `fun <P> MutableList<P>.invoke(path: P)`는 문자열을 받지 않는다. 확장 함수의 타입
+  매개변수는 수신 타입의 불변인 자리에 그대로 적었을 때만 그렇게 정해진다(`List<P>`와 `List<Int>`의 `P`는 `Any`일 수 있다). 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
+  `MutableList<in () -> Int>`의 확장 함수는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 불변인 자리의
+  안쪽에서는 프로젝션도 같아야 한다(`MutableList<MutableList<in () -> Int>>`의 확장 함수는 `MutableList<MutableList<Any>>`
+  값을 받지 않는다). 다만 타입 매개변수를 선언한 변성 그대로 다시 쓴 프로젝션은 없는 것과 같은 타입이다 —
+  `MutableList<List<out () -> Int>>`와 `MutableList<List<() -> Int>>`는 서로 받고(`Set`, `Collection`, `Iterable`, `Sequence`, `Pair`,
+  `Triple`, `Map`의 값, `Comparable`의 `in`도 같다), `MutableList<MutableList<out () -> Int>>`와 `MutableList<MutableList<() -> Int>>`,
+  `List<out () -> Int>`와 `List<() -> Number>`는 불변인 자리의 안쪽에서 서로 받지 않는다. 이 비교는 Kotlin 표준 타입의 타입 인자가
+  표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
+  (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
+  자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
+  바깥 인스턴스나 다른 타입의 `private` 멤버는 아니다. 동반 객체의 `private` 멤버는 그 클래스의 몸체(중첩 클래스 포함)에서 보인다.
+  Kotlin의 후보 순서도 따른다 — 이름을 적어 import한 래퍼는 import한 확장
+  `invoke`나 같은 패키지의 확장 `invoke`에 가려지지 않고, `*`로 import한 래퍼는 가려진다. 인자 수나 리터럴 인자의 타입이 맞지
+  않는 `invoke`(`operator fun String.invoke()`와 `call("/path")`), 다른 파일의 `private` 확장 함수, import하지 않은 패키지의 확장
+  함수, 메서드 몸체의 `fn.invoke()` 호출은 값을 부를 수 있게 하지 않는다. 인자 수를 셀 때 타입 인자의 쉼표
+  (`mapOf<String, Int>(…)`, `options: Map<String, Int>`)는 인자를 가르지 않는다. 함수 호출과 견주는 `a < min(), b > 2`는 타입 인자가
+  아니라 인자 둘이고, 곱셈(`a < (b * scale), b > 2`)이나 멤버 호출 `out`(`a < scale.out(), b > 2`), 중위 호출(`a < scale out b, b > 2`,
+  `a < scale shl b, b > 2`)이 있어도 같다. 한정한 타입 어노테이션 이름은 점 양쪽에 공백이나 주석을 두어도(`@app. Tag Int`)
+  어노테이션이고, 이름에 붙여 쓴 `@`는 라벨이라(`a < this@Bounds .min(), b > 2`) 어노테이션이 아니다. 어노테이션 이름에 붙여 쓴
+  `@`는 다음 어노테이션이다(`emptyMap<String, @Tag@Label Int>()`). 타입 하나를 묶은
+  괄호(`mapOf<String, (Int)>(…)`)와 한 자리를 혼자 차지한 별표(`Map<String, *>`)는 타입 인자다. 색인에 없는 타입은 Kotlin 표준 타입만 부를 수 없다고
+  본다. 래퍼와 같은 패키지의 함수 안에 쓴 같은 이름의 지역 타입은 래퍼 타입이 아니다. 별표 타입 인자를 가진 수신 타입의 확장
+  함수(`fun Comparable<*>.name()`)도 함수로 읽는다.
+- ASCII 밖 이름의 문자열 보간(`"…/items/$식별자"`) 하나로 `routes --role client` 전체가 종료 코드 2로 끝나던 문제를 고친다. 보간
+  이름의 시작과 끝을 같은 Kotlin 식별자 규칙으로 읽고, 풀지 못하는 이름은 동적 값 하나로 둔다.
+- 호출의 닫는 괄호와 인자 경계를 문자열을 가린 뷰에서 센다. 보간 안의 따옴표·괄호(`"/users/${id.replace(")", "")}"`,
+  `"${map["a,b"]}"`), 다중 매개변수 람다, Java 배열 초기화식, 기본값 람다가 있는 매개변수 목록에서 인자가 갈려 경로·method가
+  밀리거나 호출이 빠졌다.
+- Java 메서드 머리의 `public @NonNull Response intercept(…)`, `@dagger.Provides Retrofit provide()`, `<T> T create(Class<T> c)`를
+  읽는다. Java OkHttp 인터셉터를 함수로 읽지 못해 URL 재작성과 client의 결합을 증명하지 못했다.
+- provider 안에 쓴 `object : Interceptor`·지역 함수·지역 클래스·익명 함수·Java 람다 블록의 `return`을 provider의 반환 값으로 읽지
+  않는다. Retrofit 서비스의 모든 엔드포인트에 base를 모르는 변종과 `unresolved-base-url:`이 붙던 문제다. 식 본문 지역 함수
+  (`fun prefix() = "request"`)는 자기 문장에서 끝나므로 그 뒤 바깥 함수의 `return`은 그대로 반환 값이고(식이 후위 `!!`·`++`, 타입
+  인자를 닫는 `>`, nullable 표기 `?`로 끝나도 같다. 타입 인자는 여러 줄에 걸치거나 이름과 `<` 사이에 공백이 있거나 함수 타입을
+  품어도 읽고, 그 함수 타입의 매개변수에 이름이 있어도(`List<(id: Int) -> String>`), 타입 어노테이션에 인자가 있어도
+  (`List<@Tag(1) String>`, 이름 뒤에 공백이나 주석을 둔 `@Tag (1)`, 한정한 이름의 점 뒤에 공백을 둔 `@app. Tag`, 붙여 쓴 `@Tag@Label` 포함), 타입 하나를 괄호로 묶어도(`List<(String)>`) 읽는다), 한글 같은 ASCII 밖 이름의
+  함수(`fun 임시(): Retrofit { … }`)도 함수로 읽는다.
+- `query`·`snapshot`의 `--baseline`을 `dead`와 같은 64 MiB 상한으로 읽고, 초과를 `baseline file exceeds the 64 MiB limit`로 알린다.
+  저장 snapshot을 읽다 힙이 모자라면 스택 트레이스 대신 `JAVA_OPTS=-Xmx…`를 올리라는 문구를 낸다. `query`·`mcp`뿐 아니라 `reach`·
+  `impact`·`verify-snapshot`·`snapshot merge`도 같은 안내를 낸다. 링크를 따라가지 않는 읽기는 종류·크기 확인도 링크를
+  따라가지 않는다.
+- 고정 입력 index-cost 진단의 baseline을 #239 병합 commit 93716ea로 옮기고, 그 PR의 한계 문구만 허용하던 임시 규칙
+  (`accepted_limitation_delta`)을 지웠다. CLI 출력은 다시 두 arm의 완전 동일 비교다.
 - `routes --role client`가 다른 파일에 선언한 문자열 상수(`@GET(UrlConstants.USERS)`)를 스캔한 소스에서 푼다. 전에는 같은 파일의
   상수만 봐서 이런 주소가 모두 dynamic이었고, `--graph-file`을 줘도 client에서는 `symbol.usr`만 붙었다. 상수는 언어의 이름 해석
   순서로 고른다: 감싸는 타입과 동반 객체(이름 붙은 동반 객체와 물려받은 상수 포함), 명시 import(별칭 포함), 같은 파일, 같은 패키지, `*` import.

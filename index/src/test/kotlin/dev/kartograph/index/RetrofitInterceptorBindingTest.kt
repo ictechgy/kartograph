@@ -290,6 +290,87 @@ class RetrofitInterceptorBindingTest {
     }
 
     @Test
+    fun `a java interceptor whose intercept carries annotations after its modifiers still drops the base it rewrites`() {
+        services(rewriter = false)
+        write(
+            "src/main/java/dev/example/net/JavaHostInterceptor.java",
+            """
+            package dev.example.net;
+
+            import androidx.annotation.NonNull;
+            import java.io.IOException;
+            import okhttp3.Interceptor;
+            import okhttp3.Response;
+
+            public final class JavaHostInterceptor implements Interceptor {
+                @Override
+                public @NonNull Response intercept(@NonNull Chain chain) throws IOException {
+                    return chain.proceed(chain.request().newBuilder().url("https://other.example.com/").build());
+                }
+            }
+            """,
+        )
+        write(
+            "src/main/java/dev/example/net/JavaModule.java",
+            """
+            package dev.example.net;
+
+            import dev.example.api.EdgeApi;
+            import dev.example.api.PlainApi;
+            import okhttp3.OkHttpClient;
+            import retrofit2.Retrofit;
+
+            public final class JavaModule {
+                public static EdgeApi edge() {
+                    OkHttpClient client = new OkHttpClient.Builder().addInterceptor(new JavaHostInterceptor()).build();
+                    return new Retrofit.Builder().baseUrl("https://api.example.com/").client(client).build().create(EdgeApi.class);
+                }
+
+                public static PlainApi plain() {
+                    return new Retrofit.Builder().baseUrl("https://api.example.com/").client(new OkHttpClient()).build().create(PlainApi.class);
+                }
+            }
+            """,
+        )
+        val document = scan()
+        assertEquals(listOf("base - /items/{} kt:dev.example.net.JavaModule.edge"), document.of("item").map { it.summary() })
+        assertEquals(listOf("root api.example.com /status kt:dev.example.net.JavaModule.plain"), document.of("status").map { it.summary() })
+        // 인터셉터를 읽지 못하면 결합을 증명하지 못해 모든 base를 버린다. 읽으면 그 client를 쓰는 인스턴스의 base만 버린다.
+        assertTrue(document.rewriteLimitations().isNotEmpty(), document.limitations.toString())
+        assertFalse(document.globalFallback(), document.limitations.toString())
+    }
+
+    @Test
+    fun `java methods are read with annotations and modifiers in any order and with their own type parameters`() {
+        val file = RouteSourceFile(
+            "Shapes.java", isJava = true, isTest = false,
+            source = """
+            package dev.example.net;
+
+            class Shapes {
+                public @NonNull Response intercept(@NonNull Chain chain) throws IOException { return chain.proceed(chain.request()); }
+                @dagger.Provides Retrofit provide() { return new Retrofit.Builder().build(); }
+                @org.springframework.context.annotation.Bean(name = {"a", "b"}) static final RestClient client() { return RestClient.create(); }
+                <T> T createService(Class<T> service) { return retrofit.create(service); }
+                protected static <K, V extends Comparable<V>> @Nullable Map<K, V> sorted(Map<K, V> input) { return input; }
+                @Override
+                public final @NonNull List<@NonNull String> names() { return List.of(); }
+                private static String plain(String value) throws java.io.IOException, IllegalStateException { return value; }
+                @Named(value = ("v")) String value(String first) { return first; }
+                void caller() { if (ready()) { provide(); } else { synchronized (this) { plain("x"); } } }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf("intercept", "provide", "client", "createService", "sorted", "names", "plain", "value", "caller"),
+            file.functions.map { it.name },
+        )
+        assertEquals(listOf("chain"), file.functions.first { it.name == "intercept" }.parameters.map { it.name })
+        assertEquals(listOf("service"), file.functions.first { it.name == "createService" }.parameters.map { it.name })
+        assertEquals(listOf("first"), file.functions.first { it.name == "value" }.parameters.map { it.name })
+    }
+
+    @Test
     fun `authenticators, event listeners and custom call factories count as rewrites unless proven otherwise`() {
         services(rewriter = false)
         write(

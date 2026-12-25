@@ -3,6 +3,7 @@ package dev.kartograph.cli
 import dev.kartograph.core.BuildWitness
 import dev.kartograph.core.InputFingerprint
 import dev.kartograph.core.RetentionEvidence
+import dev.kartograph.core.RetentionReason
 import dev.kartograph.core.SnapshotProvenance
 import dev.kartograph.export.QuerySnapshot
 import java.nio.file.Path
@@ -70,6 +71,17 @@ internal object SnapshotAggregation {
             else evidence.copy(location = location.copy(path = member.rebase(location.path)))
         }
     }.distinct()
+
+    /**
+     * 합친 그래프에서 도달성 근거를 다시 넓힐 때([dev.kartograph.analysis.DefaultRetention.expandReached]) 시작점이 되는 구성원 근거다.
+     *
+     * private 보고의 외부 진입 member 근거([RetentionReason.EXTERNAL_MEMBER_ENTRY])는 그래프와 다른 근거에서만 나오고 위치는 그 정점의
+     * 위치다. 구성원 것을 남긴 채 다시 넓히면, 구성원 경로를 붙인 위치(`app/Main.java`)와 합친 그래프의 위치(`Main.java`)가 달라 같은
+     * 정점에 근거가 둘 생긴다. 그래서 이 근거만 빼고 합친 그래프에서 다시 계산하게 한다. 구성원 그래프의 정점과 간선은 합친 그래프에도
+     * 있으므로 구성원에서 나온 근거는 다시 나온다. keep rule처럼 파일에서 온 근거는 위치가 달라도 서로 다른 근거라 그대로 둔다.
+     */
+    fun reachabilitySeeds(members: List<AggregateMember>): List<RetentionEvidence> =
+        retention(members).filterNot { it.reason == RetentionReason.EXTERNAL_MEMBER_ENTRY }
 
     /** 원본 교차 언어 project/path는 rebase하지 않으며 모든 노드가 사라져도 문서 문맥을 남긴다. */
     fun externalRetentionContexts(members: List<AggregateMember>): List<dev.kartograph.export.ExternalRetentionDocumentContext> =

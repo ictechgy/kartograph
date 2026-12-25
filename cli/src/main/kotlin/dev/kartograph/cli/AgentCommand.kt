@@ -273,7 +273,7 @@ internal object AgentCommand {
                 val evidence = DefaultRetention.find(graph, inputEvidence, keepRules, hierarchy,
                     includePrivateMembers = options.values("--include-private-members").isNotEmpty(), lenientKeepRules = keepMode == "lenient")
                 val baseline = options.single("--baseline")?.let { path ->
-                    BaselineCodec.parse(Files.readString(resolveProjectPath(project, path)))
+                    BaselineCodec.parse(SnapshotFiles.readBounded(resolveProjectPath(project, path), "baseline"))
                 }.orEmpty()
                 val suppressed = graph.nodes.values
                     .filter { node -> Finding(node.id, node.location).fingerprint in baseline }
@@ -358,6 +358,9 @@ internal object AgentCommand {
             ExitStatus.FAILURE.code
         } catch (inputError: ExternalRetentionInputException) {
             error.println("error: ${inputError.message}")
+            ExitStatus.FAILURE.code
+        } catch (limitError: AdoptionFileLimitException) {
+            error.println("error: ${limitError.message}")
             ExitStatus.FAILURE.code
         } catch (_: Exception) {
             error.println("error: unable to query compiled declarations; check the inputs")

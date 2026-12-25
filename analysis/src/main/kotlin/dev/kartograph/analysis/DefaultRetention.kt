@@ -37,7 +37,25 @@ public object DefaultRetention {
             addAll(JvmEntryPoint.find(graph))
             addAll(InlineConstantRetention.find(graph))
         }
-        var retained = RuntimeRetentionExpansion.expand(graph, ExternalBridgeRetention.expand(graph, evidence))
+        return expandReached(graph, RuntimeRetentionExpansion.expand(graph, ExternalBridgeRetention.expand(graph, evidence)), includePrivateMembers)
+    }
+
+    /**
+     * 이미 정해진 보존 근거에서 도달성에 달린 근거를 더 생기지 않을 때까지 넓힌다. 더할 것이 없으면 [evidence]를 그대로 반환한다.
+     *
+     * 범위가 정해진 인라인 상수([InlineConstantRetention])와 private 보고의 외부 진입 member([PrivateMemberRetention])는 어떤
+     * class가 도달했는지에 따라 달라진다. 그래서 근거를 계산한 그래프와 다른 그래프(모듈별 capture를 합쳐 다시 인덱싱한 그래프)에서
+     * 그대로 쓰면, 새로 생긴 모듈 간 간선으로 도달한 class의 상수 owner가 빠진다. 그런 호출자가 합친 그래프에서 다시 부른다.
+     *
+     * @param evidence 시작점이 되는 보존 근거. keep rule·manifest 같은 입력 근거는 다시 평가하지 않는다
+     * @param includePrivateMembers private member 보고를 켠 capture인지. 켰을 때만 외부 진입 member를 넓힌다
+     */
+    public fun expandReached(
+        graph: CodeGraph,
+        evidence: List<RetentionEvidence>,
+        includePrivateMembers: Boolean,
+    ): List<RetentionEvidence> {
+        var retained = evidence
         while (true) {
             if (includePrivateMembers) retained = PrivateMemberRetention.expand(graph, retained)
             // 도달한 class에 달린 상수 근거라 다른 근거가 모두 정해진 뒤 판단한다. 새 owner가 생기면 외부 진입 member도 다시 넓힌다.

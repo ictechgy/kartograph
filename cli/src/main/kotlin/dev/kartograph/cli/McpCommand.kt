@@ -34,19 +34,22 @@ internal object McpCommand {
             ExternalInputBindingsCodec.render(explicit.mapValues { it.value.toString() })
             val external = (local + explicit).mapValues { it.value.toAbsolutePath().normalize() }
             val identities = linkedMapOf<String, Any?>()
-            fun load(role: String, path: String): dev.kartograph.export.QuerySnapshot {
+            fun load(role: String, path: String): dev.kartograph.export.QuerySnapshot = SnapshotFiles.heapBounded {
                 val text = SnapshotFiles.readText(path, snapshotLimit.maximumBytes)
                 val snapshot = QuerySnapshotCodec.parse(text, snapshotLimit.maximumBytes)
                 val hash = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
                 identities[role] = mapOf("sha256" to hash, "format" to QuerySnapshotCodec.FORMAT,
                     "toolVersion" to snapshot.toolVersion, "scope" to snapshot.scope, "revision" to snapshot.revision)
-                return snapshot
+                snapshot
             }
             val current = load("current", options.getValue("--graph-file").single())
             val base = options["--base-graph"]?.single()?.let { load("base", it) }
             SavedSnapshotOperations.compatible(current, base)
             McpServer(McpTools(current, base, identities.toMap(), project, options["--scope"]?.single(), external, baseProject, baseExternal)::call)
                 .run(input, output, error)
+        } catch (heap: SnapshotReadException.InsufficientHeap) {
+            error.println("error: MCP startup failed: ${heap.message}")
+            2
         } catch (_: Exception) {
             error.println("error: MCP startup failed; check fixed UTF-8 snapshots (${snapshotLimit.maximumMiB} MiB), compatible base scope/version, project and local bindings (1 MiB)")
             2

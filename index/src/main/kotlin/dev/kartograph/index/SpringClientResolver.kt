@@ -113,7 +113,7 @@ internal class SpringClientResolver(
 
     /** 사슬 단위 하나를 인스턴스 상태에 적용한다. 클라이언트·빌더 API가 아니면 null이다. */
     private fun apply(file: RouteSourceFile, state: SpringClientInstance, segment: ChainSegment, ref: String?, budget: Budget): SpringClientInstance? {
-        val argument = segment.arguments?.let { callArguments(file.code, it.first, it.last) }?.singleOrNull()
+        val argument = segment.arguments?.let { callArguments(file, it.first, it.last) }?.singleOrNull()
         val offset = (segment.arguments?.first ?: segment.start) + 1
         return when {
             segment.name == "build" && state.builder -> state.copy(builder = false, bases = state.rootUri ?: state.bases, rootUri = null)
@@ -135,7 +135,7 @@ internal class SpringClientResolver(
         val qualifier = segments.dropLast(1).joinToString(".") { it.name }
         if (last.lambda != null) return null
         if (last.arguments == null) return reference(file, qualifier, last.name, segments.first().start, ref, budget)
-        val arguments = callArguments(file.code, last.arguments.first, last.arguments.last)
+        val arguments = callArguments(file, last.arguments.first, last.arguments.last)
         construction(file, qualifier, last.name, arguments, last.arguments.first + 1, ref, budget)?.let { return it }
         val (owner, function) = declarations.findFunction(file, qualifier, last.name, last.start) ?: return null
         return functionBody(owner, function, scopes.functionId(owner, function), budget)
@@ -229,7 +229,7 @@ internal class SpringClientResolver(
         val sources = mutableListOf<IntRange>()
         property.initializer?.takeUnless { scopes.isNullLiteral(file, it) }?.let(sources::add)
         property.lazyBody?.let { scopes.lastStatement(file, it) }?.let(sources::add)
-        property.getterBody?.let { body -> sources += if (RETURN.containsMatchIn(file.masked.substring(body))) scopes.returnRanges(file, body) else listOf(body) }
+        property.getterBody?.let { body -> sources += if (scopes.hasReturn(file, body)) scopes.returnRanges(file, body) else listOf(body) }
         if (property.mutable || sources.isEmpty() && property.lazyBody == null && property.getterBody == null) sources += scopes.assignments(file, property)
         val declaredKind = property.typeName?.let { typeKind(file, rawPropertyType(file, property) ?: it) }
         if (sources.isEmpty()) {
@@ -310,7 +310,7 @@ internal class SpringClientResolver(
             val type = Regex("([A-Za-z_][\\w.]*)(?:<[^;=(){}]*>)?\\s+[A-Za-z_]\\w*\\s*$").find(header)?.groupValues?.get(1) ?: return null
             return typeKind(file, type)
         }
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return null
         val header = file.masked.substring(close + 1, function.bodyStart.coerceAtLeast(close + 1))
         Regex("^\\s*:\\s*([A-Za-z_][\\w.]*)").find(header)?.let { return typeKind(file, it.groupValues[1]) }
         // 반환 타입을 생략한 식 몸체(`@Bean fun x() = RestTemplateBuilder()….build()`)는 식을 풀어 종류를 정한다.
@@ -475,7 +475,6 @@ internal class SpringClientResolver(
         val PRIMARY = Regex("@(?:org\\.springframework\\.context\\.annotation\\.)?Primary\\b")
         val INJECTED = Regex("@(?:[\\w.]+\\.)?(?:Autowired|Inject|Resource)\\b")
         val CUSTOMIZER = Regex("\\b(?:RestClientCustomizer|WebClientCustomizer|RestTemplateCustomizer)\\b")
-        val RETURN = Regex("\\breturn\\b(?!@)")
         val REFERENCE = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")
         val WHITESPACE = Regex("\\s+")
         val URI_WRAPPER = Regex("(?:new\\s+)?(?:java\\s*\\.\\s*net\\s*\\.\\s*)?URI\\s*(?:\\.\\s*create\\s*)?(\\().*", RegexOption.DOT_MATCHES_ALL)

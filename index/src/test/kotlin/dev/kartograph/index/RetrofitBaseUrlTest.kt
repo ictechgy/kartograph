@@ -47,6 +47,490 @@ class RetrofitBaseUrlTest {
     """
 
     @Test
+    fun `returns of nested declarations inside a provider are not the provider's value`() {
+        listOf("ObjectApi", "LocalApi", "ClassApi", "AnonymousApi", "GetterApi", "InlineApi", "JavaApi").forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/NetworkModule.kt",
+            """
+            package dev.example.di
+
+            import dagger.Module
+            import dagger.Provides
+            import dev.example.api.*
+            import okhttp3.Interceptor
+            import okhttp3.OkHttpClient
+            import okhttp3.Response
+            import retrofit2.Retrofit
+
+            @Module
+            class NetworkModule {
+                @Provides
+                fun provideRetrofit(): Retrofit {
+                    val authInterceptor = object : Interceptor {
+                        override fun intercept(chain: Interceptor.Chain): Response {
+                            return chain.proceed(chain.request())
+                        }
+                    }
+                    return Retrofit.Builder().baseUrl("https://object.example.com/").client(OkHttpClient.Builder().addInterceptor(authInterceptor).build()).build()
+                }
+
+                @Provides fun objectApi(retrofit: Retrofit): ObjectApi = retrofit.create(ObjectApi::class.java)
+            }
+
+            fun localFunction(): Retrofit {
+                fun fallback(): Retrofit { return make() }
+                return Retrofit.Builder().baseUrl("https://local.example.com/").build()
+            }
+            fun localApi(): LocalApi = localFunction().create(LocalApi::class.java)
+
+            fun localClass(): Retrofit {
+                class Holder { fun other(): Retrofit { return make() }; val lazyOne: Retrofit get() { return make() } }
+                return Retrofit.Builder().baseUrl("https://class.example.com/").build()
+            }
+            fun classApi(): ClassApi = localClass().create(ClassApi::class.java)
+
+            fun anonymousFunction(): Retrofit {
+                val other = fun(): Retrofit { return make() }
+                return Retrofit.Builder().baseUrl("https://anonymous.example.com/").build()
+            }
+            fun anonymousApi(): AnonymousApi = anonymousFunction().create(AnonymousApi::class.java)
+
+            class Getters {
+                val retrofit: Retrofit
+                    get() = Retrofit.Builder().baseUrl("https://getter.example.com/").client(
+                        OkHttpClient.Builder().addInterceptor(object : Interceptor {
+                            override fun intercept(chain: Interceptor.Chain): Response { return chain.proceed(chain.request()) }
+                        }).build(),
+                    ).build()
+                fun getterApi(): GetterApi = retrofit.create(GetterApi::class.java)
+            }
+
+            fun inlineLambda(regions: List<String>): Retrofit {
+                regions.forEach { region -> if (region == "eu") return Retrofit.Builder().baseUrl("https://eu.example.com/").build() }
+                return Retrofit.Builder().baseUrl("https://inline.example.com/").build()
+            }
+            fun inlineApi(regions: List<String>): InlineApi = inlineLambda(regions).create(InlineApi::class.java)
+            """,
+        )
+        write(
+            "src/main/java/dev/example/di/JavaFactory.java",
+            """
+            package dev.example.di;
+
+            import dev.example.api.JavaApi;
+            import okhttp3.Interceptor;
+            import okhttp3.OkHttpClient;
+            import okhttp3.Response;
+            import retrofit2.Retrofit;
+
+            public final class JavaFactory {
+                static Retrofit retrofit() {
+                    Interceptor first = new Interceptor() {
+                        @Override public Response intercept(Chain chain) throws java.io.IOException { return chain.proceed(chain.request()); }
+                    };
+                    Interceptor second = chain -> { return chain.proceed(chain.request()); };
+                    return new Retrofit.Builder().baseUrl("https://java.example.com/").client(new OkHttpClient.Builder().addInterceptor(first).addInterceptor(second).build()).build();
+                }
+
+                static JavaApi javaApi() { return retrofit().create(JavaApi.class); }
+            }
+            """,
+        )
+        val document = scan()
+        val hosts = listOf("object", "local", "class", "anonymous", "getter", "java").associateWith { name -> document.of(name).map { it.summary().substringBeforeLast(' ') } }
+        assertEquals(
+            listOf("object", "local", "class", "anonymous", "getter", "java").associateWith { listOf("root $it.example.com /status") },
+            hosts,
+        )
+        // 인라인 람다의 레이블 없는 return은 바깥 함수의 반환이다. 두 값이 모두 남는다.
+        assertEquals(
+            listOf("root eu.example.com /status", "root inline.example.com /status"),
+            document.of("inline").map { it.summary().substringBeforeLast(' ') }.sorted(),
+        )
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
+    fun `an expression bodied or non-ascii local function does not hide or add a return of the provider`() {
+        listOf("PickApi", "OnlyApi", "LineApi", "MultiApi", "NamedApi", "LambdaApi").forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun pickProvider(flag: Boolean): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://primary.example/").build()
+                fun prefix() = "request"
+                return Retrofit.Builder().baseUrl("https://secondary.example/").build()
+            }
+            fun pickApi(flag: Boolean) = pickProvider(flag).create(PickApi::class.java)
+
+            fun onlyProvider(): Retrofit {
+                fun prefix() = "request"
+                return Retrofit.Builder().baseUrl("https://only.example/").build()
+            }
+            fun onlyApi() = onlyProvider().create(OnlyApi::class.java)
+
+            fun lineProvider(): Retrofit { fun prefix() = "request"; return Retrofit.Builder().baseUrl("https://line.example/").build() }
+            fun lineApi() = lineProvider().create(LineApi::class.java)
+
+            fun multiProvider(flag: Boolean): Retrofit {
+                fun spare(): Retrofit =
+                    if (flag) make()
+                    else Retrofit.Builder()
+                        .baseUrl("https://wrong.example/")
+                        .build()
+                fun other(): Retrofit = if (flag) make() else
+                    Retrofit.Builder().baseUrl("https://wrong.example/").build()
+                return Retrofit.Builder().baseUrl("https://multi.example/").build()
+            }
+            fun multiApi(flag: Boolean) = multiProvider(flag).create(MultiApi::class.java)
+
+            fun namedProvider(): Retrofit {
+                fun 임시(): Retrofit { return Retrofit.Builder().baseUrl("https://wrong.example/").build() }
+                return Retrofit.Builder().baseUrl("https://named.example/").build()
+            }
+            fun namedApi() = namedProvider().create(NamedApi::class.java)
+
+            fun lambdaProvider(regions: List<String>): Retrofit {
+                fun label() = "eu"
+                regions.forEach { region -> if (region == label()) return Retrofit.Builder().baseUrl("https://eu.example/").build() }
+                return Retrofit.Builder().baseUrl("https://lambda.example/").build()
+            }
+            fun lambdaApi(regions: List<String>) = lambdaProvider(regions).create(LambdaApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 식 본문 지역 함수는 자기 줄에서 끝난다. 그 뒤 바깥 함수의 return은 그대로 반환 값이다.
+        assertEquals(listOf("root primary.example /status", "root secondary.example /status"), hosts("pick"))
+        assertEquals(listOf("root only.example /status"), hosts("only"))
+        assertEquals(listOf("root line.example /status"), hosts("line"))
+        // 여러 줄 식 본문과 한글 이름 지역 함수의 반환은 그 함수의 것이다. 부르지 않는 지역 함수의 호스트를 내지 않는다.
+        assertEquals(listOf("root multi.example /status"), hosts("multi"))
+        assertEquals(listOf("root named.example /status"), hosts("named"))
+        // 인라인 람다의 레이블 없는 return은 식 본문 지역 함수 뒤에서도 바깥 함수의 반환이다.
+        assertEquals(listOf("root eu.example /status", "root lambda.example /status"), hosts("lambda"))
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
+    fun `a local function ending in a postfix operator or a type argument does not swallow the next return`() {
+        val names = listOf("BangApi", "SoleApi", "ListApi", "NullableApi", "CountApi", "ChainApi", "CompareApi", "ElvisApi")
+        names.forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun bangProvider(flag: Boolean, value: String?): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://primary.example/").build()
+                fun prefix() = value!!
+                return Retrofit.Builder().baseUrl("https://secondary.example/").build()
+            }
+            fun bangApi(flag: Boolean, value: String?) = bangProvider(flag, value).create(BangApi::class.java)
+
+            fun soleProvider(value: String?): Retrofit {
+                fun prefix() = value!!
+                return Retrofit.Builder().baseUrl("https://sole.example/").build()
+            }
+            fun soleApi(value: String?) = soleProvider(value).create(SoleApi::class.java)
+
+            fun listProvider(value: Any): Retrofit {
+                fun isList() = value is List<*>
+                return Retrofit.Builder().baseUrl("https://list.example/").build()
+            }
+            fun listApi(value: Any) = listProvider(value).create(ListApi::class.java)
+
+            fun nullableProvider(value: Any?): Retrofit {
+                fun text() = value as String?
+                return Retrofit.Builder().baseUrl("https://nullable.example/").build()
+            }
+            fun nullableApi(value: Any?) = nullableProvider(value).create(NullableApi::class.java)
+
+            fun countProvider(): Retrofit {
+                var count = 0
+                fun next() = count++
+                return Retrofit.Builder().baseUrl("https://count.example/").build()
+            }
+            fun countApi() = countProvider().create(CountApi::class.java)
+
+            fun chainProvider(cached: Retrofit?): Retrofit {
+                fun spare(): Retrofit = cached!!
+                    .let { return Retrofit.Builder().baseUrl("https://wrong.example/").build() }
+                return Retrofit.Builder().baseUrl("https://chain.example/").build()
+            }
+            fun chainApi(cached: Retrofit?) = chainProvider(cached).create(ChainApi::class.java)
+
+            fun compareProvider(left: Int, limit: Int?): Retrofit {
+                fun bigger(): Boolean = left >
+                    (limit ?: return false)
+                return Retrofit.Builder().baseUrl("https://compare.example/").build()
+            }
+            fun compareApi(left: Int, limit: Int?) = compareProvider(left, limit).create(CompareApi::class.java)
+
+            fun elvisProvider(cached: Retrofit?): Retrofit {
+                fun spare(): Retrofit = cached ?:
+                    return Retrofit.Builder().baseUrl("https://wrong.example/").build()
+                return Retrofit.Builder().baseUrl("https://elvis.example/").build()
+            }
+            fun elvisApi(cached: Retrofit?) = elvisProvider(cached).create(ElvisApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 후위 `!!`·`++`, 타입 인자를 닫는 `>`, nullable 표기 `?`는 식의 끝이다. 다음 줄의 return은 바깥 provider의 반환이다.
+        assertEquals(listOf("root primary.example /status", "root secondary.example /status"), hosts("bang"))
+        assertEquals(listOf("root sole.example /status"), hosts("sole"))
+        assertEquals(listOf("root list.example /status"), hosts("list"))
+        assertEquals(listOf("root nullable.example /status"), hosts("nullable"))
+        assertEquals(listOf("root count.example /status"), hosts("count"))
+        // 실제로 이어지는 식은 지역 함수의 것이고 그 안의 return도 지역 함수의 반환이다: `!!` 다음 줄의 멤버 접근, 피연산자를 기다리는
+        // 비교 `>`, `?:` 뒤의 return.
+        assertEquals(listOf("root chain.example /status"), hosts("chain"))
+        assertEquals(listOf("root compare.example /status"), hosts("compare"))
+        assertEquals(listOf("root elvis.example /status"), hosts("elvis"))
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
+    fun `type arguments over several lines, after a space or holding a function type end a local function`() {
+        val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi") +
+            listOf("GroupApi", "ReceiverApi", "SpacedApi", "CommentedApi", "TextApi") +
+            listOf("DotSpaceApi", "SpaceDotApi", "DotCommentApi", "DotLineApi", "DotArgumentsApi") +
+            listOf("JoinedApi", "JoinedQualifiedApi", "JoinedArgumentsApi", "JoinedDotApi", "DotJoinedApi")
+        names.forEach { name ->
+            write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
+        }
+        write(
+            "src/main/kotlin/dev/example/di/Providers.kt",
+            """
+            package dev.example.di
+
+            import dev.example.api.*
+            import retrofit2.Retrofit
+
+            fun mapProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.map.example/").build()
+                fun helper() = value is Map<
+                    *,
+                    *
+                >
+                return Retrofit.Builder().baseUrl("https://second.map.example/").build()
+            }
+            fun mapApi(flag: Boolean, value: Any) = mapProvider(flag, value).create(MapApi::class.java)
+
+            fun spaceProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.space.example/").build()
+                fun helper() = value is List <*>
+                return Retrofit.Builder().baseUrl("https://second.space.example/").build()
+            }
+            fun spaceApi(flag: Boolean, value: Any) = spaceProvider(flag, value).create(SpaceApi::class.java)
+
+            fun arrowProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.arrow.example/").build()
+                fun helper() = value as List<() -> String>
+                return Retrofit.Builder().baseUrl("https://second.arrow.example/").build()
+            }
+            fun arrowApi(flag: Boolean, value: Any) = arrowProvider(flag, value).create(ArrowApi::class.java)
+
+            fun namedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.named.example/").build()
+                fun helper() = value as List<(id: Int) -> String>
+                return Retrofit.Builder().baseUrl("https://second.named.example/").build()
+            }
+            fun namedApi(flag: Boolean, value: Any) = namedProvider(flag, value).create(NamedApi::class.java)
+
+            fun nestedProvider(value: Any): Retrofit {
+                fun helper() = value as Map<String, List<(index: Int, tags: Map<@Tag String, *>) -> Pair<Int, String>>>
+                return Retrofit.Builder().baseUrl("https://nested.example/").build()
+            }
+            fun nestedApi(value: Any) = nestedProvider(value).create(NestedApi::class.java)
+
+            fun lessProvider(left: Int, right: Int, limit: Int?): Retrofit {
+                fun between(): Boolean = left < right && right >
+                    (limit ?: return false)
+                fun picked(): Boolean = (if (left < right) left else right) >
+                    (limit ?: return false)
+                fun fallback(): Boolean = left < right && maxOf(limit ?: left, right) >
+                    (limit ?: return false)
+                fun arrow(): (Int) -> Boolean = check@{ it ->
+                    it > (limit ?: return@check false) }
+                return Retrofit.Builder().baseUrl("https://less.example/").build()
+            }
+            fun lessApi(left: Int, right: Int, limit: Int?) = lessProvider(left, right, limit).create(LessApi::class.java)
+
+            fun rankProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.rank.example/").build()
+                fun helper() = value as List<@Rank(1) String>
+                return Retrofit.Builder().baseUrl("https://second.rank.example/").build()
+            }
+            fun rankApi(flag: Boolean, value: Any) = rankProvider(flag, value).create(RankApi::class.java)
+
+            fun keyProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.key.example/").build()
+                fun helper() = value as Map<@Rank(rank = 1) String, Int>
+                return Retrofit.Builder().baseUrl("https://second.key.example/").build()
+            }
+            fun keyApi(flag: Boolean, value: Any) = keyProvider(flag, value).create(KeyApi::class.java)
+
+            fun callProvider(left: Int, right: Int, limit: Int?): Retrofit {
+                fun between(): Boolean = left < minOf(left, right) || right >
+                    (limit ?: return false)
+                return Retrofit.Builder().baseUrl("https://call.example/").build()
+            }
+            fun callApi(left: Int, right: Int, limit: Int?) = callProvider(left, right, limit).create(CallApi::class.java)
+
+            fun groupProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.group.example/").build()
+                fun helper() = value as List<(String)>
+                return Retrofit.Builder().baseUrl("https://second.group.example/").build()
+            }
+            fun groupApi(flag: Boolean, value: Any) = groupProvider(flag, value).create(GroupApi::class.java)
+
+            fun receiverProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.receiver.example/").build()
+                fun helper() = value as Map<String, (Int).(String) -> String>
+                return Retrofit.Builder().baseUrl("https://second.receiver.example/").build()
+            }
+            fun receiverApi(flag: Boolean, value: Any) = receiverProvider(flag, value).create(ReceiverApi::class.java)
+
+            fun spacedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.spaced.example/").build()
+                fun helper() = value as List<@Rank (1) String>
+                return Retrofit.Builder().baseUrl("https://second.spaced.example/").build()
+            }
+            fun spacedApi(flag: Boolean, value: Any) = spacedProvider(flag, value).create(SpacedApi::class.java)
+
+            fun commentedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.commented.example/").build()
+                fun helper() = value as List<@Rank /* keep */ (1) String>
+                return Retrofit.Builder().baseUrl("https://second.commented.example/").build()
+            }
+            fun commentedApi(flag: Boolean, value: Any) = commentedProvider(flag, value).create(CommentedApi::class.java)
+
+            fun textProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.text.example/").build()
+                fun helper() = value as List<@Label ("x") String>
+                return Retrofit.Builder().baseUrl("https://second.text.example/").build()
+            }
+            fun textApi(flag: Boolean, value: Any) = textProvider(flag, value).create(TextApi::class.java)
+
+            fun dotSpaceProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotspace.example/").build()
+                fun helper() = value as List<@dev.example.di. Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotspace.example/").build()
+            }
+            fun dotSpaceApi(flag: Boolean, value: Any) = dotSpaceProvider(flag, value).create(DotSpaceApi::class.java)
+
+            fun spaceDotProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.spacedot.example/").build()
+                fun helper() = value as List<@dev.example.di .Tag String>
+                return Retrofit.Builder().baseUrl("https://second.spacedot.example/").build()
+            }
+            fun spaceDotApi(flag: Boolean, value: Any) = spaceDotProvider(flag, value).create(SpaceDotApi::class.java)
+
+            fun dotCommentProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotcomment.example/").build()
+                fun helper() = value as List<@dev.example.di. /* keep */ Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotcomment.example/").build()
+            }
+            fun dotCommentApi(flag: Boolean, value: Any) = dotCommentProvider(flag, value).create(DotCommentApi::class.java)
+
+            fun dotLineProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotline.example/").build()
+                fun helper() = value as List<@dev.example.di.
+                    Tag String>
+                return Retrofit.Builder().baseUrl("https://second.dotline.example/").build()
+            }
+            fun dotLineApi(flag: Boolean, value: Any) = dotLineProvider(flag, value).create(DotLineApi::class.java)
+
+            fun dotArgumentsProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotarguments.example/").build()
+                fun helper() = value as List<@dev.example.di. Rank(1) String>
+                return Retrofit.Builder().baseUrl("https://second.dotarguments.example/").build()
+            }
+            fun dotArgumentsApi(flag: Boolean, value: Any) = dotArgumentsProvider(flag, value).create(DotArgumentsApi::class.java)
+
+            fun joinedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joined.example/").build()
+                fun helper() = value as List<@Tag@Label String>
+                return Retrofit.Builder().baseUrl("https://second.joined.example/").build()
+            }
+            fun joinedApi(flag: Boolean, value: Any) = joinedProvider(flag, value).create(JoinedApi::class.java)
+
+            fun joinedQualifiedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joinedqualified.example/").build()
+                fun helper() = value as List<@dev.example.di.Tag@dev.example.di.Label String>
+                return Retrofit.Builder().baseUrl("https://second.joinedqualified.example/").build()
+            }
+            fun joinedQualifiedApi(flag: Boolean, value: Any) = joinedQualifiedProvider(flag, value).create(JoinedQualifiedApi::class.java)
+
+            fun joinedArgumentsProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joinedarguments.example/").build()
+                fun helper() = value as List<@Tag@Label() String>
+                return Retrofit.Builder().baseUrl("https://second.joinedarguments.example/").build()
+            }
+            fun joinedArgumentsApi(flag: Boolean, value: Any) = joinedArgumentsProvider(flag, value).create(JoinedArgumentsApi::class.java)
+
+            fun joinedDotProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joineddot.example/").build()
+                fun helper() = value as List<@Tag@dev.example.di. Label String>
+                return Retrofit.Builder().baseUrl("https://second.joineddot.example/").build()
+            }
+            fun joinedDotApi(flag: Boolean, value: Any) = joinedDotProvider(flag, value).create(JoinedDotApi::class.java)
+
+            fun dotJoinedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotjoined.example/").build()
+                fun helper() = value as List<@dev.example.di. Tag@Label String>
+                return Retrofit.Builder().baseUrl("https://second.dotjoined.example/").build()
+            }
+            fun dotJoinedApi(flag: Boolean, value: Any) = dotJoinedProvider(flag, value).create(DotJoinedApi::class.java)
+            """,
+        )
+        val document = scan()
+        fun hosts(name: String) = document.of(name).map { it.summary().substringBeforeLast(' ') }.sorted()
+        // 닫는 `>`가 타입 인자의 끝이면 지역 함수는 거기서 끝나고, 다음 줄의 return은 바깥 provider의 두 번째 반환이다.
+        assertEquals(listOf("root first.map.example /status", "root second.map.example /status"), hosts("map"))
+        assertEquals(listOf("root first.space.example /status", "root second.space.example /status"), hosts("space"))
+        assertEquals(listOf("root first.arrow.example /status", "root second.arrow.example /status"), hosts("arrow"))
+        // 함수 타입의 매개변수에 이름을 붙여도(`(id: Int) -> String`) 타입 인자다.
+        assertEquals(listOf("root first.named.example /status", "root second.named.example /status"), hosts("named"))
+        assertEquals(listOf("root nested.example /status"), hosts("nested"))
+        // `<`가 앞에 있어도 비교 연산자 `>`는 피연산자를 기다린다. 이어진 줄의 return은 지역 함수의 반환이다.
+        assertEquals(listOf("root less.example /status"), hosts("less"))
+        // 타입 어노테이션의 인자(`@Rank(1)`, `@Rank(rank = 1)`)는 타입 인자 안의 식이다. 그 수 리터럴은 비교의 피연산자가 아니다.
+        assertEquals(listOf("root first.rank.example /status", "root second.rank.example /status"), hosts("rank"))
+        assertEquals(listOf("root first.key.example /status", "root second.key.example /status"), hosts("key"))
+        assertEquals(listOf("root call.example /status"), hosts("call"))
+        // 타입 하나를 묶은 괄호와, 이름 뒤에 공백이나 주석을 둔 어노테이션의 인자도 타입 인자 안의 표기다.
+        listOf("group", "receiver", "spaced", "commented", "text").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
+        // 한정한 어노테이션 이름의 점 양쪽에 공백, 주석, 줄바꿈이 있어도(`@dev.example.di. Tag`) 어노테이션이다. 중위 호출이 아니다.
+        listOf("dotspace", "spacedot", "dotcomment", "dotline", "dotarguments").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
+        // 붙여 쓴 어노테이션(`@Tag@Label String`)의 뒤쪽 `@`는 라벨이 아니다. 띄어 쓴 표기와 같은 타입 인자다.
+        listOf("joined", "joinedqualified", "joinedarguments", "joineddot", "dotjoined").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
+        assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
+    }
+
+    @Test
     fun `an inline builder resolves relative, rooted, climbing and absolute paths against a literal base`() {
         write(
             "src/main/kotlin/dev/example/api/UsersApi.kt",

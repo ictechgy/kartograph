@@ -65,7 +65,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
             val dot = match.range.first
             val name = match.groupValues[1]
             val open = match.range.last
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return
             val receiver = receiverStart(file, dot)?.takeIf { it < dot }
             val client = receiver?.let { resolver.client(file, it, dot) }
             if (client == null) {
@@ -85,7 +85,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
          */
         private fun templateShaped(name: String, open: Int, close: Int): Boolean {
             if (name !in setOf("put", "delete", "exchange", "execute")) return false
-            val first = callArguments(file.code, open, close).firstOrNull()?.trim() ?: return false
+            val first = callArguments(file, open, close).firstOrNull()?.trim() ?: return false
             if ('"' !in first) return false
             return "://" in first || URL_TEMPLATE_VARIABLE.containsMatchIn(first)
         }
@@ -93,7 +93,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
         // ---- RestTemplate ----
 
         private fun restTemplate(start: Int, name: String, open: Int, close: Int, client: SpringClientInstance) {
-            val arguments = callArguments(file.code, open, close).filter { it.isNotBlank() }
+            val arguments = callArguments(file, open, close).filter { it.isNotBlank() }
             val needsMethod = name == "exchange" || name == "execute"
             // `exchange(RequestEntity, …)`는 URL·동사가 요청 객체 안에 있다 — 모델링하지 않는다.
             if (arguments.isEmpty() || needsMethod && arguments.size < 3) return unmodeled()
@@ -107,9 +107,9 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
         // ---- RestClient·WebClient ----
 
         private fun fluent(start: Int, verb: String, open: Int, close: Int, client: SpringClientInstance) {
-            val method = if (verb == "method") callArguments(file.code, open, close).singleOrNull()?.let { methodOf(it, open) } else verb.uppercase()
+            val method = if (verb == "method") callArguments(file, open, close).singleOrNull()?.let { methodOf(it, open) } else verb.uppercase()
             val uri = firstUri(close + 1) ?: return unmodeled()
-            val arguments = uri.arguments?.let { callArguments(file.code, it.first, it.last) }.orEmpty().filter { it.isNotBlank() }
+            val arguments = uri.arguments?.let { callArguments(file, it.first, it.last) }.orEmpty().filter { it.isNotBlank() }
             val lambda = uri.lambda?.let { file.code.substring(it.first + 1, it.last) } ?: arguments.firstOrNull()?.takeIf(::isLambda)
             val url = when {
                 // `.uri { it.path(…).build() }` — base 빌더를 복제해 경로를 잇는다.
@@ -141,7 +141,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
                 var cursor = name.range.last + 1
                 var arguments: IntRange? = null
                 if (file.masked.getOrNull(cursor) == '(') {
-                    val close = balancedEnd(file.code, cursor).takeIf { it > cursor } ?: return null
+                    val close = balancedEnd(file, cursor).takeIf { it > cursor } ?: return null
                     arguments = cursor..close
                     cursor = skipSpaces(file.masked, close + 1)
                 }
@@ -229,7 +229,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
             val rootIndex = segments.indexOfFirst { it.arguments != null }
             if (rootIndex < 0) return null
             val root = segments[rootIndex]
-            val rootArgument = callArguments(file.code, root.arguments!!.first, root.arguments.last).singleOrNull()?.takeIf { it.isNotBlank() }
+            val rootArgument = callArguments(file, root.arguments!!.first, root.arguments.last).singleOrNull()?.takeIf { it.isNotBlank() }
             val initial = when (root.name) {
                 "fromUriString", "fromHttpUrl", "fromPath" -> templateParts(rootArgument ?: return null, root.arguments.first + 1)
                 "newInstance" -> emptyList()
@@ -245,7 +245,7 @@ internal class SpringClientCalls(private val resolver: SpringClientResolver, pri
             var scheme: String? = null
             var host: List<UrlPart>? = null
             for (segment in segments) {
-                val arguments = segment.arguments?.let { callArguments(file.code, it.first, it.last) }.orEmpty().filter { it.isNotBlank() }
+                val arguments = segment.arguments?.let { callArguments(file, it.first, it.last) }.orEmpty().filter { it.isNotBlank() }
                 val offset = (segment.arguments?.first ?: segment.start) + 1
                 when (segment.name) {
                     "path" -> parts = parts + pathAfterSegments(parts, templateParts(arguments.singleOrNull() ?: return null, offset))

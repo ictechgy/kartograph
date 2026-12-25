@@ -102,7 +102,7 @@ internal class RetrofitInstanceResolver(
         var merged: RetrofitClientFacts? = null
         for (match in CLIENT_CALL.findAll(file.masked.substring(0, lambda.last), lambda.first + 1)) {
             val open = match.range.last
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return RetrofitClientFacts.UNKNOWN
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return RetrofitClientFacts.UNKNOWN
             val facts = clientArgument(file, match.groupValues[1], match.range.first, open..close, budget)
             merged = merged?.merge(facts) ?: facts
         }
@@ -139,7 +139,7 @@ internal class RetrofitInstanceResolver(
 
     /** base 인자 범위의 결합들이다. 값 집합의 각 URL마다 하나다. */
     private fun baseBindings(file: RouteSourceFile, arguments: IntRange, ref: String?, budget: Budget): List<RetrofitBinding> {
-        val argument = callArguments(file.code, arguments.first, arguments.last).singleOrNull() ?: return unknown(ref)
+        val argument = callArguments(file, arguments.first, arguments.last).singleOrNull() ?: return unknown(ref)
         val values = baseValues(file, argument, arguments.first + 1, budget) ?: return unknown(ref)
         return values.map { RetrofitBinding(RetrofitBaseUrl.parse(it), ref) }.distinct()
     }
@@ -321,7 +321,7 @@ private fun parseSegment(file: RouteSourceFile, from: Int, to: Int): ChainSegmen
     }
     var arguments: IntRange? = null
     if (index < to && masked[index] == '(') {
-        val close = balancedEnd(file.code, index).takeIf { it in index until to } ?: return null
+        val close = balancedEnd(file, index).takeIf { it in index until to } ?: return null
         arguments = index..close
         index = skipSpaces(masked, close + 1)
     }
@@ -367,4 +367,4 @@ private fun rootLength(segments: List<ChainSegment>): Int {
 private fun lambdaCall(file: RouteSourceFile, lambda: IntRange, pattern: Regex): Pair<String, IntRange>? =
     pattern.findAll(file.masked.substring(0, lambda.last), lambda.first + 1).lastOrNull { match ->
         file.masked.substring(lambda.first + 1, match.range.first).let { text -> text.count { it == '{' } == text.count { it == '}' } }
-    }?.let { match -> balancedEnd(file.code, match.range.last).takeIf { it > match.range.last }?.let { match.groupValues[1] to (match.range.last..it) } }
+    }?.let { match -> balancedEnd(file, match.range.last).takeIf { it > match.range.last }?.let { match.groupValues[1] to (match.range.last..it) } }

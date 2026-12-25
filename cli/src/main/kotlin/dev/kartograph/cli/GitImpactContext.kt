@@ -9,10 +9,6 @@ import java.nio.file.Path
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 /** Git 변경 선택과 내용 검증을 묶되 revision별 그래프 탐색은 기존 분석기에 남긴다. */
 internal object GitImpactContext {
@@ -154,28 +150,17 @@ internal object GitImpactContext {
     }
 
     /**
-     * git의 표준 출력을 [read]로 읽고 종료를 확인한다. [read]가 크기 제한으로 멈추면 git은 막힌 파이프에 쓰다 실패한다. 그 종료
-     * 코드보다 원인인 크기 제한을 먼저 알리도록 읽기 결과를 종료 코드보다 앞에서 확인한다.
+     * git의 표준 출력을 [read]로 읽고 종료를 확인한다. 기한과 강제 종료는 [GitCommand.run]이 맡는다. [read]가 크기 제한으로
+     * 멈추면 그 예외가 종료 코드보다 먼저 올라온다.
      */
     private fun <T> run(project: Path, arguments: List<String>, read: (InputStream) -> T): T {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(GIT_SECONDS)
-        val process = GitCommand.start(project, arguments)
-        val output = CompletableFuture.supplyAsync { process.inputStream.use(read) }
-        try {
-            val result = try {
-                output.get(GIT_SECONDS, TimeUnit.SECONDS)
-            } catch (_: TimeoutException) {
-                throw IllegalArgumentException("Git impact selection timed out")
-            } catch (error: ExecutionException) {
-                throw error.cause ?: error
-            }
-            require(process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) { "Git impact selection timed out" }
-            require(process.exitValue() == 0) { "Git impact input unavailable; verify local history (no objects are fetched)" }
-            return result
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
-            output.cancel(true)
+        val completed = try {
+            GitCommand.run(project, arguments, GIT_SECONDS, read)
+        } catch (_: GitTimeoutException) {
+            throw IllegalArgumentException("Git impact selection timed out")
         }
+        require(completed.status == 0) { "Git impact input unavailable; verify local history (no objects are fetched)" }
+        return completed.output
     }
 
     private fun ByteArray.decode(): String = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)

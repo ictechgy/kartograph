@@ -153,6 +153,10 @@ internal object TraversalCommand {
     private fun execute(options: Options, direction: TraversalDirection, output: PrintStream, error: PrintStream): Int {
         val snapshot = try {
             SnapshotFiles.read(options.graphFile, options.maximumBytes)
+        } catch (heap: SnapshotReadException.InsufficientHeap) {
+            // 힙이 모자란 것은 입력을 고쳐서 풀리지 않는다. 아래의 일반 문구로 덮으면 멀쩡한 파일을 의심하게 된다.
+            error.println("error: unable to read the traversal snapshot: ${heap.message}")
+            return 2
         } catch (_: Exception) {
             error.println("error: unable to read the traversal snapshot; use a valid UTF-8 snapshot (${options.maximumMiB} MiB max)")
             return 2

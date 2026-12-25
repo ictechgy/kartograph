@@ -568,6 +568,249 @@ class RouteConstantResolutionTest {
     }
 
     @Test
+    fun `a property of an implicit receiver is nearer than an imported or same file constant in either letter case`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val API = \"https://wrong.example/static\"\nconst val root = \"https://wrong.example/root\"")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.API
+            import other.root
+
+            const val LOCAL = "https://wrong.example/local"
+            const val local = "https://wrong.example/lower"
+
+            class Site(val API: String, val root: String) { val LOCAL = API + "/x"; val local = root + "/x" }
+            open class Base { val API = "https://base.example/inherited" }
+            class Child : Base()
+            class Plain
+            class Holder { val site = Site("a", "b"); fun upperHeld() { with(site) { URL(API).openConnection() } } }
+
+            fun Site.upperExtension() { URL(API).openConnection() }
+            fun Site.lowerExtension() { URL(root).openConnection() }
+            fun Site.upperSameFileExtension() { URL(LOCAL).openConnection() }
+            fun Site.lowerSameFileExtension() { URL(local).openConnection() }
+            fun upperWith(site: Site) { with(site) { URL(API).openConnection() } }
+            fun lowerWith(site: Site) { with(site) { URL(root).openConnection() } }
+            fun upperSameFileWith(site: Site) { with(site) { URL(LOCAL).openConnection() } }
+            fun lowerSameFileWith(site: Site) { with(site) { URL(local).openConnection() } }
+            fun upperRun(site: Site) { site.run { URL(API).openConnection() } }
+            fun lowerRun(site: Site) { site.run { URL(root).openConnection() } }
+            fun upperSameFileRun(site: Site) { site.run { URL(LOCAL).openConnection() } }
+            fun lowerSameFileRun(site: Site) { site.run { URL(local).openConnection() } }
+            fun upperApply() { val site = Site("a", "b"); site.apply { URL(API).openConnection() } }
+            fun upperConstructed() { with(Site("a", "b")) { URL(API).openConnection() } }
+            fun Child.upperInherited() { URL(API).openConnection() }
+            fun upperUnknown(thing: lib.Thing) { with(thing) { URL(API).openConnection() } }
+            fun lowerUnknown(thing: lib.Thing) { thing.run { URL(local).openConnection() } }
+            fun upperUntyped(things: List<Site>) { things.forEach { thing -> with(thing) { URL(API).openConnection() } } }
+            fun upperShadowedType(site: Plain) { val site = make(); with(site) { URL(API).openConnection() } }
+
+            fun upperPlain() { URL(API).openConnection() }
+            fun lowerPlain() { URL(root).openConnection() }
+            fun upperSameFilePlain() { URL(LOCAL).openConnection() }
+            fun lowerSameFilePlain() { URL(local).openConnection() }
+            fun Plain.upperAbsentExtension() { URL(API).openConnection() }
+            fun lowerAbsentWith(plain: Plain) { with(plain) { URL(root).openConnection() } }
+            fun upperAbsentRun(plain: Plain) { plain.run { URL(LOCAL).openConnection() } }
+            fun String.upperBuiltin() { URL(API).openConnection() }
+            fun upperLibrary(builder: okhttp3.Request.Builder) { with(builder) { URL(API).openConnection() } }
+            """,
+        )
+        val facts = scan()
+        // 수신 객체가 그 이름의 속성을 주거나, 주는지 증명하지 못하면 먼 상수로 확정하지 않는다.
+        facts.assertDynamic(
+            "upperExtension", "lowerExtension", "upperSameFileExtension", "lowerSameFileExtension",
+            "upperWith", "lowerWith", "upperSameFileWith", "lowerSameFileWith",
+            "upperRun", "lowerRun", "upperSameFileRun", "lowerSameFileRun",
+            "upperApply", "upperConstructed", "upperHeld", "upperInherited", "upperUnknown", "lowerUnknown", "upperUntyped", "upperShadowedType",
+        )
+        // 수신 객체가 없거나, 수신 타입에 그 속성이 없다고 증명한 자리는 그대로 상수를 고른다.
+        assertEquals(
+            listOf("/static", "/root", "/local", "/lower", "/static", "/root", "/local", "/static", "/static"),
+            facts.channels(
+                "upperPlain", "lowerPlain", "upperSameFilePlain", "lowerSameFilePlain",
+                "upperAbsentExtension", "lowerAbsentWith", "upperAbsentRun", "upperBuiltin", "upperLibrary",
+            ),
+        )
+        assertEquals("wrong.example", facts.getValue("upperPlain").route?.authority)
+    }
+
+    @Test
+    fun `a java getter declared by the receiver type itself is nearer than an imported constant`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write("src/main/java/app/Site.java", "package app;\npublic class Site { public String getRoot() { return \"https://right.example/items\"; } }")
+        write("src/main/java/app/Bare.java", "package app;\npublic class Bare { public String rootName() { return \"x\"; } }")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun Site.extension() { URL(root).openConnection() }
+            fun withSite(site: Site) { with(site) { URL(root).openConnection() } }
+            fun runSite(site: Site) { site.run { URL(root).openConnection() } }
+            fun plain() { URL(root).openConnection() }
+            fun Bare.bareExtension() { URL(root).openConnection() }
+            fun withBare(bare: Bare) { with(bare) { URL(root).openConnection() } }
+            """,
+        )
+        val facts = scan()
+        // Kotlin은 Java의 `getRoot()`를 속성 `root`로 읽는다. 컴파일한 세 호출은 모두 `Site.getRoot()`다.
+        facts.assertDynamic("extension", "withSite", "runSite")
+        // 수신 객체가 없거나 수신 타입에 그 getter가 없으면 import한 상수다.
+        assertEquals(listOf("/user", "/user", "/user"), facts.channels("plain", "bareExtension", "withBare"))
+        assertEquals("wrong.example", facts.getValue("plain").route?.authority)
+    }
+
+    @Test
+    fun `a java is-getter declared by the receiver type is a property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val isUrl = \"https://wrong.example/is-url\"\nconst val issue = \"https://wrong.example/issue\"")
+        write(
+            "src/main/java/app/JavaSite.java",
+            "package app;\npublic class JavaSite {\n    public String isUrl() { return \"https://right.example/\"; }\n    public String issue() { return \"x\"; }\n}",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.isUrl
+            import other.issue
+
+            fun JavaSite.alt() { URL(isUrl).openConnection() }
+            fun useWith(site: JavaSite) { with(site) { URL(isUrl).openConnection() } }
+            fun useRun(site: JavaSite) { site.run { URL(isUrl).openConnection() } }
+            fun noReceiver() { URL(isUrl).openConnection() }
+            fun JavaSite.lowercase() { URL(issue).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // Kotlin은 Java의 `isUrl()`을 속성 `isUrl`로 읽는다. 컴파일한 세 호출은 모두 `JavaSite.isUrl()`이다.
+        facts.assertDynamic("alt", "useWith", "useRun")
+        // 수신 객체가 없으면 import한 상수다. `is` 다음이 소문자인 `issue()`는 속성이 아니다.
+        assertEquals(listOf("/is-url", "/issue"), facts.channels("noReceiver", "lowercase"))
+        assertEquals("wrong.example", facts.getValue("noReceiver").route?.authority)
+    }
+
+    @Test
+    fun `a getter call or a nested type getter in a java receiver body is not its property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write("src/main/java/app/Site.java", "package app;\npublic class Site { public String getRoot() { return \"https://right.example/items\"; } }")
+        write("src/main/java/app/Forwarder.java", "package app;\npublic class Forwarder {\n    public String from(Site site) { return site.getRoot(); }\n}")
+        write(
+            "src/main/java/app/Shell.java",
+            "package app;\npublic class Shell {\n    public static class Config { public String getRoot() { return \"https://inner.example/\"; } }\n}",
+        )
+        write(
+            "src/main/java/app/Quiet.java",
+            "package app;\npublic class Quiet {\n    private String getRoot() { return \"x\"; }\n    public static String getROOT() { return \"y\"; }\n" +
+                "    public void getRoot(String value) { }\n}",
+        )
+        write("src/main/java/app/Contract.java", "package app;\npublic interface Contract {\n    String getRoot();\n}")
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun Forwarder.forwarder() { URL(root).openConnection() }
+            fun Shell.shell() { URL(root).openConnection() }
+            fun Quiet.quiet() { URL(root).openConnection() }
+            fun Shell.Config.config() { URL(root).openConnection() }
+            fun Contract.contract() { URL(root).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // 메서드 몸체의 `site.getRoot()` 호출, 중첩 타입의 getter, private·static·인자 있는 메서드는 그 타입의 속성 `root`가 아니다.
+        assertEquals(listOf("/user", "/user", "/user"), facts.channels("forwarder", "shell", "quiet"))
+        assertEquals("wrong.example", facts.getValue("forwarder").route?.authority)
+        // getter를 직접 선언한 중첩 타입과 몸체 없이 선언한 인터페이스는 속성을 준다.
+        facts.assertDynamic("config", "contract")
+    }
+
+    @Test
+    fun `a local function in initialization code reads the constructor parameter as its receiver`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write("src/main/java/app/Site.java", "package app;\npublic class Site { public String getRoot() { return \"https://right.example/items\"; } }")
+        write(
+            "src/main/kotlin/app/Host.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            class Bare
+            val site = Bare()
+            class Routing(site: Site) {
+                init {
+                    fun load() = with(site) { URL(root).openConnection() }
+                    load()
+                }
+                val route = run {
+                    fun loadInline() = site.run { URL(root).openConnection() }
+                    loadInline()
+                }
+                fun plain() = with(site) { URL(root).openConnection() }
+            }
+            """,
+        )
+        val facts = scan()
+        // 두 지역 함수의 `site`는 생성자가 넘긴 `Site`이고 `root`는 `Site.getRoot()`다.
+        facts.assertDynamic("load", "loadInline")
+        // 멤버 함수의 `site`는 파일의 `Bare`이고 `root`는 import한 상수다.
+        assertEquals(listOf("/user"), facts.channels("plain"))
+        assertEquals("wrong.example", facts.getValue("plain").route?.authority)
+    }
+
+    @Test
+    fun `a java getter with annotated exception types in its throws clause is still a property`() {
+        write("src/main/kotlin/other/Consts.kt", "package other\nconst val root = \"https://wrong.example/user\"")
+        write(
+            "src/main/java/app/AnnotatedThrows.java",
+            "package app;\nimport java.io.IOException;\npublic class AnnotatedThrows {\n" +
+                "    public String getRoot() throws @Maybe IOException {\n        return \"https://right.example/\";\n    }\n}",
+        )
+        write(
+            "src/main/java/app/ArgumentThrows.java",
+            "package app;\npublic class ArgumentThrows {\n" +
+                "    public String getRoot() throws IllegalStateException, java.io.@Maybe(reason = 1) IOException { return \"https://right.example/\"; }\n}",
+        )
+        write("src/main/java/app/AbstractThrows.java", "package app;\npublic interface AbstractThrows {\n    String getRoot() throws @Maybe Exception;\n}")
+        write(
+            "src/main/java/app/CallThrows.java",
+            "package app;\npublic class CallThrows {\n    public String from(Site site) throws @Maybe Exception { return site.getRoot(); }\n}",
+        )
+        write(
+            "src/main/kotlin/app/Caller.kt",
+            """
+            package app
+
+            import java.net.URL
+            import other.root
+
+            fun AnnotatedThrows.annotatedthrows() { URL(root).openConnection() }
+            fun ArgumentThrows.argumentthrows() { URL(root).openConnection() }
+            fun AbstractThrows.abstractthrows() { URL(root).openConnection() }
+            fun CallThrows.callthrows() { URL(root).openConnection() }
+            """,
+        )
+        val facts = scan()
+        // `throws` 절의 타입 어노테이션(인자 포함)은 getter 선언을 숨기지 않는다. 컴파일한 호출은 그 타입의 `getRoot()`다.
+        facts.assertDynamic("annotatedthrows", "argumentthrows", "abstractthrows")
+        // getter를 선언하지 않고 부르기만 한 타입은 `throws`가 있어도 속성을 주지 않는다.
+        assertEquals(listOf("/user"), facts.channels("callthrows"))
+    }
+
+    @Test
     fun `captured and constructor names shadow a package constant`() {
         write("src/main/kotlin/app/Links.kt", "package app\nconst val segment = \"https://h.example/package\"\nconst val base = \"https://h.example/base\"")
         write(

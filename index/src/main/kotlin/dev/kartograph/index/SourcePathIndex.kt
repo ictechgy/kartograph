@@ -75,15 +75,47 @@ public object SourcePathIndex {
 
     /** 선택된 compiler 소스만 대조한다. 생성 디렉터리도 명시됐으면 포함하고 외부 경로는 확정하지 않는다. */
     public fun resolve(graph: CodeGraph, projectRoot: Path, sourceFiles: Collection<Path>): SourcePathResolution =
-        resolvePaths(graph, projectRoot.toRealPath(), sourceInventoryFiles(sourceFiles)
-            .groupBy { it.fileName.toString() }.mapValues { it.value.toSet() })
+        resolvePaths(graph, projectRoot.toRealPath(), sourceInventoryFiles(sourceFiles).groupBy { it.fileName.toString() }.mapValues { it.value.toSet() })
 
-    /** @param traversalFailed 참이면 [pathsByFileName]이 비어 있는 이유가 source 순회 실패다 */
+    /**
+     * 정점마다 그 정점을 내놓은 구성원의 소스 안에서만 대조한다. 모듈별 capture를 합칠 때 쓴다.
+     *
+     * 합친 소스 전체에서 유일한 파일을 고르면, 소스를 남기지 않은 구성원의 정점에 다른 모듈의 같은 package·같은 이름 파일이 붙는다. 그
+     * 경로를 읽는 변경 파일 판정과 심볼 연결이 틀린 모듈을 가리킨다. 구성원을 모르는 정점과 소스가 없는 구성원의 정점은 확정하지 않는다.
+     * 모듈마다 같은 package·같은 이름의 파일이 있어도 구성원 안에서는 하나이므로 그대로 확정한다.
+     *
+     * @param memberSources 구성원별 검증된 소스 파일이다
+     * @param owners 정점 → 그 정점을 내놓은 구성원의 [memberSources] 순번이다
+     */
+    public fun resolveByMember(
+        graph: CodeGraph,
+        projectRoot: Path,
+        memberSources: List<Collection<Path>>,
+        owners: Map<NodeId, Int>,
+    ): SourcePathResolution {
+        val byMember = memberSources.map { files -> sourceInventoryFiles(files).groupBy { it.fileName.toString() }.mapValues { it.value.toSet() } }
+        return resolvePaths(graph, projectRoot.toRealPath()) { nodeId, fileName -> owners[nodeId]?.let(byMember::getOrNull)?.get(fileName).orEmpty() }
+    }
+
+    /**
+     * @param traversalFailed 참이면 [pathsByFileName]이 비어 있는 이유가 source 순회 실패다
+     */
     private fun resolvePaths(
         graph: CodeGraph,
         root: Path,
         pathsByFileName: Map<String, Set<Path>>,
         traversalFailed: Boolean = false,
+    ): SourcePathResolution = resolvePaths(graph, root, traversalFailed) { _, fileName -> pathsByFileName[fileName].orEmpty() }
+
+    /**
+     * @param traversalFailed 참이면 후보가 없는 이유가 source 순회 실패다
+     * @param sameNamed 정점과 그 class의 source file 이름으로 대조할 파일들이다
+     */
+    private fun resolvePaths(
+        graph: CodeGraph,
+        root: Path,
+        traversalFailed: Boolean = false,
+        sameNamed: (NodeId, String) -> Collection<Path>,
     ): SourcePathResolution {
         val byNodeId = mutableMapOf<NodeId, String>()
         val declaredPackages = mutableMapOf<Path, String?>()
@@ -103,7 +135,7 @@ public object SourcePathIndex {
             val sourceFileName = node.location?.path ?: return@forEach
             located++
             // 이름이 여러 파일과 맞거나(모호) project 밖에서 컴파일된 class(무일치)는 확정하지 않는다.
-            val sameName = pathsByFileName[sourceFileName].orEmpty().filter { it.startsWith(root) }
+            val sameName = sameNamed(nodeId, sourceFileName).filter { it.startsWith(root) }
             val candidates = sameName.filter { candidate ->
                 (packageOf(candidate)?.let { declared ->
                     declared == node.id.value.substringAfter(':').substringBefore('#').substringBeforeLast('/', "").replace('/', '.')

@@ -310,7 +310,7 @@ internal class OkHttpClientResolver(files: List<RouteSourceFile>, declarations: 
         var index = skipSpaces(file.masked, nameEnd + 1)
         var arguments: IntRange? = null
         if (file.masked.getOrNull(index) == '(') {
-            val close = balancedEnd(file.code, index).takeIf { it > index } ?: return null
+            val close = balancedEnd(file, index).takeIf { it > index } ?: return null
             arguments = index..close
             index = skipSpaces(file.masked, close + 1)
         }
@@ -420,14 +420,14 @@ internal object RequestRewrites {
                 val close = file.braceEnd(block.range.last).takeIf { it > block.range.last } ?: return calls
                 BLOCK_CALL.findAll(file.masked.substring(0, close), block.range.last + 1).forEach { match ->
                     val open = match.range.last
-                    val end = balancedEnd(file.code, open).takeIf { it > open } ?: return@forEach
+                    val end = balancedEnd(file, open).takeIf { it > open } ?: return@forEach
                     calls += ChainCall(match.groupValues[1], open..end)
                 }
                 index = close + 1
                 continue
             }
             val name = CALL.find(file.masked, dot + 1) ?: return calls
-            val close = balancedEnd(file.code, name.range.last).takeIf { it > name.range.last } ?: return calls
+            val close = balancedEnd(file, name.range.last).takeIf { it > name.range.last } ?: return calls
             calls += ChainCall(name.groupValues[1], name.range.last..close)
             index = close + 1
         }
@@ -474,8 +474,9 @@ internal fun typeSupertypes(file: RouteSourceFile, type: RouteTypeDecl): List<St
  *
  * @property name 이름(한정 이름 포함)이다. 읽지 못하는 모양이면 null이다
  * @property mayBeClass 인터페이스라고 확신하지 못하면 참이다. Kotlin에서 끝까지 읽었고 상위 생성자 호출이 없는 항목만 인터페이스다
+ * @property arguments Kotlin에서 이름에 붙여 쓴 타입 인자 원문들이다(`Scope<String>()`의 `String`). 없거나 읽지 못했으면 비어 있다
  */
-internal data class SupertypeEntry(val name: String?, val mayBeClass: Boolean)
+internal data class SupertypeEntry(val name: String?, val mayBeClass: Boolean, val arguments: List<String> = emptyList())
 
 /** 타입 머리(익명 타입 포함)의 상위 타입 항목들이다. */
 internal fun supertypeEntries(file: RouteSourceFile, type: RouteTypeDecl): List<SupertypeEntry> {
@@ -505,11 +506,16 @@ internal fun supertypeEntries(file: RouteSourceFile, type: RouteTypeDecl): List<
         val declared = withoutAnnotations(entry).trim()
         val name = SUPERTYPE_NAME.matchAt(declared, 0)?.value ?: return@map SupertypeEntry(null, mayBeClass = true)
         var next = skipSpaces(declared, name.length)
-        if (declared.getOrNull(next) == '<') next = skipSpaces(declared, skipBalanced(declared, next, declared.length))
+        var arguments = emptyList<String>()
+        if (declared.getOrNull(next) == '<') {
+            val end = skipBalanced(declared, next, declared.length)
+            arguments = typeArgumentTexts(declared.substring(0, end))
+            next = skipSpaces(declared, end)
+        }
         val called = declared.getOrNull(next) == '('
         // 이름 뒤에 생성자 호출이나 위임이 아닌 것이 남으면 이름을 끝까지 읽지 못했다.
         if (!called && next < declared.length && KOTLIN_BY.matchAt(declared, next) == null) SupertypeEntry(null, mayBeClass = true)
-        else SupertypeEntry(name.filterNot(Char::isWhitespace), secondaryOnly || called)
+        else SupertypeEntry(name.filterNot(Char::isWhitespace), secondaryOnly || called, arguments)
     }
 }
 

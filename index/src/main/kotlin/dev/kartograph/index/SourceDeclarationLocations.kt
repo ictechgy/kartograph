@@ -439,10 +439,10 @@ public object SourceDeclarationLocations {
         if (file.isJava && !hasJavaReturnType(header.substring(0, nameOffset))) return null
         val offset = function.start + nameOffset
         val open = file.masked.indexOf('(', offset + function.name.length)
-        val close = balancedEnd(file.code, open, (function.start + MAX_HEADER_CHARS).coerceAtMost(file.code.length))
+        val close = balancedEnd(file, open, (function.start + MAX_HEADER_CHARS).coerceAtMost(file.code.length))
             .takeIf { it > open && it - function.start <= MAX_HEADER_CHARS }
             ?: return null
-        val arguments = callArguments(file.code, open, close)
+        val arguments = callArguments(file, open, close)
         if (arguments.size != function.parameters.size) return null
         return RawDeclaration(offset, DeclarationKind.METHOD, function.name, arguments.size,
             parameterDescriptor = parameterDescriptor(file, function, header.substring(0, nameOffset), arguments, parameterTypes, unsupportedOwners),
@@ -521,7 +521,7 @@ public object SourceDeclarationLocations {
         val offset = if (java) match.groups[1]!!.range.first else match.range.first
         val name = if (java) match.groupValues[1] else "constructor"
         val open = file.masked.indexOf('(', offset + name.length)
-        val close = balancedEnd(file.code, open, (offset + MAX_HEADER_CHARS).coerceAtMost(file.code.length))
+        val close = balancedEnd(file, open, (offset + MAX_HEADER_CHARS).coerceAtMost(file.code.length))
             .takeIf { it > open && it - offset <= MAX_HEADER_CHARS } ?: return null
         val tail = file.masked.substring(close + 1, (close + 1 + MAX_HEADER_CHARS).coerceAtMost(file.masked.length))
         val isDeclaration = if (java) JAVA_CONSTRUCTOR_TAIL.containsMatchIn(tail)
@@ -531,7 +531,7 @@ public object SourceDeclarationLocations {
             offset,
             DeclarationKind.CONSTRUCTOR,
             "<init>",
-            callArguments(file.code, open, close).size,
+            callArguments(file, open, close).size,
             name.takeIf { java },
         )
     }

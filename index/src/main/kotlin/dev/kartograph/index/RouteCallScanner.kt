@@ -128,7 +128,7 @@ public class RouteCallScanner(
     private fun resolveWrapper(declaration: HttpWrapperDeclaration, files: List<RouteSourceFile>): ResolvedWrapper {
         val owner = declaration.owner
         val classMatch = files.firstNotNullOfOrNull { file ->
-            file.types.firstOrNull { type -> typeFqn(file, type) == owner }?.let { file to it }
+            file.addressableTypes.firstOrNull { type -> typeFqn(file, type) == owner }?.let { file to it }
         }
         if (classMatch != null) {
             val (file, type) = classMatch
@@ -231,7 +231,7 @@ public class RouteCallScanner(
 
     /** 파일이 래퍼 구현 자체(소유 타입 또는 최상위 래퍼 함수)를 선언하는지 본다. */
     private fun declaresWrapper(file: RouteSourceFile, wrapper: ResolvedWrapper): Boolean =
-        file.types.any { typeFqn(file, it) == wrapper.declaration.owner } ||
+        file.addressableTypes.any { typeFqn(file, it) == wrapper.declaration.owner } ||
             (!wrapper.isMember && file.packageName == wrapper.ownerPackage && file.functions.any { it.name == wrapper.declaration.name })
 
     private fun isTestSource(relative: String): Boolean = TestSourceSets.isTestSourcePath(relative)
@@ -350,6 +350,7 @@ private class RouteFileScan(
     private val springCalls: SpringClientCalls?,
 ) {
     private val resolver = RoutePathResolver(file, sources)
+    private val scopes = sources.scopes
 
     fun run() {
         wrappers.forEach(::scanWrapper)
@@ -382,8 +383,8 @@ private class RouteFileScan(
 
     private fun scanWrapper(wrapper: ResolvedWrapper) {
         wrapperCalls(wrapper).forEach { (start, open) ->
-            val close = balancedEnd(file.code, open).takeIf { it > open } ?: return@forEach
-            val arguments = callArguments(file.code, open, close).let { values ->
+            val close = balancedEnd(file, open).takeIf { it > open } ?: return@forEach
+            val arguments = callArguments(file, open, close).let { values ->
                 if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values
             }.map(::callArgument)
             val decl = wrapper.declaration
@@ -415,36 +416,133 @@ private class RouteFileScan(
                 .findAll(file.masked).forEach { match ->
                     if (isDeclarationSite(match.range.first)) return@forEach
                     val qualifier = match.groupValues[1].replace(QUALIFIER_NOISE, "")
-                    if (acceptsCall(wrapper, alias, qualifier, match.range.first)) calls += match.range.first to match.range.last
+                    if (acceptsCall(wrapper, alias, qualifier, match.range.first, match.range.last)) calls += match.range.first to match.range.last
                 }
         }
         return calls.distinct()
     }
 
-    /** 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. */
-    private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
+    /**
+     * 이름·한정자와 가시성으로 호출이 선언된 래퍼를 가리키는지 판정한다. 호출 위치에서 더 가까운 선언(지역 이름, 매개변수, 지역 함수,
+     * 감싸는 타입의 멤버 함수와 속성, 중첩 타입)이 호출 이름이나 한정자의 첫 이름을 가리면 래퍼 호출이 아니다. 가림은 호출 위치에서 보이는
+     * 선언만 센다 — 같은 함수의 다른 블록에서 묶은 이름은 그 블록 밖의 호출을 가리지 않는다. [open]은 인자 목록을 여는 `(`다.
+     */
+    private fun acceptsCall(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int, open: Int): Boolean {
         val decl = wrapper.declaration
         val owner = decl.owner
         return when {
-            decl.kind == "constructor" -> constructorVisible(wrapper, alias, qualifier, offset)
+            decl.kind == "constructor" -> constructorVisible(wrapper, alias, qualifier, offset, open)
             // 별칭 import로 찾은 이름은 그 import가 곧 가시성 근거다.
-            !wrapper.isMember -> (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper))) ||
-                (qualifier == "${wrapper.ownerPackage}." && alias == decl.name)
-            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset)
+            !wrapper.isMember -> {
+                val rank = if (alias != decl.name) InvokeCall.EXPLICIT else importRank("${wrapper.ownerPackage}.${decl.name}")
+                (qualifier.isEmpty() && (alias != decl.name || topLevelVisible(wrapper)) && !calleeShadowed(alias, invokeCall(offset, open, rank))) ||
+                    (qualifier == "${wrapper.ownerPackage}." && alias == decl.name && !headShadowed(qualifier, offset))
+            }
+            qualifier.isEmpty() || qualifier == "this." -> insideOwner(owner, offset) && (qualifier.isNotEmpty() || !file.isBoundAt(alias, offset))
             else -> {
                 val receiver = qualifier.removeSuffix(".")
-                receiver == wrapper.callQualifier && (file.visibleNameOf(owner.removeSuffix(".Companion")) != null || insideOwner(owner, offset)) ||
-                    receiver == owner.removeSuffix(".Companion") ||
-                    receiverTyped(receiver, wrapper)
+                val ownerType = owner.removeSuffix(".Companion")
+                val named = receiver == wrapper.callQualifier && (file.visibleNameOf(ownerType) != null || insideOwner(owner, offset)) || receiver == ownerType
+                named && !headShadowed(qualifier, offset, ownerType) || receiverTyped(receiver, wrapper, offset)
             }
         }
     }
 
-    private fun constructorVisible(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int): Boolean {
+    private fun constructorVisible(wrapper: ResolvedWrapper, alias: String, qualifier: String, offset: Int, open: Int): Boolean {
         val owner = wrapper.declaration.owner
-        if (qualifier.isNotEmpty()) return "$qualifier${wrapper.ownerSimple}" == owner && alias == wrapper.ownerSimple
+        if (qualifier.isNotEmpty()) return "$qualifier${wrapper.ownerSimple}" == owner && alias == wrapper.ownerSimple && !headShadowed(qualifier, offset)
+        // 감싸는 타입 안에서 이름만으로 보이는 중첩 타입은 import한 이름보다 가깝다.
+        val rank = if (file.visibleNameOf(owner) == alias) importRank(owner) else InvokeCall.EXPLICIT
+        if (calleeShadowed(alias, invokeCall(offset, open, rank)) || typeShadowed(alias, owner, offset)) return false
         return file.visibleNameOf(owner) == alias || insideOwner(owner.substringBeforeLast('.'), offset) ||
             insideOwner(owner, offset)
+    }
+
+    /**
+     * 한정자 없는 호출 [call]의 이름 [name]을 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수(함수 타입 값의 호출), 앞서 선언한
+     * 지역 함수, 감싸는 타입과 그 동반 객체의 멤버 함수와 속성(`class Holder(val call: (String) -> String)`의 `call(…)`은
+     * `Function1.invoke`다)이다. 멤버는 import한 함수와 최상위 함수보다 먼저다. Java에서는 필드가 메서드 이름을 가리지 않는다.
+     *
+     * 값은 그 호출을 받는 `invoke`가 있을 때만 호출을 가린다([SourceScopes.mayBeInvoked]). `class Data(val call: String)`의 `call(…)`은
+     * 속성이 아니라 같은 이름의 함수다. 부르지 못하는 가까운 값은 건너뛰고 더 먼 값을 본다 — `Int` 매개변수 `call` 뒤의 `String` 속성
+     * `call`이 그 호출을 받을 수도 있다. 멤버는 호출 위치에서 인스턴스가 보이는 타입의 것만 센다
+     * ([RouteSourceFile.instanceScopeTypes]) — `inner`가 아닌 중첩 타입 안에서는 바깥 클래스의 속성과 멤버 함수가 보이지 않는다.
+     */
+    private fun calleeShadowed(name: String, call: InvokeCall): Boolean {
+        val offset = call.use
+        if (file.isBoundAt(name, offset)) {
+            // 타입을 적은 지역 이름·매개변수만 부를 수 없다고 증명한다. 람다 매개변수처럼 타입을 모르면 가린다고 본다.
+            val declared = if (file.isJava) null else scopes.nearestType(file, name, offset) as? NearestType.Known
+            val invocable = declared == null ||
+                scopes.declarations.mayBeInvocable(file, declared.type, declared.offset, call, scopes.narrowings(file, call))
+            if (invocable) return true
+        }
+        if (!file.isJava && scopes.enclosingMembers(file, name, offset).any { scopes.mayBeInvoked(file, it, call) }) return true
+        val scopeTypes = (file.instanceScopeTypes(offset) + file.memberScopeTypes(offset).mapNotNull { file.companions[it.start] }).distinct()
+        return file.functions.any { function ->
+            if (function.name != name) return@any false
+            // 식 몸체 함수의 끝은 다음 선언의 시작과 맞닿으므로, 감싸는 함수는 범위를 통째로 품는 것만 센다.
+            val outer = file.functions.filter { it !== function && it.start < function.start && function.end <= it.end }.maxByOrNull { it.start }
+            val type = file.memberScopeTypes(function.start).firstOrNull()
+            when {
+                outer != null && (type == null || type.start < outer.start) -> function.start < offset && file.inScope(function.start, offset)
+                type != null -> type in scopeTypes
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * 한정자의 첫 이름(`Api.`의 `Api`, `dev.example.`의 `dev`)을 [offset]에서 더 가까운 선언이 가리는지 본다 — 지역 이름·매개변수, 감싸는
+     * 타입의 속성과 주 생성자 속성(`class Holder(val Api: Other)`의 `Api.create(…)`는 `Other.create`다), 그리고 [owner]를 주면 그 타입이
+     * 아닌 같은 이름의 중첩·지역 타입이다.
+     */
+    private fun headShadowed(qualifier: String, offset: Int, owner: String? = null): Boolean {
+        val head = IDENTIFIER.find(qualifier)?.value ?: return false
+        return file.isBoundAt(head, offset) || scopes.declaredByEnclosingType(file, head, offset) || owner != null && typeShadowed(head, owner, offset)
+    }
+
+    /**
+     * [offset]에서 이름 [name]이 [owner]가 아닌 더 가까운 타입을 가리키는지 본다 — 감싸는 타입의 중첩 타입이거나, 함수·블록 안에 쓴 지역
+     * 타입이다. 지역 타입은 선언 뒤에서, 선언한 블록이 닫히기 전까지만 보인다.
+     */
+    private fun typeShadowed(name: String, owner: String, offset: Int): Boolean {
+        val chain = file.memberScopeTypes(offset)
+        return file.types.any { type ->
+            if (type.name != name) return@any false
+            // 지역 타입은 [typeFqn]이 실제 이름이 아니다. 래퍼와 같은 패키지에서는 그 값이 [owner]와 같아지므로 범위부터 본다.
+            if (type !in file.addressableTypes) return@any type.start < offset && file.inScope(type.start, offset)
+            if (typeFqn(file, type) == owner) return@any false
+            val parent = file.enclosingTypes(type.start).lastOrNull()
+            parent != null && parent in chain
+        }
+    }
+
+    /**
+     * [offset]에서 인자 목록 [open]으로 부르는 호출을 값의 `invoke`와 견줄 모양으로 읽는다. [rank]는 그 호출이 가리킬 래퍼가 보이는 자리의
+     * 순위다([importRank]). 인자는 이름과 리터럴 타입만 읽는다. 끝 람다나 펼친 인자(`*values`)가 있으면 인자를 모른다고 둔다. 타입 인자의
+     * 쉼표(`mapOf<String, Int>(…)`)는 인자를 가르지 않는다([kotlinArguments]).
+     */
+    private fun invokeCall(offset: Int, open: Int, rank: Int): InvokeCall {
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return InvokeCall(offset, rank, null)
+        if (file.isJava || file.masked.getOrNull(skipSpaces(file.masked, close + 1)) == '{') return InvokeCall(offset, rank, null)
+        val arguments = kotlinArguments(file, open, close).let { values -> if (values.lastOrNull()?.isBlank() == true) values.dropLast(1) else values }
+        if (arguments.any { it.startsWith("*") }) return InvokeCall(offset, rank, null)
+        return InvokeCall(offset, rank, arguments.map { text ->
+            val label = NAMED_ARGUMENT.find(text)
+            InvokeArgument(label?.groupValues?.get(1), kotlinLiteralTypeName(if (label == null) text else text.substring(label.range.last + 1).trim()))
+        })
+    }
+
+    /**
+     * 이 파일에서 선언 [fqn]이 단순 이름으로 보이는 자리의 순위다. Kotlin은 명시 import, 같은 패키지, `*` import 순으로 찾는다. 값의 확장
+     * `invoke`는 이보다 먼저 보일 때만 그 이름의 함수 호출을 이긴다 — `import dev.example.net.call`로 가져온 래퍼는 import한 확장
+     * `invoke`에 가려지지 않고, `import dev.example.net.*`로 가져온 래퍼는 가려진다.
+     */
+    private fun importRank(fqn: String): Int = when {
+        file.imports.any { it.path == fqn } -> InvokeCall.EXPLICIT
+        fqn.substringBeforeLast('.', "") == file.packageName -> InvokeCall.PACKAGE
+        else -> InvokeCall.STAR
     }
 
     private fun topLevelVisible(wrapper: ResolvedWrapper): Boolean {
@@ -455,20 +553,22 @@ private class RouteFileScan(
         }
     }
 
-    /** 호출이 [owner] 타입 몸체(중첩·동반 객체 포함) 안에 있는지 본다. */
+    /** 호출이 [owner] 타입 몸체(중첩·동반 객체 포함) 안에 있는지 본다. 같은 이름의 지역 타입은 [owner]가 아니다. */
     private fun insideOwner(owner: String, offset: Int): Boolean {
         val base = owner.removeSuffix(".Companion")
-        return file.enclosingTypes(offset).any { typeFqn(file, it) == base || typeFqn(file, it) == owner }
+        return file.enclosingTypes(offset).any { it in file.addressableTypes && (typeFqn(file, it) == base || typeFqn(file, it) == owner) }
     }
 
-    /** 수신자 변수가 같은 파일에서 소유 타입으로 선언됐는지 본다(`client: ApiClient`, `val c = ApiClient(`). */
-    private fun receiverTyped(receiver: String, wrapper: ResolvedWrapper): Boolean {
+    /**
+     * 수신자 이름 [receiver]를 [offset]에서 묶은 가장 가까운 선언(지역 선언, 매개변수, 감싸는 타입의 속성·주 생성자 매개변수, 최상위
+     * 속성)의 타입이 래퍼의 소유 타입인지 본다. 같은 파일의 다른 함수가 같은 이름을 소유 타입으로 선언한 것은 근거가 아니다. 타입 이름은
+     * 선언 위치에서 푼다 — 거기서 같은 이름의 중첩 타입이 더 가까우면(`Nested` 안의 `class Api`) 소유 타입이 아니다.
+     */
+    private fun receiverTyped(receiver: String, wrapper: ResolvedWrapper, offset: Int): Boolean {
         if (!IDENTIFIER.matches(receiver)) return false
-        val typeName = file.visibleNameOf(wrapper.declaration.owner) ?: return false
-        val escapedReceiver = Regex.escape(receiver)
-        val escapedType = Regex.escape(typeName)
-        return Regex("\\b$escapedReceiver\\s*:\\s*$escapedType\\b|\\b(?:val|var)\\s+$escapedReceiver\\s*=\\s*$escapedType\\s*\\(|\\b$escapedType\\s+$escapedReceiver\\b")
-            .containsMatchIn(file.masked)
+        val owner = wrapper.declaration.owner
+        val declared = scopes.nearestType(file, receiver, offset) as? NearestType.Known ?: return false
+        return declared.name == owner || declared.name == file.visibleNameOf(owner) && !typeShadowed(declared.name, owner, declared.offset)
     }
 
     /** `fun name(`·`class Name(`·`@Name(`·상위 타입 목록(`: Name(`)은 호출이 아니다. */
@@ -505,8 +605,8 @@ private class RouteFileScan(
     private fun scanUrl(match: MatchResult) {
         if (isDeclarationSite(match.range.first)) return
         val open = match.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return
-        val arguments = callArguments(file.code, open, close)
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return
+        val arguments = callArguments(file, open, close)
         if (arguments.size != 1 || arguments.single().isBlank()) return
         val start = match.range.first
         val parts = resolver.parts(arguments.single(), start)
@@ -593,7 +693,7 @@ private class RouteFileScan(
         }
         val values = assignments.map { assignment ->
             val valueStart = assignment.range.last + 1
-            val valueEnd = if (assignment.value.trimEnd().endsWith("(")) balancedEnd(file.code, assignment.range.last) else file.statementEnd(valueStart)
+            val valueEnd = if (assignment.value.trimEnd().endsWith("(")) balancedEnd(file, assignment.range.last) else file.statementEnd(valueStart)
             resolver.literalValue(file.code.substring(valueStart, valueEnd.coerceAtLeast(valueStart)).trim(), valueStart)
         }
         val verb = values.distinct().singleOrNull()?.takeIf { it in RouteUrlRules.VERBS } ?: return null
@@ -649,9 +749,9 @@ private class RouteFileScan(
         val afterName = match.range.last + 1
         val openIndex = file.masked.substring(afterName).indexOfFirst { !it.isWhitespace() }.let { if (it < 0) -1 else afterName + it }
         val hasArgs = openIndex >= 0 && file.masked[openIndex] == '('
-        val close = if (hasArgs) balancedEnd(file.code, openIndex) else -1
+        val close = if (hasArgs) balancedEnd(file, openIndex) else -1
         // Java 어노테이션도 `name = value` 명명 요소를 쓴다 — 메서드 호출과 달리 Java에서도 이름을 읽는다.
-        val arguments = if (hasArgs && close > openIndex) callArguments(file.code, openIndex, close).map(::annotationArgument) else emptyList()
+        val arguments = if (hasArgs && close > openIndex) callArguments(file, openIndex, close).map(::annotationArgument) else emptyList()
         val method = retrofitMethod(verbName, arguments, match.range.first)
         val pathText = if (verbName == "HTTP") arguments.firstOrNull { it.label == "path" }?.text ?: arguments.getOrNull(1)?.takeIf { it.label == null }?.text
         else arguments.firstOrNull { it.label == "value" }?.text ?: arguments.firstOrNull { it.label == null }?.text
@@ -779,16 +879,16 @@ private class RouteFileScan(
         val header = (if (file.isJava) JAVA_SIGNATURE else KOTLIN_SIGNATURE).find(file.masked, cleaned) ?: return null
         if (header.range.first - cleaned > 1_000) return null
         val open = header.range.last
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return null
-        val usesUrl = callArguments(file.code, open, close).any { URL_PARAMETER.containsMatchIn(it) }
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return null
+        val usesUrl = callArguments(file, open, close).any { URL_PARAMETER.containsMatchIn(it) }
         return RetrofitSignature(header.groupValues[1], usesUrl, encodedPathNames(open, close), parameterCount(file.masked, open, close))
     }
 
     /** 매개변수 목록 `(`…`)`에서 `@Path(… encoded = true)`의 이름을 모은다. 이름을 증명하지 못한 인코딩 매개변수는 `*`다. */
     private fun encodedPathNames(open: Int, close: Int): Set<String> = PATH_PARAMETER.findAll(file.masked.substring(open, close)).mapNotNull { match ->
         val annotationOpen = open + match.range.last
-        val annotationClose = balancedEnd(file.code, annotationOpen).takeIf { it > annotationOpen } ?: return@mapNotNull null
-        val arguments = callArguments(file.code, annotationOpen, annotationClose).map(::annotationArgument)
+        val annotationClose = balancedEnd(file, annotationOpen).takeIf { it > annotationOpen } ?: return@mapNotNull null
+        val arguments = callArguments(file, annotationOpen, annotationClose).map(::annotationArgument)
         val encoded = arguments.firstOrNull { it.label == "encoded" }?.text?.trim() == "true" ||
             arguments.getOrNull(1)?.takeIf { it.label == null }?.text?.trim() == "true"
         if (!encoded) return@mapNotNull null

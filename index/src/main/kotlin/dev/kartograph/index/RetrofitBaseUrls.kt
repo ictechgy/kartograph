@@ -201,8 +201,8 @@ internal class RetrofitBaseIndex(files: List<RouteSourceFile>, buildConfig: Buil
 
     private fun functionParameterTypes(file: RouteSourceFile, function: RouteFunctionDecl): Map<String, String> {
         val open = parameterListOpen(file, function) ?: return emptyMap()
-        val close = balancedEnd(file.code, open).takeIf { it > open } ?: return emptyMap()
-        return callArguments(file.code, open, close).mapNotNull { text ->
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return emptyMap()
+        return callArguments(file, open, close).mapNotNull { text ->
             val parameter = if (file.isJava) javaSourceParameter(text) else kotlinSourceParameter(text)
             parameter?.let { it.name to text.substringAfter(':', text).trim().removePrefix("final").trim() }
         }.associate { (name, text) -> name to (if (file.isJava) text.substringBeforeLast(name).trim() else text) }
