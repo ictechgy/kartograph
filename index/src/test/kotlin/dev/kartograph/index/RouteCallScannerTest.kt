@@ -3342,6 +3342,407 @@ class RouteCallScannerTest {
     }
 
     @Test
+    fun `a value narrowed to another type parameter is called through that type parameter's invoke`() {
+        val wrappers = shadowingWrappers()
+        // 다른 타입 매개변수 `U`의 값도 `T`의 값과 같은 참조라고 확인한 자리에서는 `T`로 좁혀져 `T.invoke`로 풀린다. 좁혀지지 않은 자리(조건의
+        // 반대쪽, `==`로 견준 가지, 다른 타입과 견준 가지)의 호출은 전처럼 래퍼 호출이다.
+        write(
+            "src/main/kotlin/dev/example/narrow/identity/Aliased.kt",
+            """
+            package dev.example.narrow.identity
+            import dev.example.net.call
+            import kotlin.Boolean as T
+            class Example<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun <U : () -> String> same(call: U, other: T): Any {
+                    if (call === other) return call("/shadowed-in-the-identity-branch")
+                    return call("/real-after-the-identity-branch")
+                }
+                fun <U : () -> String> reversed(call: U, other: T): Any {
+                    if (other === call) return call("/shadowed-in-the-reversed-identity-branch")
+                    return call("/real-after-the-reversed-identity-branch")
+                }
+                fun <U : () -> String> early(call: U, other: T): Any {
+                    if (call !== other) return call("/real-before-the-early-return")
+                    return call("/shadowed-after-the-early-return")
+                }
+                fun <U : () -> String> thrown(call: U, other: T): Any {
+                    if (call !== other) throw IllegalStateException()
+                    return call("/shadowed-after-the-early-throw")
+                }
+                fun <U : () -> String> block(call: U, other: T): Any {
+                    if (call !== other) { return true }
+                    return call("/shadowed-after-the-early-return-block")
+                }
+                fun <U : () -> String> equal(call: U, other: T): Any {
+                    if (call == other) return call("/real-equality-does-not-narrow")
+                    return call("/real-after-equality")
+                }
+                fun <U : () -> String> cast(call: U): Any {
+                    call as T
+                    return call("/shadowed-after-the-cast")
+                }
+                fun <U : () -> String> expression(call: U, other: T): Any =
+                    if (call === other) call("/shadowed-in-the-identity-expression") else call("/real-in-the-else-of-the-identity-expression")
+            }
+            """,
+        )
+        // 견준 상대의 타입이 `T`가 아니면 `T.invoke`는 후보가 아니다. 확인만 하고 나가지 않으면 그 뒤는 좁혀지지 않는다.
+        write(
+            "src/main/kotlin/dev/example/narrow/identity/plain/Plain.kt",
+            """
+            package dev.example.narrow.identity.plain
+            import dev.example.net.call
+            class T
+            class Example<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun <U : () -> String> same(call: U, other: T): Any {
+                    if (call === other) return call("/shadowed-identity-beside-a-class-of-the-same-name")
+                    return call("/real-after-identity-beside-a-class-of-the-same-name")
+                }
+                fun <U : () -> String> otherKind(call: U, other: Any): Any {
+                    if (call === other) return call("/real-identity-with-a-value-of-another-type")
+                    return call("/real-after-identity-with-a-value-of-another-type")
+                }
+                fun <U : () -> String> passes(call: U, other: T): Any {
+                    if (call !== other) println()
+                    return call("/real-after-a-check-that-goes-on")
+                }
+                fun <U : () -> String> fails(call: U, other: T): Any {
+                    if (call !== other) error("different")
+                    return call("/shadowed-after-a-check-that-fails")
+                }
+                fun <U : () -> String> copied(call: U, other: T): Any {
+                    val copy = call
+                    if (copy !== other) return true
+                    return call("/shadowed-after-checking-another-name-of-the-value")
+                }
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-after-a-check-that-goes-on", "/real-after-equality", "/real-after-identity-beside-a-class-of-the-same-name",
+                "/real-after-identity-with-a-value-of-another-type", "/real-after-the-identity-branch", "/real-after-the-reversed-identity-branch",
+                "/real-before-the-early-return", "/real-equality-does-not-narrow", "/real-identity-with-a-value-of-another-type",
+                "/real-in-the-else-of-the-identity-expression",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a value narrowed to a subtype is called through the subtype's invoke`() {
+        val wrappers = shadowingWrappers()
+        // `Holder<Int>`의 `invoke`는 문자열을 받지 않지만 `Child`로 좁혀진 자리에서는 `Child.invoke(String)`으로 풀린다. 좁혀지지 않은 자리와,
+        // 문자열을 받는 `invoke`가 없는 하위 타입으로 좁혀진 자리의 호출은 전처럼 래퍼 호출이다.
+        write(
+            "src/main/kotlin/dev/example/narrow/subtype/Subtype.kt",
+            """
+            package dev.example.narrow.subtype
+            import dev.example.net.call
+            open class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            class Child : Holder<Int>() { operator fun invoke(path: String) = path.length }
+            class Plain : Holder<Int>()
+            fun early(call: Holder<Int>): Any {
+                if (call !is Child) return call("/real-before-the-early-return")
+                return call("/shadowed-after-the-early-return")
+            }
+            fun branches(call: Holder<Int>): Any {
+                if (call is Child) return call("/shadowed-in-the-subtype-branch")
+                return call("/real-after-the-subtype-branch")
+            }
+            fun blocks(call: Holder<Int>): Any {
+                if (call is Child) { return call("/shadowed-in-the-subtype-block") } else { return call("/real-in-the-else-block") }
+            }
+            fun required(call: Holder<Int>): Any {
+                require(call is Child)
+                return call("/shadowed-after-require")
+            }
+            fun checked(call: Holder<Int>): Any {
+                check(call is Child) { "child" }
+                return call("/shadowed-after-check")
+            }
+            fun cast(call: Holder<Int>): Any {
+                call as Child
+                return call("/shadowed-after-the-cast")
+            }
+            fun safeCast(call: Holder<Int>): Any {
+                val child = call as? Child ?: return false
+                return call("/shadowed-after-the-safe-cast")
+            }
+            fun subject(call: Holder<Int>): Any = when (call) {
+                is Child -> call("/shadowed-in-the-when-branch")
+                else -> call("/real-in-the-when-else")
+            }
+            fun plain(call: Holder<Int>): Any {
+                if (call !is Plain) return call("/real-before-narrowing-to-a-subtype-without-invoke")
+                return call("/real-narrowed-to-a-subtype-without-invoke")
+            }
+            fun ordinary(call: Holder<Int>) = call("/real-ordinary-holder")
+            fun identity(call: Holder<Int>, other: Child): Any {
+                if (call === other) return call("/shadowed-identity-with-the-subtype")
+                return call("/real-after-identity-with-the-subtype")
+            }
+            fun sameType(call: Holder<Int>, other: Holder<Int>): Any {
+                if (call === other) return call("/real-identity-with-the-same-type")
+                return call("/real-after-identity-with-the-same-type")
+            }
+            fun equality(call: Holder<Int>, other: Child): Any {
+                if (call == other) return call("/real-equality-with-the-subtype")
+                return call("/real-after-equality-with-the-subtype")
+            }
+            fun anyValue(call: Any): Any {
+                if (call !is Child) return false
+                return call("/shadowed-any-narrowed-to-the-subtype")
+            }
+            fun unrelated(call: Holder<Int>, other: Holder<Int>): Any {
+                if (other !is Child) return false
+                return call("/real-another-value-was-narrowed")
+            }
+            class Member(val call: Holder<Int>) {
+                fun narrowed(): Any {
+                    if (call !is Child) return false
+                    return call("/shadowed-property-after-the-early-return")
+                }
+                fun ordinary() = call("/real-ordinary-property")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-after-equality-with-the-subtype", "/real-after-identity-with-the-same-type", "/real-after-identity-with-the-subtype",
+                "/real-after-the-subtype-branch", "/real-another-value-was-narrowed", "/real-before-narrowing-to-a-subtype-without-invoke",
+                "/real-before-the-early-return", "/real-equality-with-the-subtype", "/real-identity-with-the-same-type", "/real-in-the-else-block",
+                "/real-in-the-when-else", "/real-narrowed-to-a-subtype-without-invoke", "/real-ordinary-holder", "/real-ordinary-property",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a narrowing that does not reach the call leaves the wrapper call`() {
+        val wrappers = shadowingWrappers()
+        // 좁힌 자리와 호출 사이에서 좁히지 않은 흐름과 만나면 Kotlin은 그 호출을 좁혀진 타입으로 풀지 않는다 — 다른 가지가 끝까지 가는 `if`,
+        // 닫힌 블록(람다, `for`, `else` 없는 `if`), 조건으로 쓰지 않은 `val`, `||`의 뒤쪽이다. 돌아오지 않는 가지를 지나면 좁혀진 채로 남는다.
+        write(
+            "src/main/kotlin/dev/example/narrow/flow/Flow.kt",
+            """
+            package dev.example.narrow.flow
+            import dev.example.net.call
+            open class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            class Child : Holder<Int>() { operator fun invoke(path: String) = path.length }
+            fun fail(): Nothing = throw IllegalStateException()
+            fun note() {}
+            fun both(call: Holder<Int>): Any {
+                if (call is Child) call("/shadowed-in-the-then-branch") else call("/real-in-the-else-branch")
+                return call("/real-after-both-branches")
+            }
+            fun elseLeaves(call: Holder<Int>): Any {
+                if (call is Child) note() else return false
+                return call("/shadowed-after-an-else-that-leaves")
+            }
+            fun elseIf(call: Holder<Int>, flag: Boolean): Any {
+                if (call is Child) { call("/shadowed-in-the-first-branch") } else if (flag) { call("/real-in-the-second-branch") }
+                return call("/real-after-the-branches")
+            }
+            fun goesOn(call: Holder<Int>): Any {
+                if (call !is Child) note()
+                return call("/real-after-a-check-that-goes-on")
+            }
+            fun stops(call: Holder<Int>): Any {
+                if (call !is Child) fail()
+                return call("/shadowed-after-a-check-that-never-returns")
+            }
+            fun closedIf(call: Holder<Int>, flag: Boolean): Any {
+                if (flag) { if (call !is Child) return false }
+                return call("/real-after-a-closed-branch")
+            }
+            fun closedIfElse(call: Holder<Int>, flag: Boolean): Any {
+                if (flag) { if (call !is Child) return false } else { return true }
+                return call("/shadowed-after-a-branch-whose-else-leaves")
+            }
+            fun closedElse(call: Holder<Int>, flag: Boolean): Any {
+                if (flag) { note() } else { if (call !is Child) return false }
+                return call("/real-after-a-closed-else")
+            }
+            fun eitherCondition(call: Holder<Int>, flag: Boolean): Any {
+                if (call is Child || flag) return call("/real-in-the-branch-of-an-or-condition")
+                return call("/real-after-the-branch-of-an-or-condition")
+            }
+            fun eitherLeaves(call: Holder<Int>, flag: Boolean): Any {
+                if (call !is Child || flag) return call("/real-in-the-branch-that-leaves")
+                return call("/shadowed-after-an-or-condition-that-leaves")
+            }
+            fun lambda(call: Holder<Int>): Any {
+                run { if (call !is Child) return false }
+                return call("/real-after-a-lambda")
+            }
+            fun loop(call: Holder<Int>, items: List<Int>): Any {
+                for (item in items) {
+                    if (call !is Child) continue
+                    call("/shadowed-in-the-loop-after-continue")
+                }
+                return call("/real-after-the-loop")
+            }
+            fun whileLoop(call: Holder<Int>): Any {
+                while (call is Child) { return call("/shadowed-in-the-while-body") }
+                return call("/real-after-the-while-loop")
+            }
+            fun tried(call: Holder<Int>): Any {
+                try { if (call !is Child) return false } catch (e: IllegalStateException) { note() }
+                return call("/real-after-a-try-whose-catch-goes-on")
+            }
+            fun flag(call: Holder<Int>): Any {
+                val isChild = call is Child
+                if (isChild) return call("/shadowed-in-the-branch-of-a-stored-check")
+                return call("/real-after-the-branch-of-a-stored-check")
+            }
+            fun unusedFlag(call: Holder<Int>): Any {
+                val isChild = call is Child
+                return call("/real-after-a-stored-check-nobody-reads")
+            }
+            fun negatedFlag(call: Holder<Int>): Any {
+                val isChild = call is Child
+                if (!isChild) return false
+                return call("/shadowed-after-a-negated-stored-check")
+            }
+            fun either(call: Holder<Int>): Any = call is Child || call("/real-on-the-right-of-or").isEmpty()
+            fun also(call: Holder<Int>): Any = call is Child && call("/shadowed-on-the-right-of-and") > 0
+            fun branch(call: Holder<Int>): Any {
+                when (call) { is Child -> note(); else -> note() }
+                return call("/real-after-a-when-whose-branches-go-on")
+            }
+            fun branchLeaves(call: Holder<Int>): Any {
+                when (call) { is Child -> note(); else -> return false }
+                return call("/shadowed-after-a-when-whose-else-leaves")
+            }
+            fun scoped(call: Holder<Int>): Any {
+                (call as? Child)?.let { return call("/shadowed-in-the-scope-of-a-safe-cast") }
+                return call("/real-after-the-scope-of-a-safe-cast")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-after-a-check-that-goes-on", "/real-after-a-closed-branch", "/real-after-a-closed-else", "/real-after-a-lambda",
+                "/real-after-a-stored-check-nobody-reads", "/real-after-a-try-whose-catch-goes-on", "/real-after-a-when-whose-branches-go-on",
+                "/real-after-both-branches", "/real-after-the-branch-of-a-stored-check", "/real-after-the-branch-of-an-or-condition",
+                "/real-after-the-branches", "/real-after-the-loop", "/real-after-the-scope-of-a-safe-cast", "/real-after-the-while-loop",
+                "/real-in-the-branch-of-an-or-condition", "/real-in-the-branch-that-leaves", "/real-in-the-else-branch", "/real-in-the-second-branch",
+                "/real-on-the-right-of-or",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a type alias of the package comes before the standard type of the same name`() {
+        val wrappers = shadowingWrappers()
+        // 같은 패키지의 `typealias Number = String`은 암시적으로 import한 `kotlin.Number`보다 먼저다: `Holder<Number>`의 `invoke`는 문자열을
+        // 받는다. 별칭이 가리키는 타입을 따라가므로 `typealias Number = kotlin.Int`면 전처럼 받지 않는다.
+        write(
+            "src/main/kotlin/dev/example/alias/same/Same.kt",
+            """
+            package dev.example.alias.same
+            import dev.example.net.call
+            typealias Number = String
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun use(call: Holder<Number>) = call("/shadowed-by-holder-of-the-alias-of-text")
+            fun qualified(call: Holder<kotlin.Number>) = call("/real-holder-of-the-qualified-standard-type")
+            fun packageQualified(call: Holder<dev.example.alias.same.Number>) = call("/shadowed-by-holder-of-the-qualified-alias")
+            class Lists {
+                operator fun <P> MutableList<P>.invoke(path: P) = path.toString().length
+                fun use(call: MutableList<Number>) = call("/shadowed-by-mutable-list-of-the-alias-of-text")
+                fun qualified(call: MutableList<kotlin.Number>) = call("/real-mutable-list-of-the-qualified-standard-type")
+            }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/same/Other.kt",
+            """
+            package dev.example.alias.same
+            import dev.example.net.call
+            fun otherFile(call: Holder<Number>) = call("/shadowed-by-the-alias-in-another-file-of-the-package")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/whole/Whole.kt",
+            """
+            package dev.example.alias.whole
+            import dev.example.net.call
+            typealias Number = kotlin.Int
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun use(call: Holder<Number>) = call("/real-holder-of-the-alias-of-int")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/imported/Imported.kt",
+            """
+            package dev.example.alias.imported
+            import dev.example.net.call
+            import kotlin.String as Number
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun use(call: Holder<Number>) = call("/shadowed-by-holder-of-the-import-alias-of-text")
+            """,
+        )
+        // 다른 패키지의 별칭은 import하지 않으면 보이지 않고, 별표 import한 별칭과 다른 파일의 `private` 별칭도 `kotlin.Number`를 가리지 않는다.
+        write(
+            "src/main/kotlin/dev/example/alias/hidden/Hidden.kt",
+            """
+            package dev.example.alias.hidden
+            import dev.example.net.call
+            private typealias Number = String
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun own(call: Holder<Number>) = call("/shadowed-by-the-private-alias-in-its-own-file")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/hidden/Other.kt",
+            """
+            package dev.example.alias.hidden
+            import dev.example.net.call
+            fun otherFile(call: Holder<Number>) = call("/real-private-alias-of-another-file")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/elsewhere/Elsewhere.kt",
+            """
+            package dev.example.alias.elsewhere
+            import dev.example.net.call
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun use(call: Holder<Number>) = call("/real-alias-of-another-package-is-not-visible")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/alias/starred/Starred.kt",
+            """
+            package dev.example.alias.starred
+            import dev.example.net.call
+            import dev.example.alias.same.*
+            class Box<P> { operator fun invoke(path: P) = path.toString().length }
+            fun use(call: Box<Number>) = call("/real-star-imported-alias-does-not-hide-the-standard-type")
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-alias-of-another-package-is-not-visible", "/real-holder-of-the-alias-of-int", "/real-holder-of-the-qualified-standard-type",
+                "/real-mutable-list-of-the-qualified-standard-type", "/real-private-alias-of-another-file",
+                "/real-star-imported-alias-does-not-hide-the-standard-type",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
     fun `an invoke that cannot take the call's arguments does not shadow the wrapper`() {
         val wrappers = shadowingWrappers()
         write(

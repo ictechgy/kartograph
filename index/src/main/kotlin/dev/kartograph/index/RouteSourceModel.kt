@@ -228,6 +228,22 @@ internal class RouteSourceFile(
     /** `typealias`로 선언한 이름이다. 어느 타입인지는 풀지 않는다. */
     val typeAliases: Set<String> by lazy { if (isJava) emptySet() else TYPE_ALIAS.findAll(masked).mapTo(HashSet()) { it.groupValues[1] } }
 
+    /** 반환 타입을 `Nothing`으로 적은 함수의 이름이다. 그런 함수를 부른 뒤로는 흐름이 이어지지 않는다. */
+    val neverReturningFunctions: Set<String> by lazy {
+        if (isJava) emptySet() else functions.filterTo(ArrayList()) { function ->
+            val close = functionParameterListOpen(function.start + 3)?.let { balancedEnd(this, it) } ?: return@filterTo false
+            close > 0 && NOTHING_RESULT.matchesAt(masked, close + 1)
+        }.mapTo(HashSet()) { it.name }
+    }
+
+    /** `typealias`로 선언한 이름 → 그 선언들이다(`typealias Number = String`). 가리키는 타입 표기는 원문 그대로다. */
+    val typeAliasDeclarations: Map<String, List<TypeAliasDecl>> by lazy {
+        if (isJava) emptyMap() else TYPE_ALIAS_DECLARATION.findAll(masked).groupBy({ it.groupValues[1] }) { match ->
+            val target = masked.substring(match.range.last + 1, statementEnd(match.range.last + 1)).trim()
+            TypeAliasDecl(match.range.first, generic = match.groupValues[2].isNotEmpty(), target)
+        }
+    }
+
     /**
      * 수신 객체 람다(`with(x) {…}`, `x.run {…}`, `x.apply {…}`)의 몸체 범위다. HTTP 라이브러리 빌더의 사슬(`Retrofit.Builder().apply {…}`)은
      * 앱이 쓰는 이름의 속성이 없으므로 뺀다.
@@ -464,6 +480,326 @@ internal class RouteSourceFile(
     fun implicitReceivers(offset: Int): List<ImplicitReceiver> =
         enclosingFunctions(offset).filter { it.isExtension }.map { ImplicitReceiver(it.receiverType, null, it.start, it.receiverArguments) } +
             receiverLambdas.filter { offset in it.body }.map { ImplicitReceiver(null, it.expression, it.start) }
+
+    /**
+     * [use]에서 부르는 값(그 자리의 이름)이 선언한 타입보다 좁혀졌을 수 있게 하는 검사와 캐스트들이다 — 그 값이나 그 값의 다른
+     * 이름(`val copy = call`)을 `===`·`!==`로 견줬거나, `is`·`!is`로 검사했거나(`when (call) { is Child -> … }` 포함), `as`로 캐스트했다.
+     * Kotlin은 그 뒤의 `call(…)`을 좁혀진 타입의 `invoke`로 풀 수 있다. 감싸는 가장 바깥 함수(없으면 타입 몸체)의 시작부터 [use]까지
+     * 읽는다. [neverReturning]은 돌아오지 않는 함수(`error`, 반환 타입이 `Nothing`인 함수)의 이름이다.
+     *
+     * 좁히지 않는다고 증명한 자리만 뺀다([narrows]). 그 밖에는 모두 좁혀졌을 수 있다고 본다:
+     * - `if (call === other) A else B`처럼 참일 때 좁히는 조건은 `B`를 좁히지 않고, `else`가 없거나 `B`가 끝까지 가면 `if` 문 뒤도
+     *   좁히지 않는다. `B`가 `return`하면 그 뒤는 좁혀졌다.
+     * - `if (call !is Child) A`처럼 거짓일 때 좁히는 조건은 `A`를 좁히지 않고, `A`가 끝까지 가면 `if` 문 뒤도 좁히지 않는다.
+     * - `when`의 가지도 같다. 참일 때 좁히는 가지는 뒤의 가지들을, 거짓일 때 좁히는 가지는 자기 몸체를 좁히지 않는다.
+     * - `val same = call === other`는 `if (same)`으로만 쓰면 그 `if`가 위와 같다. `var`에 담은 조건은 좁히지 않는다.
+     * - `call is Child || call(…)`, `call !is Child && call(…)`의 뒤쪽은 좁히지 않는다.
+     * - 검사한 자리를 감싼 블록이 호출 앞에서 닫혔고 좁히지 않은 흐름과 만나면 좁히지 않는다([reaches]).
+     * - `while (call is Child) { … }`는 `break`가 없으면 그 뒤를 좁히지 않고, `(call as? Child)?.let { … }`도 그 문장 뒤를 좁히지 않는다.
+     * 조건은 이름과 `===`·`is`를 `&&`로 이었거나 이름과 `!==`·`!is`를 `||`로 이은 것만 그렇게 읽는다. 반대로 이은 조건
+     * (`call is Child || flag`)은 어느 쪽도 좁히지 않는다. 부정(`!(…)`)과 `require`의 조건은 그 뒤로 좁혀졌을 수 있다고 본다.
+     */
+    fun narrowings(use: Int, neverReturning: Set<String>): List<Narrowing> {
+        if (isJava) return emptyList()
+        val name = IDENTIFIER.matchAt(masked, use)?.value ?: return emptyList()
+        val start = enclosingFunctions(use).lastOrNull()?.start ?: memberScopeTypes(use).firstOrNull()?.bodyStart?.coerceAtLeast(0) ?: 0
+        if (start >= use || !NARROWING_OPERATOR.containsMatchIn(masked.substring(start, use))) return emptyList()
+        // 같은 값의 다른 이름이다. Kotlin은 `val copy = call` 뒤 `copy`의 검사를 `call`에도 적용한다.
+        val names = hashSetOf(name)
+        val copies = ALIAS_DECLARATION.findAll(masked, start).takeWhile { it.range.first < use }
+            .map { it.groupValues[1] to it.groupValues[2] }.toList()
+        do {
+            val known = names.size
+            copies.forEach { (declared, source) -> if (declared in names) names += source else if (source in names) names += declared }
+        } while (names.size > known)
+        val value = "(?:${names.joinToString("|") { Regex.escape(it) }})"
+        val tokens = ArrayList<NarrowingToken>()
+        fun collect(pattern: String, token: (MatchResult) -> NarrowingToken) =
+            Regex(pattern).findAll(masked, start).takeWhile { it.range.first < use }.mapTo(tokens, token)
+        // 견준 상대가 이름 하나면 그 이름을 남긴다. `null`과 견준 것은 하위 타입으로 좁히지 않는다.
+        fun identity(match: MatchResult, operator: String, operand: String) =
+            NarrowingToken(if (operand == "null") -1 else match.range.first, operator == "===", null, operand.ifEmpty { null })
+        collect("\\b$value\\s*(!==|===)\\s*(?:([A-Za-z_]\\w*)\\b(?!\\s*(?:[.(\\[<]|\\?\\.|!!)))?") {
+            identity(it, it.groupValues[1], it.groupValues[2])
+        }
+        collect("(?:(?<![\\w.])([A-Za-z_]\\w*)\\s*)?(!==|===)\\s*(?:this\\s*\\.\\s*)?$value\\b(?!\\s*[.(\\[])") {
+            identity(it, it.groupValues[2], it.groupValues[1])
+        }
+        collect("\\b$value(?:\\s+is|\\s*!is)\\b") { NarrowingToken(it.range.first, '!' !in it.value, typeTextAt(it.range.last + 1)) }
+        collect("\\b$value\\s+as\\b\\??") { NarrowingToken(it.range.first, null, typeTextAt(it.range.last + 1), safe = it.value.endsWith('?')) }
+        // `when (call) { is Child -> … }`의 `is`는 앞에 값을 적지 않는다.
+        val subjects = Regex("\\bwhen\\s*\\(\\s*(?:va[lr]\\s+\\w+\\s*=\\s*)?(?:this\\s*\\.\\s*)?$value\\s*\\)").findAll(masked, start)
+            .takeWhile { it.range.first < use }.mapTo(HashSet()) { skipWhitespace(it.range.last + 1) }
+        if (subjects.isNotEmpty()) {
+            collect("!?\\bis\\b") { match ->
+                val before = skipWhitespaceBack(match.range.first - 1)
+                val bare = enclosingOpen(match.range.first, start) in subjects &&
+                    (masked[before] in "{,;" || '\n' in masked.substring(before + 1, match.range.first))
+                NarrowingToken(if (bare) match.range.first else -1, !match.value.startsWith('!'), typeTextAt(match.range.last + 1))
+            }
+        }
+        return tokens.filter { it.offset >= 0 && narrows(it, use, start, neverReturning) }.distinctBy { it.offset }
+            .map { Narrowing(it.type, it.offset, it.operand) }
+    }
+
+    /**
+     * 좁히는 검사 하나다. [positive]는 참일 때 좁히는지(`===`, `is`)이고 캐스트면 null이다. [type]은 읽은 타입 표기이고, [operand]는
+     * `===`·`!==`로 견준 상대의 이름이다. [safe]는 `as?`다.
+     */
+    private class NarrowingToken(val offset: Int, val positive: Boolean?, val type: String?, val operand: String? = null, val safe: Boolean = false)
+
+    /** [from] 뒤에 적은 타입 표기다(`pkg.Child<Int>?`). 이름으로 시작하지 않으면(함수 타입 등) null이다. */
+    private fun typeTextAt(from: Int): String? {
+        val begin = skipWhitespace(from)
+        var end = (QUALIFIED_NAME.matchAt(masked, begin) ?: return null).range.last + 1
+        if (masked.getOrNull(end) == '<') end = (angleEnd(masked, end).takeIf { it > end } ?: return null) + 1
+        if (masked.getOrNull(end) == '?') end++
+        return masked.substring(begin, end)
+    }
+
+    /** [token]의 검사가 [use]에서 값을 좁혔을 수 있는지 본다([narrowings]). 좁히지 않는다고 증명한 때만 거짓이다. */
+    private fun narrows(token: NarrowingToken, use: Int, start: Int, neverReturning: Set<String>): Boolean {
+        val positive = token.positive
+            ?: return !(token.safe && discarded(token.offset, use, start)) && reaches(token.offset, use, start, neverReturning)
+        if (skippedBy(token.offset, positive, use)) return false
+        val condition = if (positive) POSITIVE_CONDITION else NEGATIVE_CONDITION
+        // `call is Child || flag`는 참이어도, `call !is Child && flag`는 거짓이어도 값을 좁히지 않는다.
+        val neither = if (positive) POSITIVE_ALTERNATIVES else NEGATIVE_CONJUNCTION
+        val open = enclosingOpen(token.offset, start)
+        if (open >= 0 && masked[open] == '(' && keywordEndsAt(skipWhitespaceBack(open - 1), "if")) {
+            val close = balancedEnd(this, open).takeIf { it > open } ?: return true
+            if (use > close && neither.matches(masked.substring(open + 1, close))) return false
+            if (use <= close || !condition.matches(masked.substring(open + 1, close))) return reaches(token.offset, use, start, neverReturning)
+            return branchNarrows(close, positive, use, neverReturning) ?: reaches(open, use, start, neverReturning)
+        }
+        if (open >= 0 && masked[open] == '(' && keywordEndsAt(skipWhitespaceBack(open - 1), "while")) {
+            // `while (call is Child) { … }`의 몸체는 좁혀졌고, `break`가 없으면 그 뒤는 조건이 거짓이다. `do … while`은 읽지 않는다.
+            val close = balancedEnd(this, open).takeIf { it > open } ?: return true
+            val body = skipWhitespace(close + 1)
+            if (use > close && masked.getOrNull(body) == '{' && neither.matches(masked.substring(open + 1, close))) return false
+            if (use > close && masked.getOrNull(body) == '{' && condition.matches(masked.substring(open + 1, close))) {
+                val end = braceEnd(body).takeIf { it > body } ?: return true
+                if (use < end) return positive
+                if (positive && !LOOP_JUMP.containsMatchIn(masked.substring(body, end))) return false
+            }
+            return reaches(token.offset, use, start, neverReturning)
+        }
+        if (open >= 0 && masked[open] == '{' && opensWhen(open)) {
+            val line = masked.lastIndexOfAny(charArrayOf('\n', ';', '{'), token.offset) + 1
+            val arrow = masked.indexOf("->", token.offset)
+            val branch = arrow in token.offset until use && '\n' !in masked.substring(token.offset, arrow)
+            if (branch && neither.matches(masked.substring(line, arrow))) return false
+            if (branch && condition.matches(masked.substring(line, arrow))) {
+                val bodyStart = skipWhitespace(arrow + 2)
+                val bodyEnd = bodyEnd(bodyStart) ?: return true
+                if (use < bodyEnd) return positive
+                val whenEnd = braceEnd(open).takeIf { it >= bodyEnd } ?: return true
+                if (use < whenEnd) return !positive
+                // `when` 뒤다. 좁히지 않은 가지가 끝까지 가면 좁혀지지 않는다.
+                val unnarrowed = if (positive) !ESCAPING_JUMP.containsMatchIn(masked.substring(bodyStart, bodyEnd)) &&
+                    completes(open + 1, line, neverReturning) && completes(bodyEnd, whenEnd, neverReturning)
+                else !ESCAPING_JUMP.containsMatchIn(masked.substring(bodyEnd, whenEnd)) && completes(bodyStart, bodyEnd, neverReturning)
+                if (unnarrowed) return false
+            }
+            return reaches(token.offset, use, start, neverReturning)
+        }
+        // `val same = call === other`는 그 이름을 조건으로 쓴 자리에서 좁힌다.
+        val line = masked.lastIndexOf('\n', token.offset) + 1
+        val flag = FLAG_DECLARATION.matchEntire(masked.substring(line, statementEnd(line)))
+            ?.takeIf { condition.matches(it.groupValues[3]) || neither.matches(it.groupValues[3]) }
+            ?: return reaches(token.offset, use, start, neverReturning)
+        if (flag.groupValues[1] == "var" || neither.matches(flag.groupValues[3])) return false
+        val tests = Regex("\\b${Regex.escape(flag.groupValues[2])}\\b").findAll(masked, statementEnd(line)).takeWhile { it.range.first < use }
+        return tests.any { test ->
+            val before = skipWhitespaceBack(test.range.first - 1)
+            val close = skipWhitespace(test.range.last + 1)
+            val tested = masked.getOrNull(before) == '(' && masked.getOrNull(close) == ')' && keywordEndsAt(skipWhitespaceBack(before - 1), "if")
+            if (!tested) return@any true
+            branchNarrows(close, positive, use, neverReturning) ?: reaches(before, use, start, neverReturning)
+        }
+    }
+
+    /**
+     * [offset]의 `as?`가 결과를 버리는 문장 `(call as? Child)?.let { … }`의 것이고 [use]가 그 문장 뒤인지 본다. 그 뒤로는 캐스트가
+     * 성공했는지 모른다. `?:`가 있는 문장은 읽지 않는다(`?: return`).
+     */
+    private fun discarded(offset: Int, use: Int, start: Int): Boolean {
+        val open = enclosingOpen(offset, start).takeIf { it >= 0 && masked[it] == '(' } ?: return false
+        val before = skipWhitespaceBack(open - 1)
+        val newline = masked.lastIndexOf('\n', open)
+        if (before >= 0 && masked[before] !in "{};" && (newline < before || continuesAfter(newline))) return false
+        val close = balancedEnd(this, open).takeIf { it > open } ?: return false
+        val end = statementEnd(close + 1)
+        return masked.startsWith("?.", skipWhitespace(close + 1)) && use >= end && "?:" !in masked.substring(close, end)
+    }
+
+    /**
+     * 조건이 [positive]이면 참일 때, 아니면 거짓일 때 값을 좁히는 `if`가 그 뒤의 [use]에서 값을 좁혔는지다. [close]는 조건을 닫는
+     * 괄호다. `if` 문 뒤로도 좁힌 값이 이어질 수 있으면 null이다 — 좁히지 않은 쪽 가지가 끝까지 가지 않거나(`return`), 좁힌 쪽에
+     * `break`·`continue`가 있다. 가지의 끝을 읽지 못하면 좁혔다고 본다.
+     */
+    private fun branchNarrows(close: Int, positive: Boolean, use: Int, neverReturning: Set<String>): Boolean? {
+        val thenStart = skipWhitespace(close + 1)
+        val thenEnd = bodyEnd(thenStart) ?: return true
+        if (use < thenEnd) return positive
+        val afterThen = skipWhitespace(thenEnd)
+        val otherwise = keywordStartsAt(afterThen, "else")
+        val elseStart = if (otherwise) skipWhitespace(afterThen + 4) else thenEnd
+        val elseEnd = if (otherwise) bodyEnd(elseStart) ?: return true else thenEnd
+        if (use < elseEnd) return !positive
+        val narrowed = if (positive) masked.substring(thenStart, thenEnd) else masked.substring(elseStart, elseEnd)
+        if (ESCAPING_JUMP.containsMatchIn(narrowed)) return null
+        return if (if (positive) completes(elseStart, elseEnd, neverReturning) else completes(thenStart, thenEnd, neverReturning)) false else null
+    }
+
+    /**
+     * [from]에서 시작하는 가지 몸체가 끝난 바로 뒤 위치다. 중괄호 몸체면 닫는 중괄호 뒤이고, `if`면 그 마지막 가지의 끝이고, 아니면 그
+     * 문장의 끝이나 같은 문장의 `else` 앞이다. 중괄호 없는 몸체에 다른 제어문이 있으면 끝을 읽지 않는다(null).
+     */
+    private fun bodyEnd(from: Int): Int? {
+        if (masked.getOrNull(from) == '{') return braceEnd(from).takeIf { it > from }?.plus(1)
+        if (keywordStartsAt(from, "if")) {
+            // `else if (…) … else …`는 마지막 가지까지가 한 몸체다.
+            val open = skipWhitespace(from + 2).takeIf { masked.getOrNull(it) == '(' } ?: return null
+            val thenEnd = bodyEnd(skipWhitespace((balancedEnd(this, open).takeIf { it > open } ?: return null) + 1)) ?: return null
+            val after = skipWhitespace(thenEnd)
+            return if (keywordStartsAt(after, "else")) bodyEnd(skipWhitespace(after + 4)) else thenEnd
+        }
+        val text = masked.substring(from, statementEnd(from))
+        val body = text.substring(0, ELSE_KEYWORD.find(text)?.range?.first ?: text.length)
+        return if (CONTROL_KEYWORD.containsMatchIn(body)) null else from + body.length
+    }
+
+    /**
+     * [from]..[to]의 문장들이 값을 좁히지 않고 끝까지 가는지 본다 — 뛰는 문장(`return`, `throw`, `break`, `continue`)도, 돌아오지 않는
+     * 함수의 이름([neverReturning])도, 값을 좁히는 연산자도 없다. 빈 범위는 끝까지 간다.
+     */
+    private fun completes(from: Int, to: Int, neverReturning: Set<String>): Boolean {
+        val text = masked.substring(from, to)
+        return !JUMP_KEYWORD.containsMatchIn(text) && !NARROWING_OPERATOR.containsMatchIn(text) &&
+            IDENTIFIER.findAll(text).none { it.value in neverReturning }
+    }
+
+    /**
+     * [from]의 검사 뒤에 같은 식에서 `||`나 `&&`로 이은 [use]가 그 검사가 좁히지 않은 쪽인지 본다: `call is Child || call(…)`의 뒤쪽은
+     * 앞이 거짓일 때만, `call !is Child && call(…)`의 뒤쪽은 앞이 참일 때만 계산한다. 같은 줄, 같은 괄호 안에서만 읽는다.
+     */
+    private fun skippedBy(from: Int, positive: Boolean, use: Int): Boolean {
+        var depth = 0
+        var joined = false
+        var index = from
+        while (index < use) {
+            val char = masked[index]
+            when (char) {
+                '(', '[' -> depth++
+                ')', ']' -> if (--depth < 0) return false
+                '\n', ';', '{', '}' -> return false
+                '-' -> if (masked.getOrNull(index + 1) == '>') return false
+                '&', '|' -> if (depth == 0 && masked.getOrNull(index + 1) == char) {
+                    // 첫 연산자가 좁히지 않는 쪽이어야 한다. `a !is T && b || call(…)`의 `||` 뒤는 `a`가 `T`일 때도 계산한다.
+                    if (if (joined) char == '|' && !positive else (char == '|') != positive) return false
+                    joined = true
+                    index++
+                }
+            }
+            index++
+        }
+        return joined
+    }
+
+    /**
+     * [anchor]에서 좁힌 값이 [use]까지 이어질 수 있는지 본다. 그 사이에 닫힌 블록이 좁히지 않은 흐름과 다시 만나는 것이면([merges])
+     * 이어지지 않는다.
+     */
+    private fun reaches(anchor: Int, use: Int, start: Int, neverReturning: Set<String>): Boolean {
+        var open = enclosingOpen(anchor, start)
+        while (open >= 0) {
+            if (masked[open] == '{') {
+                val close = braceEnd(open)
+                if (close < open || close >= use) return true
+                if (merges(open, close, neverReturning)) return false
+            }
+            open = enclosingOpen(open, start)
+        }
+        return true
+    }
+
+    /**
+     * [open]..[close]의 블록 안에서 좁힌 값이 블록 뒤에서는 좁히지 않은 흐름과 만나는지 본다:
+     * - 람다, 지역 함수, 타입의 몸체다. Kotlin은 그 안에서 좁힌 것을 밖으로 내보내지 않는다(`run { require(call is Child) }`).
+     * - `for`의 몸체다. 한 번도 돌지 않을 수 있다.
+     * - `if`의 가지이고 다른 쪽 가지가 없거나 끝까지 간다([completes]). `try`의 블록이고 바로 뒤의 `catch`가 끝까지 간다.
+     * 블록에 `break`·`continue`가 있으면 좁힌 값이 그리로 나갈 수 있어 만난다고 보지 않는다(`for`는 레이블 붙은 것만 밖으로 나간다).
+     * `while`·`do`·`finally`·`when`·`init`의 블록은 읽지 않는다.
+     */
+    private fun merges(open: Int, close: Int, neverReturning: Set<String>): Boolean {
+        val block = masked.substring(open, close + 1)
+        val contained = !LOOP_JUMP.containsMatchIn(block)
+        val before = skipWhitespaceBack(open - 1)
+        if (before < 0 || masked.startsWith("->", before - 1)) return false
+        if (masked[before] == ')') {
+            val head = parenOpen(before).takeIf { it >= 0 } ?: return false
+            return when (skipWhitespaceBack(head - 1).let { if (it < 0) "" else wordEndingAt(it) }) {
+                "for" -> !LABELED_LOOP_JUMP.containsMatchIn(block)
+                "while", "when", "catch" -> false
+                "if" -> contained && skipWhitespace(close + 1).let { after ->
+                    if (!keywordStartsAt(after, "else")) return@let true
+                    val elseStart = skipWhitespace(after + 4)
+                    bodyEnd(elseStart)?.let { completes(elseStart, it, neverReturning) } == true
+                }
+                else -> contained
+            }
+        }
+        return when (wordEndingAt(before)) {
+            "finally", "do", "when", "init" -> false
+            "try" -> contained && skipWhitespace(close + 1).let { after ->
+                if (!masked.startsWith("catch", after)) return@let false
+                val handler = masked.indexOf('(', after).takeIf { it >= 0 }?.let { skipWhitespace(balancedEnd(this, it) + 1) } ?: return@let false
+                masked.getOrNull(handler) == '{' && braceEnd(handler).let { it > handler && completes(handler + 1, it, neverReturning) }
+            }
+            "else" -> contained && skipWhitespaceBack(before - 4).let { thenClose ->
+                val thenOpen = if (thenClose >= 0 && masked[thenClose] == '}') enclosingOpen(thenClose, 0) else -1
+                thenOpen >= 0 && completes(thenOpen + 1, thenClose, neverReturning)
+            }
+            else -> contained
+        }
+    }
+
+    /** [close]의 `)`와 짝이 되는 `(`의 위치다. 없으면 -1이다. */
+    private fun parenOpen(close: Int): Int {
+        var depth = 0
+        for (index in close downTo 0) {
+            if (masked[index] == ')') depth++ else if (masked[index] == '(' && --depth == 0) return index
+        }
+        return -1
+    }
+
+    /** [from] 앞에서 아직 닫히지 않은 가장 가까운 여는 괄호(`(`, `[`, `{`)의 위치다. [start] 뒤에 없으면 -1이다. */
+    private fun enclosingOpen(from: Int, start: Int): Int {
+        var depth = 0
+        for (index in from - 1 downTo start) when (masked[index]) {
+            ')', ']', '}' -> depth++
+            '(', '[', '{' -> if (depth == 0) return index else depth--
+        }
+        return -1
+    }
+
+    /** [last]에서 끝나는 낱말이 [keyword]인지 본다. */
+    private fun keywordEndsAt(last: Int, keyword: String): Boolean {
+        val begin = last - keyword.length + 1
+        return begin >= 0 && masked.startsWith(keyword, begin) && masked.getOrNull(begin - 1)?.let(Character::isJavaIdentifierPart) != true
+    }
+
+    /** [from]에서 낱말 [keyword]가 시작하는지 본다. */
+    private fun keywordStartsAt(from: Int, keyword: String): Boolean =
+        masked.startsWith(keyword, from) && masked.getOrNull(from + keyword.length)?.let(Character::isJavaIdentifierPart) != true
+
+    /** [brace]가 `when (…) {`나 `when {`의 몸체를 여는지 본다. */
+    private fun opensWhen(brace: Int): Boolean {
+        var last = skipWhitespaceBack(brace - 1)
+        if (masked.getOrNull(last) == ')') last = skipWhitespaceBack(parenOpen(last) - 1)
+        return last >= 0 && keywordEndsAt(last, "when")
+    }
 
     /**
      * [offset]이 람다나 이름 없는 함수 안일 수 없는지 본다 — 그것을 감싸는 중괄호가 모두 타입이나 이름 있는 함수의 몸체이고, [from]
@@ -1765,6 +2101,36 @@ internal class RouteSourceFile(
         val CHAIN_LINK = setOf('.', '(', '{', '[')
         val LIBRARY_CHAIN = Regex("^\\s*(?:\\w+\\s*\\.\\s*)*(?:Retrofit|OkHttpClient|Request|HttpUrl|WebClient|RestClient|RestTemplate|RestTemplateBuilder)\\b")
         val TYPE_ALIAS = Regex("\\btypealias\\s+([A-Za-z_]\\w*)")
+        val TYPE_ALIAS_DECLARATION = Regex("\\btypealias\\s+([A-Za-z_]\\w*)\\s*(<[^=]*>)?\\s*=")
+        val QUALIFIED_NAME = Regex("[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*")
+        /** 값의 타입을 좁힐 수 있는 연산자다([narrowings]). 없으면 더 읽지 않는다. */
+        val NARROWING_OPERATOR = Regex("===|!==|\\bis\\b|\\bas\\b")
+        /** 다른 이름 하나로 초기화한 지역 선언이다(`val copy = call`). */
+        val ALIAS_DECLARATION = Regex("\\bva[lr]\\s+([A-Za-z_]\\w*)\\s*(?::[^=\\n]*)?=\\s*(?:this\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*(?=[\\n;)}]|$)")
+        private const val CONDITION_PATH = "(?:this\\s*\\.\\s*)?[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*"
+        private const val CONDITION_TYPE = "[A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*(?:<[^()&|!=]*>)?\\??"
+        private const val POSITIVE_OPERAND = "(?:$CONDITION_PATH(?:\\s*===\\s*$CONDITION_PATH|\\s+is\\s+$CONDITION_TYPE)?|is\\s+$CONDITION_TYPE)"
+        private const val NEGATIVE_OPERAND = "(?:$CONDITION_PATH(?:\\s*!==\\s*$CONDITION_PATH|\\s*!is\\s+$CONDITION_TYPE)?|!is\\s+$CONDITION_TYPE)"
+        /** 참일 때 값을 좁히는 조건이다: 이름, `a === b`, `a is T`를 `&&`로 이었다. */
+        val POSITIVE_CONDITION = Regex("\\s*$POSITIVE_OPERAND(?:\\s*&&\\s*$POSITIVE_OPERAND)*\\s*")
+        /** 그것들을 `||`(`when` 가지의 `,`)로 이은 조건이다. 참이어도 어느 쪽이 참인지 모른다. */
+        val POSITIVE_ALTERNATIVES = Regex("\\s*$POSITIVE_OPERAND(?:\\s*(?:\\|\\||,)\\s*$POSITIVE_OPERAND)+\\s*")
+        /** 거짓일 때 값을 좁히는 조건이다: 이름, `a !== b`, `a !is T`를 `||`(`when` 가지의 `,`)로 이었다. */
+        val NEGATIVE_CONDITION = Regex("\\s*$NEGATIVE_OPERAND(?:\\s*(?:\\|\\||,)\\s*$NEGATIVE_OPERAND)*\\s*")
+        /** 그것들을 `&&`로 이은 조건이다. 거짓이어도 어느 쪽이 거짓인지 모른다. */
+        val NEGATIVE_CONJUNCTION = Regex("\\s*$NEGATIVE_OPERAND(?:\\s*&&\\s*$NEGATIVE_OPERAND)+\\s*")
+        /** 중괄호 없는 몸체가 한 문장보다 길 수 있다는 표시다. 그런 몸체는 끝을 읽지 않는다. */
+        val CONTROL_KEYWORD = Regex("\\b(?:if|when|try|for|while|do|else)\\b")
+        /** 함수 밖으로 나가지 않고 다른 자리로 뛰는 문장이다. 좁힌 값이 그 자리로 간다. */
+        val ESCAPING_JUMP = Regex("\\b(?:break|continue)\\b|\\breturn\\s*@")
+        val JUMP_KEYWORD = Regex("\\b(?:return|throw|break|continue)\\b")
+        val LOOP_JUMP = Regex("\\b(?:break|continue)\\b")
+        val LABELED_LOOP_JUMP = Regex("\\b(?:break|continue)\\s*@")
+        val ELSE_KEYWORD = Regex("\\belse\\b")
+        /** 조건 하나를 담은 선언이다(`val same = call === other`). */
+        val FLAG_DECLARATION = Regex("\\s*(va[lr])\\s+([A-Za-z_]\\w*)\\s*(?::\\s*Boolean\\s*)?=([^\\n]*)")
+        /** 반환 타입을 `Nothing`으로 적은 함수 머리의 끝이다. */
+        val NOTHING_RESULT = Regex("\\s*:\\s*(?:kotlin\\s*\\.\\s*)?Nothing\\b")
         val PROPERTY_HEAD: java.util.regex.Pattern = Regex("\\b(?:val|var)\\s+($DECLARED_NAME)").toPattern()
         val ANONYMOUS_OBJECT = Regex("\\bobject\\s*(?=[:{])")
 
@@ -1890,6 +2256,25 @@ internal class TypeParameterFrame(val bounds: Map<String, String>, val offset: I
  * @property declared 그 타입 매개변수를 선언한 머리가 시작하는 위치다([TypeParameterFrame.offset])
  */
 internal class TypeParameterInvoke(val function: RouteFunctionDecl, val parameter: String, val declared: Int)
+
+/**
+ * 호출 자리에서 값의 타입을 좁혔을 수 있는 검사나 캐스트 하나다([RouteSourceFile.narrowings]).
+ *
+ * @property type 좁혀진 타입의 표기다(`is Child`의 `Child`). 어느 타입인지 읽지 못하면 null이다
+ * @property offset [type]의 이름을 푸는 위치다. 그 검사를 적은 자리이거나, 견준 상대를 선언한 자리다
+ * @property operand `===`·`!==`로 견준 상대의 이름이다(`call === other`의 `other`). 값은 그 상대의 타입으로 좁혀진다. 이름 하나가
+ *   아니거나 다른 검사면 null이다
+ */
+internal class Narrowing(val type: String?, val offset: Int, val operand: String? = null)
+
+/**
+ * `typealias` 선언 하나다([RouteSourceFile.typeAliasDeclarations]).
+ *
+ * @property start 선언이 시작하는 위치다. [target]의 이름은 여기서 푼다
+ * @property generic 타입 매개변수가 있는지다(`typealias Names<T> = List<T>`)
+ * @property target 가리키는 타입 표기 원문이다
+ */
+internal class TypeAliasDecl(val start: Int, val generic: Boolean, val target: String)
 
 /**
  * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 앞에 붙는 표시다(`* : (() -> String)`). 상한은 괄호로 묶는다. 소스에 쓸

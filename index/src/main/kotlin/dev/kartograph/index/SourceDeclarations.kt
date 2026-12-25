@@ -421,10 +421,22 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * 있어도 그 타입이 아니다. 함수 타입을 상한으로 둔 것은 그 상한이 [call]의 인자를 받을 때 부를 수 있고([functionTypeAccepts]),
      * 상한을 읽지 못한 것은 부를 수 있다고 본다. 상한에 쓴 이름은 그 상한을 적은 선언의 머리에서 읽는다.
      *
+     * 호출 자리에서 값이 다른 타입으로 좁혀졌을 수 있으면([narrowings]) 그 타입의 `invoke`도 후보다: `if (call !is Child) return` 뒤의
+     * `call(…)`은 `Child.invoke`로, `if (call === other)` 안의 것은 `other`의 타입의 `invoke`로 풀린다. 좁혀진 타입도 위와 같이 보고,
+     * 어느 타입인지 모르면 부를 수 있다고 본다.
+     *
      * @param typeText 타입 인자와 `?`를 포함한 표기다(`MutableList<Int>?`). 이름만 넘겨도 된다
+     * @param narrowings [call]의 자리에서 값이 좁혀졌을 수 있는 타입들이다([SourceScopes.narrowings])
      */
-    fun mayBeInvocable(file: RouteSourceFile, typeText: String, declared: Int, call: InvokeCall): Boolean {
+    fun mayBeInvocable(
+        file: RouteSourceFile,
+        typeText: String,
+        declared: Int,
+        call: InvokeCall,
+        narrowings: List<Narrowing> = emptyList(),
+    ): Boolean {
         val typeName = plainTypeName(typeText) ?: return true
+        fun narrowed() = narrowings.any { it.type == null || mayBeInvocable(file, it.type, it.offset, call) }
         val visible = file.typeParametersAt(declared)
         val frame = visible.indexOfFirst { typeName in it.bounds }
         if (frame >= 0) {
@@ -438,7 +450,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 typeParameterInvokeApplies(file, call, typeName, outer.first().offset) ||
                 invokeExtensionApplies(file, call, plainInvokeExtensions) { receiver ->
                     receiver !is ResolvedType.Project && (receiver !is ResolvedType.Standard || receiver.name == "Any")
-                }
+                } || narrowed()
         }
         val arguments = file.typeArgumentsAt(typeArgumentTexts(typeText), declared, bounds = true)
         return when (val type = resolveTypeName(file, typeName, declared, arguments)) {
@@ -446,7 +458,7 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 val value = ResolvedType.Standard(type.name, type.arguments.map(::declaredTypeParameters), type.nullable)
                 invokeExtensionApplies(file, call, value = value) { receiver ->
                     receiver is ResolvedType.Standard && standardReceives(receiver.name, value.name) && typeArgumentsMayMatch(value, receiver)
-                }
+                } || narrowed()
             }
             is ResolvedType.Project -> {
                 val visited = LinkedHashSet<TypeRef>()
@@ -458,7 +470,16 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 }
                 // 여기까지 거짓이면 [visited]가 타입과 상위 타입 전부다. 확장 함수는 그 어느 타입으로도 받을 수 있다.
                 val member = type.refs.any { declares(it, writtenTypeArguments(it, file, arguments, declared)) }
-                member || invokeExtensionApplies(file, call) { receiver ->
+                // 좁혀진 프로젝트 타입은 같은 [visited]로 본다. 값의 타입에서 이미 받지 못한다고 본 상위 타입은 다시 보지 않는다.
+                val subtype = !member && narrowings.any { narrowing ->
+                    val name = narrowing.type?.let(::plainTypeName) ?: return@any true
+                    val written = file.typeArgumentsAt(typeArgumentTexts(narrowing.type), narrowing.offset, bounds = true)
+                    val narrow = if (file.typeParametersAt(narrowing.offset).any { name in it.bounds }) null
+                    else resolveTypeName(file, name, narrowing.offset, written) as? ResolvedType.Project
+                    narrow?.refs?.any { declares(it, writtenTypeArguments(it, file, written, narrowing.offset)) }
+                        ?: mayBeInvocable(file, narrowing.type, narrowing.offset, call)
+                }
+                member || subtype || invokeExtensionApplies(file, call) { receiver ->
                     when (receiver) {
                         is ResolvedType.Project -> receiver.refs.any { it in visited }
                         is ResolvedType.Standard -> receiver.name == "Any"
@@ -661,8 +682,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /**
      * [file]의 [offset]에서 쓴 타입 이름 [typeName]이 가리키는 타입이다. 프로젝트 타입, 그 파일의 import 별칭을 푼 Kotlin 표준 타입
-     * (`import kotlin.String as Text`의 `Text`), typealias 순으로 본다. [arguments]는 그 이름에 붙여 쓴 타입 인자 원문이고 표준 타입일
-     * 때만 푼다([ResolvedType.Standard.arguments]). [bindings]는 [resolveTypeArgument]에 넘긴다.
+     * (`import kotlin.String as Text`의 `Text`), typealias 순으로 본다. 표준 타입과 이름이 같은 typealias가 같은 패키지에 있으면 그
+     * 별칭이 먼저다([packageTypeAlias]). [arguments]는 그 이름에 붙여 쓴 타입 인자 원문이고 표준 타입일 때만 푼다
+     * ([ResolvedType.Standard.arguments]). [bindings]는 [resolveTypeArgument]에 넘긴다.
      */
     private fun resolveTypeName(
         file: RouteSourceFile,
@@ -675,6 +697,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         val refs = typesNamed(file, typeName.split('.'), offset)
         if (!refs.isNullOrEmpty()) return ResolvedType.Project(refs)
         standardTypeName(file, typeName)?.let { name ->
+            // 같은 패키지의 `typealias`는 암시적으로 import한 `kotlin.*`의 같은 이름보다 먼저다.
+            if ('.' !in typeName && explicitImports(file, typeName).isEmpty()) packageTypeAlias(file, typeName)?.let { return it }
             return ResolvedType.Standard(name, arguments.map { resolveTypeArgument(file, it, offset, bindings) })
         }
         // import한 이름을 색인이 모르면 라이브러리 타입이다. 그 밖에 답을 못 낸 이름은 더 가까운 선언이 있다는 뜻이다.
@@ -718,6 +742,37 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             } ?: if (isFunctionType(argument)) ResolvedType.AnyFunction(isNullableFunctionType(argument)) else ResolvedType.Unknown
             is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
             else -> resolved
+        }
+    }
+
+    /** 돌아오지 않는 함수의 이름이다: 표준 라이브러리의 것과 프로젝트에서 반환 타입을 `Nothing`으로 적은 것이다. */
+    val neverReturning: Set<String> by lazy {
+        files.flatMapTo(hashSetOf("error", "TODO", "exitProcess", "fail")) { it.neverReturningFunctions }
+    }
+
+    /** 지금 따라가고 있는 `typealias` 선언들이다([packageTypeAlias]). 자기를 다시 가리키는 선언에서 멈춘다. */
+    private val resolvingAliases = HashSet<Pair<RouteSourceFile, Int>>()
+
+    /**
+     * [file]의 패키지에 선언한 `typealias` [name]이 가리키는 타입이다. 그런 별칭이 없으면 null이다. `typealias Number = String`이 있는
+     * 패키지의 `Number`는 `kotlin.Number`가 아니라 `String`이다. 다른 파일의 `private` 별칭은 보이지 않는다.
+     *
+     * 가리키는 타입이 표준 타입이나 프로젝트 타입일 때만 그 타입이다. 선언이 여럿이거나, 타입 매개변수가 있거나, nullable이거나,
+     * 그 밖의 타입(함수 타입, 라이브러리 타입, 다른 별칭)을 가리키면 무엇인지 모른다([ResolvedType.Unknown]).
+     */
+    private fun packageTypeAlias(file: RouteSourceFile, name: String): ResolvedType? {
+        if (file.isJava) return null
+        val declared = (kotlinPackages[file.packageName].orEmpty() + file).distinct().flatMap { owner ->
+            owner.typeAliasDeclarations[name].orEmpty()
+                .filter { owner === file || !PRIVATE_MODIFIER.containsMatchIn(owner.modifiersBefore(it.start)) }.map { owner to it }
+        }
+        val (owner, alias) = declared.singleOrNull() ?: return if (declared.isEmpty()) null else ResolvedType.Unknown
+        if (alias.generic || alias.target.endsWith('?') || !resolvingAliases.add(owner to alias.start)) return ResolvedType.Unknown
+        try {
+            return resolveTypeArgument(owner, alias.target, alias.start).takeIf { it is ResolvedType.Standard || it is ResolvedType.Project }
+                ?: ResolvedType.Unknown
+        } finally {
+            resolvingAliases.remove(owner to alias.start)
         }
     }
 

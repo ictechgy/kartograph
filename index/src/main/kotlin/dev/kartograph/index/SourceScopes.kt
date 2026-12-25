@@ -291,11 +291,24 @@ internal class SourceScopes(val declarations: SourceDeclarations) {
      * `Function1.invoke`를 래퍼 호출로 낸다.
      */
     fun mayBeInvoked(file: RouteSourceFile, member: EnclosingMember, call: InvokeCall): Boolean {
-        member.type?.let { type -> return isFunctionType(type) || declarations.mayBeInvocable(file, type, member.offset, call) }
+        member.type?.let { type ->
+            return isFunctionType(type) || declarations.mayBeInvocable(file, type, member.offset, call, narrowings(file, call))
+        }
         val initializer = member.initializer?.trim()?.takeIf { it.isNotEmpty() } ?: return true
         val typeName = kotlinLiteralTypeName(initializer) ?: constructedTypeName(initializer) ?: return true
-        return declarations.mayBeInvocable(file, typeName, member.offset, call)
+        return declarations.mayBeInvocable(file, typeName, member.offset, call, narrowings(file, call))
     }
+
+    /**
+     * [call]의 자리에서 부르는 값이 좁혀졌을 수 있는 타입들이다([RouteSourceFile.narrowings]). `call === other`는 `other`를 선언한 타입으로
+     * 좁힌다([nearestType]). 그 타입을 읽지 못하면 어느 타입인지 모른다.
+     */
+    fun narrowings(file: RouteSourceFile, call: InvokeCall): List<Narrowing> =
+        file.narrowings(call.use, declarations.neverReturning).map { narrowing ->
+            val operand = narrowing.operand ?: return@map narrowing
+            val known = nearestType(file, operand, narrowing.offset) as? NearestType.Known
+            Narrowing(known?.type, known?.offset ?: narrowing.offset)
+        }
 
     /**
      * Java 함수 안에서 [offset] 앞에 보이는 [name]의 지역 선언(`Type name`, `var name = new Type(…)`)이나 매개변수의 타입이다. 지역
