@@ -418,17 +418,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * 견준다([typeArgumentsMayMatch]). 라이브러리 타입, typealias, 색인에 없는 상위 타입을 가진 타입, 이름으로 읽지 못한 표기는 부를 수
      * 있다고 본다. [declared]에서 보이는 타입 매개변수([RouteSourceFile.typeParametersAt])는 같은 이름의 import 별칭이나 타입 선언이
      * 있어도 그 타입이 아니다. 함수 타입을 상한으로 둔 것은 그 상한이 [call]의 인자를 받을 때 부를 수 있고([functionTypeAccepts]),
-     * 상한을 읽지 못한 것은 부를 수 있다고 본다.
+     * 상한을 읽지 못한 것은 부를 수 있다고 본다. 상한에 쓴 이름은 그 상한을 적은 선언의 머리에서 읽는다.
      *
      * @param typeText 타입 인자와 `?`를 포함한 표기다(`MutableList<Int>?`). 이름만 넘겨도 된다
      */
     fun mayBeInvocable(file: RouteSourceFile, typeText: String, declared: Int, call: InvokeCall): Boolean {
         val typeName = plainTypeName(typeText) ?: return true
         val visible = file.typeParametersAt(declared)
-        visible.firstNotNullOfOrNull { it.bounds[typeName] }?.let { bound ->
+        val frame = visible.indexOfFirst { typeName in it.bounds }
+        if (frame >= 0) {
+            // 상한은 그것을 적은 선언의 머리에서 읽는다. 더 안쪽 선언의 타입 매개변수와 그 타입의 몸체에 선언한 타입은 거기서 보이지 않는다.
+            val outer = visible.subList(frame, visible.size)
             // 타입 매개변수인 값은 함수 타입 상한의 `invoke`로 부른다. 그 상한이 [call]의 인자를 받지 못하면 함수 타입의 값을 받는 확장
             // 함수가 남는다 — 수신 타입이 함수 타입이거나, `Any`이거나, 색인에 없는 타입(`Function0<String>`)이다.
-            return typeText.trimEnd().endsWith('?') || functionTypeAccepts(file, bound, declared, call, visible) ||
+            return typeText.trimEnd().endsWith('?') || functionTypeAccepts(file, outer.first().bounds.getValue(typeName), call, outer) ||
                 invokeExtensionApplies(file, call, functionInvokeExtensions) { true } ||
                 invokeExtensionApplies(file, call) { receiver ->
                     receiver !is ResolvedType.Project && (receiver !is ResolvedType.Standard || receiver.name == "Any")
@@ -756,6 +759,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         }
     }
 
+    /** 함수 선언의 머리에서 보이는 타입 매개변수 이름들이다([RouteSourceFile.typeParameterNames]). [accepts]가 선언마다 여러 번 묻는다. */
+    private val functionTypeParameterNames = HashMap<Pair<RouteSourceFile, Int>, Set<String>>()
+
+    private fun typeParameterNames(file: RouteSourceFile, function: RouteFunctionDecl): Set<String> =
+        functionTypeParameterNames.getOrPut(file to function.start) { file.typeParameterNames(function) }
+
     /** `invoke` 매개변수 하나다. [type]은 기본값을 뗀 타입 표기 원문이다. */
     private class InvokeParameter(val name: String, val type: String, val optional: Boolean, val vararg: Boolean)
 
@@ -763,7 +772,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * [file]의 `invoke` 선언 [function]이 [call]의 인자를 받을 수 있는지 본다. 받지 못한다고 증명한 때만 거짓이다 — 인자 수가 매개변수와
      * 맞지 않거나(기본값과 `vararg`를 센다), 이름 붙인 인자의 이름이 매개변수에 없거나, 리터럴 인자의 타입이 매개변수 타입에 들지 않을
      * 때다([literalFits]). 받지 못하는 `invoke`는 후보가 아니어서 컴파일러가 더 먼 함수로 넘어간다: `operator fun String.invoke()`는
-     * `call("/path")`를 가리지 않는다. 인자나 매개변수를 읽지 못하면 받는다고 본다.
+     * `call("/path")`를 가리지 않는다. 인자나 매개변수를 읽지 못하면 받는다고 본다. 매개변수 타입이 그 함수나 감싸는 타입의 타입
+     * 매개변수면([RouteSourceFile.typeParameterNames]) 같은 이름의 타입 선언이 있어도 리터럴을 견주지 않는다:
+     * `operator fun <P : Comparable<P>> (() -> String).invoke(path: P)`의 `P`는 `class P`가 아니다.
      */
     private fun accepts(file: RouteSourceFile, function: RouteFunctionDecl, call: InvokeCall): Boolean {
         val arguments = call.arguments ?: return true
@@ -785,6 +796,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             if (bound[index] != null && index != variadic) return false
             bound[index] = argument
             val literal = argument.literalType ?: return@forEachIndexed
+            // 매개변수 타입이 그 함수에서 보이는 타입 매개변수면 같은 이름의 타입 선언이나 import가 아니다. 상한은 견주지 않는다.
+            if (plainTypeName(parameters[index].type) in typeParameterNames(file, function)) return@forEachIndexed
             if (!literalFits(file, function.start, literal, parameters[index].type)) return false
         }
         return parameters.indices.all { bound[it] != null || parameters[it].optional || parameters[it].vararg }
@@ -794,18 +807,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * 함수 타입 표기 [type]의 값을 부르는 [call]의 인자를 그 `invoke`가 받을 수 있는지 본다. 받지 못한다고 증명한 때만 거짓이다 — 인자
      * 수가 매개변수 수와 다르거나, 리터럴 인자의 타입이 매개변수 타입에 들지 않을 때다([literalFits]): `() -> String`과
      * `(Int) -> String`은 `call("/path")`를 받지 않는다. 매개변수 목록으로 시작하지 않는 표기(함수 타입이 아닌 상한, 수신 타입,
-     * `suspend`), nullable인 함수 타입, 읽지 못한 인자, 이름 붙인 인자는 받는다고 본다. 매개변수 타입이 [visible]의 타입 매개변수면
+     * `suspend`), nullable인 함수 타입, 읽지 못한 인자, 이름 붙인 인자는 받는다고 본다. 매개변수 타입이 [frames]의 타입 매개변수면
      * 견주지 않는다.
      *
-     * @param offset [type]을 적은 자리다. 매개변수 타입의 이름을 여기서 푼다
+     * @param frames [type]을 상한으로 적은 선언과 그 바깥 선언들의 타입 매개변수다. 매개변수 타입의 이름은 첫 선언의 머리
+     *   ([TypeParameterFrame.offset])에서 푼다 — `class Scope<T : (String) -> Int> { class String }`의 `String`은 `kotlin.String`이다
      */
-    private fun functionTypeAccepts(file: RouteSourceFile, type: String, offset: Int, call: InvokeCall, visible: List<TypeParameterFrame>): Boolean {
+    private fun functionTypeAccepts(file: RouteSourceFile, type: String, call: InvokeCall, frames: List<TypeParameterFrame>): Boolean {
         val function = functionTypeTexts(type)?.takeUnless { it.nullable } ?: return true
         val arguments = call.arguments?.takeUnless { list -> list.any { it.name != null } } ?: return true
         return arguments.size == function.parameters.size && arguments.indices.all { index ->
             val literal = arguments[index].literalType ?: return@all true
             val parameter = function.parameters[index]
-            plainTypeName(parameter)?.let { name -> visible.any { name in it.bounds } } == true || literalFits(file, offset, literal, parameter)
+            plainTypeName(parameter)?.let { name -> frames.any { name in it.bounds } } == true ||
+                literalFits(file, frames.first().offset, literal, parameter)
         }
     }
 
@@ -843,7 +858,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /**
      * 수신 타입이 함수 타입인 확장 함수 `operator fun (() -> String).invoke(…)`들이다([RouteSourceFile.functionReceiverInvokes]). 함수
-     * 타입을 상한으로 둔 타입 매개변수의 값에만 견준다.
+     * 타입을 상한으로 둔 타입 매개변수를 수신 타입으로 쓴 것(`class Scope<T : () -> String> { operator fun T.invoke(…) }`)도 든다.
+     * 함수 타입을 상한으로 둔 타입 매개변수의 값에만 견준다.
      */
     private val functionInvokeExtensions: List<Pair<RouteSourceFile, RouteFunctionDecl>> by lazy {
         files.filterNot { it.isJava }.flatMap { file ->

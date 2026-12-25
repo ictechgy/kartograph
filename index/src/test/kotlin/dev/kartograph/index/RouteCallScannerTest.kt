@@ -2003,7 +2003,7 @@ class RouteCallScannerTest {
             val bound = function.receiverArguments.last()
             assertTrue(bound.startsWith("$UPPER_BOUND_ARGUMENT((* : ((* : ("), "$levels levels: ${bound.take(40)}")
             assertTrue(bound.contains(") -> * : (("), "$levels levels: ${bound.takeLast(40)}")
-            assertTrue(bound.length <= 1100, "$levels levels: the expanded bound is ${bound.length} characters long")
+            assertTrue(bound.length <= 1024, "$levels levels: the expanded bound is ${bound.length} characters long")
         }
     }
 
@@ -2022,6 +2022,22 @@ class RouteCallScannerTest {
             assertTrue(bound.endsWith(">>) -> * : (() -> Int))"), "$maps maps: ${bound.takeLast(40)}")
             assertTrue(bound.contains("* : ((Map<String, List<"), "$maps maps: no parameter branch is expanded")
             assertTrue(bound.length <= 1024, "$maps maps: the expanded bound is ${bound.length} characters long")
+        }
+    }
+
+    @Test
+    fun `a return type bound a little over its share keeps its function shape`() {
+        // 반환 타입 `A`의 상한이 `D` 아홉 개와 고르게 나눈 몫보다 조금 길다. 이름마다 상한을 한 단계 적을 길이를 먼저 잡으므로 `A`는 남는다.
+        for (count in listOf(10, 11)) {
+            val texts = List(count) { "String" }.joinToString()
+            val parameters = "A : ($texts) -> Int, D : (A) -> A, F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> A"
+            val source = "package demo\noperator fun <$parameters> Map<String, F>.invoke(path: String) = path.length\n"
+            val function = RouteSourceFile("src/main/kotlin/demo/Share.kt", isJava = false, isTest = false, source = source).functions.single()
+
+            val bound = function.receiverArguments.last()
+            assertTrue(bound.startsWith("$UPPER_BOUND_ARGUMENT((Triple<Triple<* : ((*"), "$count parameters: ${bound.take(40)}")
+            assertTrue(bound.endsWith(">>) -> * : (($texts) -> Int))"), "$count parameters: ${bound.takeLast(40)}")
+            assertTrue(bound.length <= 1024, "$count parameters: the expanded bound is ${bound.length} characters long")
         }
     }
 
@@ -2722,6 +2738,276 @@ class RouteCallScannerTest {
                 "/real-five-enclosing-maps-on-text-result", "/real-five-maps-between-on-text-result", "/real-five-maps-on-other-arity",
                 "/real-five-maps-on-text-function-result", "/real-five-maps-on-text-result", "/real-four-maps-on-other-arity",
                 "/real-four-maps-on-text-function-result", "/real-four-maps-on-text-result",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an extension invoke on a function type parameter of its scope takes that type parameter's values`() {
+        val wrappers = shadowingWrappers()
+        // 감싸는 클래스의 타입 매개변수 `T : () -> String`을 수신 타입으로 쓴 확장 `invoke`는 함수 타입의 값을 받는다. 같은 이름의 import 별칭
+        // (`Boolean`)이 있어도 그 `T`는 별칭이 아니다. 한정해서 적은 `kotlin.Boolean`, `inner`가 아닌 중첩 클래스 안의 `T`는 별칭 그대로다.
+        write(
+            "src/main/kotlin/dev/example/alias/Alias.kt",
+            """
+            package dev.example.alias
+            import dev.example.net.call
+            import kotlin.Boolean as T
+            class Bounded<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun use(call: T) = call("/shadowed-enclosing-bound-receiver-before-alias")
+                inner class Inner { fun use(call: T) = call("/shadowed-enclosing-bound-receiver-in-inner-class") }
+            }
+            class NullableReceiver<T : () -> String> {
+                operator fun T?.invoke(path: String) = path.length
+                fun use(call: T) = call("/shadowed-nullable-enclosing-bound-receiver")
+            }
+            class Property<T : () -> String>(val call: T) {
+                operator fun T.invoke(path: String) = path.length
+                fun use() = call("/shadowed-enclosing-bound-receiver-on-property")
+            }
+            class NumberPath<T : () -> String> {
+                operator fun T.invoke(path: Int) = path
+                fun use(call: T) = call("/real-enclosing-bound-receiver-with-number-parameter")
+            }
+            class Qualified<T : () -> String> {
+                operator fun kotlin.Boolean.invoke(path: String) = path.length
+                fun use(call: T) = call("/real-qualified-receiver-not-type-parameter")
+            }
+            class Static<T : () -> String> {
+                class Nested {
+                    operator fun T.invoke(path: String) = path.length
+                    fun <F : () -> String> use(call: F) = call("/real-alias-receiver-in-nested-class")
+                    fun flag(call: T) = call("/shadowed-alias-receiver-on-alias-value")
+                }
+            }
+            class Unrelated<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun texts(call: List<String>) = call("/real-texts-on-enclosing-bound-receiver")
+            }
+            class Elsewhere<T : () -> String> { operator fun T.invoke(path: String) = path.length }
+            class OutOfScope { fun <F : () -> String> use(call: F) = call("/real-enclosing-bound-receiver-out-of-scope") }
+            fun <T : () -> String> local(call: T) {
+                operator fun T.invoke(path: String) = path.length
+                call("/shadowed-function-bound-receiver-of-local-invoke")
+            }
+            """,
+        )
+        // 같은 이름의 타입 선언(`class T`)이 있을 때도 같다. `T`를 선언하지 않은 클래스 안의 `T.invoke`는 그 타입의 확장 함수다.
+        write(
+            "src/main/kotlin/dev/example/named/Named.kt",
+            """
+            package dev.example.named
+            import dev.example.net.call
+            class T
+            class Bounded<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun use(call: T) = call("/shadowed-enclosing-bound-receiver-before-type-of-the-same-name")
+            }
+            class Outside {
+                operator fun T.invoke(path: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/real-type-receiver-of-the-same-name")
+                fun project(call: T) = call("/shadowed-type-receiver-on-its-value")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-alias-receiver-in-nested-class", "/real-enclosing-bound-receiver-out-of-scope",
+                "/real-enclosing-bound-receiver-with-number-parameter", "/real-qualified-receiver-not-type-parameter",
+                "/real-texts-on-enclosing-bound-receiver", "/real-type-receiver-of-the-same-name",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a bound of a class type parameter is read in the class header`() {
+        val wrappers = shadowingWrappers()
+        // 클래스 머리의 상한 `(String) -> Int`에 쓴 `String`은 그 클래스의 몸체에 선언한 `class String`이 아니다. 몸체의 중첩 타입은 머리에서
+        // 보이지 않는다. 한정해서 적은 `QualifiedNested.String`, 바깥 클래스의 중첩 타입, 함수 머리의 상한은 그 중첩 타입이다.
+        write(
+            "src/main/kotlin/dev/example/header/Header.kt",
+            """
+            package dev.example.header
+            import dev.example.net.call
+            class NestedText<T : (String) -> Int> {
+                class String
+                fun use(call: T) = call("/shadowed-header-bound-before-nested-type")
+                inner class Inner { fun use(call: T) = call("/shadowed-header-bound-in-inner-class") }
+                fun <String> shadowing(call: T) = call("/shadowed-header-bound-under-function-type-parameter")
+            }
+            class QualifiedNested<T : (QualifiedNested.String) -> Int> {
+                class String
+                fun use(call: T) = call("/real-header-bound-on-qualified-nested-type")
+            }
+            class Property<T : (String) -> Int>(val call: T) {
+                class String
+                fun use() = call("/shadowed-header-bound-property-before-nested-type")
+            }
+            class FunctionBound {
+                class String
+                fun <T : (String) -> Int> use(call: T) = call("/real-function-bound-on-nested-type")
+            }
+            class OuterNested {
+                class String
+                class Inside<T : (String) -> Int> { fun use(call: T) = call("/real-header-bound-on-outer-nested-type") }
+            }
+            class CompanionNested<T : (String) -> Int> {
+                companion object { class String }
+                fun use(call: T) = call("/shadowed-header-bound-before-companion-type")
+            }
+            interface Face<T : (String) -> Int> {
+                class String
+                fun use(call: T) = call("/shadowed-interface-header-bound-before-nested-type")
+            }
+            """,
+        )
+        // 상한에 쓴 import 별칭(`Text`)도 몸체의 `class Text`가 아니다.
+        write(
+            "src/main/kotlin/dev/example/headeralias/Alias.kt",
+            """
+            package dev.example.headeralias
+            import dev.example.net.call
+            import kotlin.String as Text
+            class AliasBound<T : (Text) -> Int> {
+                class Text
+                fun use(call: T) = call("/shadowed-header-alias-bound-before-nested-type")
+            }
+            class AliasProperty<T : (Text) -> Int>(val call: T) {
+                class Text
+                fun use() = call("/shadowed-header-alias-bound-property-before-nested-type")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-function-bound-on-nested-type", "/real-header-bound-on-outer-nested-type", "/real-header-bound-on-qualified-nested-type",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a type parameter of an invoke is not a type of the same name`() {
+        val wrappers = shadowingWrappers()
+        // `invoke`의 매개변수 타입 `P`가 그 함수나 감싸는 클래스의 타입 매개변수면 같은 이름의 `class P`가 아니다. 문자열 리터럴을 받지
+        // 못한다고 보지 않는다. `P`를 선언하지 않았거나 `inner`가 아닌 중첩 클래스 밖에서 선언했으면 `class P`다.
+        write(
+            "src/main/kotlin/dev/example/own/Own.kt",
+            """
+            package dev.example.own
+            import dev.example.net.call
+            class P
+            class OwnParameter {
+                operator fun <P : Comparable<P>> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/shadowed-own-type-parameter-of-function-invoke")
+            }
+            class ProjectParameter {
+                operator fun (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/real-project-parameter-of-function-invoke")
+            }
+            class OtherParameter {
+                operator fun <Q : Comparable<Q>> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/real-project-parameter-beside-own-type-parameter")
+            }
+            class ListParameter {
+                operator fun <P : Comparable<P>> (() -> String).invoke(path: List<P>) = path.size
+                fun <T : () -> String> use(call: T) = call("/real-list-of-own-type-parameter")
+            }
+            class ExtensionParameter {
+                operator fun <P> List<String>.invoke(path: P) = path.toString().length
+                fun use(call: List<String>) = call("/shadowed-own-type-parameter-of-extension-invoke")
+            }
+            class ExtensionProject {
+                operator fun List<String>.invoke(path: P) = path.toString().length
+                fun use(call: List<String>) = call("/real-project-parameter-of-extension-invoke")
+            }
+            class MemberParameter {
+                class Holder { operator fun <P : Comparable<P>> invoke(path: P) = path.toString().length }
+                fun use(call: Holder) = call("/shadowed-own-type-parameter-of-member-invoke")
+            }
+            class MemberProject {
+                class Holder { operator fun invoke(path: P) = path.toString().length }
+                fun use(call: Holder) = call("/real-project-parameter-of-member-invoke")
+            }
+            class ClassParameter {
+                class Holder<P : Comparable<P>> { operator fun invoke(path: P) = path.toString().length }
+                fun use(call: Holder<String>) = call("/shadowed-class-type-parameter-of-member-invoke")
+            }
+            class NestedBoundary<P : Comparable<P>> {
+                class Holder { operator fun invoke(path: P) = path.toString().length }
+                fun use(call: Holder) = call("/real-project-parameter-in-nested-class")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-list-of-own-type-parameter", "/real-project-parameter-beside-own-type-parameter", "/real-project-parameter-in-nested-class",
+                "/real-project-parameter-of-extension-invoke", "/real-project-parameter-of-function-invoke",
+                "/real-project-parameter-of-member-invoke",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a return type bound a little over its share still tells a function from other values`() {
+        val wrappers = shadowingWrappers()
+        // `F`의 반환 타입 `A`는 `String` 열한 개를 받는 함수다. 그 상한이 `D` 아홉 개와 고르게 나눈 몫보다 조금 길어도 `A`가 함수라는 것과
+        // 매개변수 수는 남는다. 열 개일 때와 감싸는 클래스의 타입 매개변수일 때도 같다.
+        write(
+            "src/main/kotlin/dev/example/share/Share.kt",
+            """
+            package dev.example.share
+            import dev.example.net.call
+            class TenParameters {
+                operator fun <
+                    A : (String, String, String, String, String, String, String, String, String, String) -> Int,
+                    D : (A) -> A,
+                    F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> A
+                > Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-ten-parameter-result-on-text-result")
+                fun fewer(call: Map<String, (Any) -> (Any) -> Int>) = call("/real-ten-parameter-result-on-other-arity")
+                fun matching(call: Map<String, (Any) -> (Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) -> Int>) =
+                    call("/shadowed-ten-parameter-result")
+            }
+            class ElevenParameters {
+                operator fun <
+                    A : (String, String, String, String, String, String, String, String, String, String, String) -> Int,
+                    D : (A) -> A,
+                    F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> A
+                > Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-eleven-parameter-result-on-text-result")
+                fun fewer(call: Map<String, (Any) -> (Any) -> Int>) = call("/real-eleven-parameter-result-on-other-arity")
+                fun matching(call: Map<String, (Any) -> (Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) -> Int>) =
+                    call("/shadowed-eleven-parameter-result")
+            }
+            class ElevenParametersEnclosing<
+                A : (String, String, String, String, String, String, String, String, String, String, String) -> Int,
+                D : (A) -> A,
+                F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> A
+            > {
+                operator fun Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-eleven-parameter-enclosing-result-on-text-result")
+                fun same(call: Map<String, F>) = call("/shadowed-eleven-parameter-enclosing-result")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-eleven-parameter-enclosing-result-on-text-result", "/real-eleven-parameter-result-on-other-arity",
+                "/real-eleven-parameter-result-on-text-result", "/real-ten-parameter-result-on-other-arity",
+                "/real-ten-parameter-result-on-text-result",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
