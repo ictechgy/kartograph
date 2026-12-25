@@ -63,7 +63,8 @@
   선언이다. 안쪽에 쓴 타입 매개변수도 함수 타입 상한을 지킨다(`fun <R : () -> Int> Map<String, List<R>>.invoke(…)`는
   `Map<String, List<String>>` 값을 받지 않는다). 앞의 타입 매개변수를 여러 번 쓰는 상한이 길게 이어져도(`B : (A) -> A`,
   `C : (B) -> B`, …) 바깥 상한이 함수이고 매개변수가 몇 개이며 반환 타입도 함수라는 것은 남기고, 한도를 넘는 안쪽 상한만 견주지
-  않는다. 한 가지가 길어 한도를 넘어도 짧은 가지와 반환 타입의 상한은 그대로 견준다(`F : (Triple<…>) -> A`의 `A`). 상한에 쓴
+  않는다. 한 가지가 길어 한도를 넘어도 짧은 가지와 반환 타입의 상한은 그대로 견준다(`F : (Triple<…>) -> A`의 `A`) — 반환 타입의
+  상한이 고르게 나눈 몫보다 조금 길어도 그것이 함수이고 매개변수가 몇 개인지는 먼저 남긴다. 상한에 쓴
   이름은 그 상한을 적은 선언에서 읽는다 — `class Scope<T : () -> Int, R : () -> T>` 안의 함수가 `T`를 다시 선언해도 `R`은
   `() -> Int`를 돌려주는 함수다. 값의 타입에 쓴 타입 매개변수도 같은 이름의 import 별칭이나 타입 선언보다 먼저다
   (`import kotlin.Int as T`가 있어도 `fun <T : () -> String> use(call: Map<String, T>)`의 `T`는 타입 매개변수다). 함수 타입을 상한으로
@@ -72,7 +73,11 @@
   매개변수에 다른 타입이 들지 못한다(`Map<String, (String) -> String>`의 확장 함수는 `Map<String, (T) -> String>` 값을 받지 않는다).
   `where`는 매개변수 목록 뒤에 온 제약절일 때만 그렇게 읽고, 함수나 매개변수의 이름인 `where`는 상한을 가리지 않는다. 값의 타입이
   타입 매개변수 자체면(`call: T`) 상한인 함수 타입이 호출의 인자를 받을 때만 가린다 — `T : () -> String`의 `call("/path")`는 함수
-  타입의 값을 받는 확장 `invoke`가 보이지 않으면 래퍼 호출이다. 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
+  타입의 값을 받는 확장 `invoke`가 보이지 않으면 래퍼 호출이다. 그 상한에 쓴 이름은 상한을 적은 선언의 머리에서 읽어,
+  `class Scope<T : (String) -> Int> { class String }`의 `String`은 몸체의 중첩 타입이 아니다. 함수 상한인 타입 매개변수를 수신
+  타입으로 쓴 확장 `invoke`(`class Scope<T : () -> String> { operator fun T.invoke(…) }`)는 같은 이름의 import 별칭이나 타입 선언이
+  있어도 그 값을 받고, `invoke`의 매개변수 타입이 그 함수의 타입 매개변수면(`fun <P : Comparable<P>> (() -> String).invoke(path: P)`)
+  같은 이름의 `class P`로 읽어 리터럴 인자를 거절하지 않는다. 함수 타입의 `in`·`out` 프로젝션은 함수 타입이 아니라 그 상위·하위 타입의 자리다 —
   `MutableList<in () -> Int>`의 확장 함수는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 불변인 자리의
   안쪽에서는 프로젝션도 같아야 한다(`MutableList<MutableList<in () -> Int>>`의 확장 함수는 `MutableList<MutableList<Any>>`
   값을 받지 않는다). 다만 타입 매개변수를 선언한 변성 그대로 다시 쓴 프로젝션은 없는 것과 같은 타입이다 —
