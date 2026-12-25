@@ -1154,6 +1154,7 @@ internal class RouteSourceFile(
      * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 자기 타입 매개변수인 타입 인자는 무엇이든 받으므로
      * `*`로 둔다. 함수 타입을 상한으로 둔 타입 매개변수는 그 상한의 하위 타입만 받으므로 상한을 함께 남긴다([UPPER_BOUND_ARGUMENT]:
      * `<T : () -> String> Map<String, T>` → `String`, `* : () -> String`). `T?`의 자리는 nullable인 상한이다(`* : (() -> String)?`).
+     * 타입 인자와 상한의 안쪽에 쓴 자기 타입 매개변수도 `*`다([withoutTypeParameters]).
      */
     private fun extensionReceiverType(text: String): Pair<String, List<String>>? {
         var rest = text.trim()
@@ -1165,13 +1166,25 @@ internal class RouteSourceFile(
         }
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
         return name to typeArgumentTexts(rest).map { argument ->
-            val bound = parameters[plainTypeName(argument)] ?: return@map argument
+            val bound = parameters[plainTypeName(argument)]?.let { withoutTypeParameters(it, parameters.keys) }
+                ?: return@map withoutTypeParameters(argument, parameters.keys)
             when {
                 !isFunctionType(bound) -> "*"
                 argument.trimEnd().endsWith('?') -> "$UPPER_BOUND_ARGUMENT($bound)?"
                 else -> UPPER_BOUND_ARGUMENT + bound
             }
         }
+    }
+
+    /**
+     * 타입 표기 [type]에서 함수 자신의 타입 매개변수 [names]를 `*`로 바꾼 표기다(`() -> R` → `() -> *`, `List<R>` → `List<*>`). 타입
+     * 매개변수는 같은 이름의 타입 선언보다 먼저다 — `<R, T : () -> R>`의 `R`은 프로젝트의 `class R`이 아니다. 한정한 이름의
+     * 일부(`app.R`)와 함수 타입의 매개변수 이름(`(R: Int) -> String`)은 타입 매개변수가 아니다.
+     */
+    private fun withoutTypeParameters(type: String, names: Set<String>): String = IDENTIFIER.replace(type) { match ->
+        val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
+        val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
+        if (match.value in names && before != '.' && after != '.' && after != ':') "*" else match.value
     }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
@@ -1643,6 +1656,12 @@ internal fun functionTypeTexts(text: String): FunctionTypeTexts? {
     val parameters = typeArgumentTexts("T<${type.substring(1, close)}>").filter { it.isNotEmpty() }.map { it.replace(FUNCTION_PARAMETER_NAME, "") }
     return FunctionTypeTexts(parameters, result, nullable)
 }
+
+/**
+ * 함수 타입 표기 [text]가 nullable인지 본다 — 함수 타입을 묶은 괄호 뒤에 `?`가 있을 때다(`(Site.() -> Unit)?`). 화살표 뒤의 `?`는
+ * 반환 타입의 것이다(`Site.() -> Int?`).
+ */
+internal fun isNullableFunctionType(text: String): Boolean = withoutTypeParentheses(text).let { it.trimEnd().endsWith('?') && !hasOuterArrow(it) }
 
 /** 함수 타입의 매개변수에 붙인 이름이다(`(id: Int) -> String`의 `id:`). */
 private val FUNCTION_PARAMETER_NAME = Regex("^[A-Za-z_]\\w*\\s*:\\s*")

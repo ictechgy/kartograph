@@ -1650,8 +1650,69 @@ class RouteCallScannerTest {
                 operator fun <T : (() -> String)?> Map<String, T>.invoke(path: String) = path.length
                 fun nullable(call: Map<String, (() -> String)?>) = call("/shadowed-nullable-bound-nullable-function")
             }
+            class BoundResultParameter {
+                operator fun <R, T : () -> R> Map<String, T>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> Int>) = call("/shadowed-bound-result-type-parameter")
+                fun arity(call: Map<String, (Int) -> Int>) = call("/real-bound-result-type-parameter-other-arity")
+                fun text(call: Map<String, String>) = call("/real-bound-result-type-parameter-on-text")
+            }
+            class BoundParameterParameter {
+                operator fun <R, T : (R) -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use(call: Map<String, (Int) -> String>) = call("/shadowed-bound-parameter-type-parameter")
+                fun result(call: Map<String, (Int) -> Int>) = call("/real-bound-parameter-type-parameter-other-result")
+            }
+            class BoundElementParameter {
+                operator fun <R, T : () -> List<R>> Map<String, T>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> List<Int>>) = call("/shadowed-bound-element-type-parameter")
+            }
+            class ReceiverElementParameter {
+                operator fun <R> Map<String, List<R>>.invoke(path: String) = path.length
+                fun use(call: Map<String, List<Int>>) = call("/shadowed-receiver-element-type-parameter")
+            }
+            class BoundResultProjectType {
+                operator fun <T : () -> R> Map<String, T>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> Int>) = call("/real-bound-result-project-type")
+                fun same(call: Map<String, () -> R>) = call("/shadowed-bound-result-project-type")
+            }
+            class BoundResultQualifiedProjectType {
+                operator fun <R, T : () -> dev.example.feature.R> Map<R, T>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> Int>) = call("/real-bound-result-qualified-project-type")
+                fun same(call: Map<String, () -> dev.example.feature.R>) = call("/shadowed-bound-result-qualified-project-type")
+            }
+            class ReceiverFunctionOnText {
+                operator fun Map<String, List<String>.() -> Int>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-receiver-function-on-text-values")
+                fun nothing(call: Map<String, Nothing>) = call("/shadowed-receiver-function-on-nothing-values")
+                fun nullable(call: Map<String, (List<String>.() -> Int)?>) = call("/real-receiver-function-on-nullable-receiver-function")
+            }
+            class TextOnReceiverFunction {
+                operator fun Map<String, String>.invoke(path: String) = path.length
+                fun use(call: Map<String, List<String>.() -> Int>) = call("/real-text-values-on-receiver-function")
+            }
+            class AnyOnReceiverFunction {
+                operator fun Map<String, Any>.invoke(path: String) = path.length
+                fun use(call: Map<String, List<String>.() -> Int>) = call("/shadowed-any-values-on-receiver-function")
+            }
+            class NullableReceiverFunctionValues {
+                operator fun Map<String, (List<String>.() -> Int)?>.invoke(path: String) = path.length
+                fun plain(call: Map<String, List<String>.() -> Int>) = call("/shadowed-nullable-receiver-function-on-receiver-function")
+                fun text(call: Map<String, String?>) = call("/real-nullable-receiver-function-on-text")
+            }
+            class ProjectValuesReceiver {
+                operator fun Map<String, Ticket>.invoke(path: String) = path.length
+                fun receiver(call: Map<String, List<String>.() -> Int>) = call("/real-project-values-on-receiver-function")
+                fun plain(call: Map<String, () -> Int>) = call("/real-project-values-on-function")
+                fun same(call: Map<String, Ticket>) = call("/shadowed-project-values-on-project-values")
+            }
+            class SuspendFunctionValues {
+                operator fun Map<String, suspend () -> Unit>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-suspend-function-on-text-values")
+                fun same(call: Map<String, suspend () -> Unit>) = call("/shadowed-suspend-function-on-suspend-function")
+            }
             """,
         )
+        // 함수 자신의 타입 매개변수 `R`과 이름이 같은 프로젝트 타입이다.
+        write("src/main/kotlin/dev/example/feature/R.kt", "package dev.example.feature\nclass R")
         val document = scan(wrappers)
 
         // 수신 타입의 이름이 맞아도 타입 인자가 맞지 않으면 그 확장 함수는 후보가 아니다: `List<String>`의 확장 함수는
@@ -1669,10 +1730,15 @@ class RouteCallScannerTest {
         // 맵을 받지 않고, 반환 타입이 좁거나 `Nothing`인 함수의 맵은 받는다. 함수 타입을 상한으로 둔 타입 매개변수가 있어도
         // (`fun <T : () -> String> Map<String, T>.invoke`) 확장 함수로 읽는다. 그 자리는 상한의 하위 타입만 받는다 — `String`이나 매개변수
         // 수, 반환 타입이 맞지 않는 함수의 맵은 받지 않고, 반환 타입이 좁은 함수의 맵은 불변인 자리(`MutableList<T>`)에서도 받는다.
-        // 제네릭 수신 타입을 쓴 함수 타입(`List<String>.() -> Int`)은 `List`가 아니라 함수 타입이다. 견주지 않고 받는다고 본다.
+        // 제네릭 수신 타입을 쓴 함수 타입(`List<String>.() -> Int`)은 `List`가 아니라 함수 타입이다. 매개변수와 반환 타입은 견주지 않지만
+        // 함수 타입이라는 것은 알아서, 어느 쪽에 있든 `String` 값과는 맞지 않고 다른 함수 타입, `Any`, `Nothing`과는 맞는다.
+        // 프로젝트 타입의 맵(`Map<String, Ticket>`)도 함수의 맵을 받지 않는다.
+        // 상한에 쓴 함수 자신의 타입 매개변수(`<R, T : () -> R>`의 `R`)는 같은 이름의 프로젝트 타입(`class R`)이 아니다.
         assertEquals(
             listOf(
-                "/real-body-property-map-of-functions", "/real-bound-other-parameter", "/real-bounded-function-receiver-other-value",
+                "/real-body-property-map-of-functions", "/real-bound-other-parameter", "/real-bound-parameter-type-parameter-other-result",
+                "/real-bound-result-project-type", "/real-bound-result-qualified-project-type", "/real-bound-result-type-parameter-on-text",
+                "/real-bound-result-type-parameter-other-arity", "/real-bounded-function-receiver-other-value",
                 "/real-bounded-function-values-on-nullable-function", "/real-bounded-function-values-on-other-result",
                 "/real-bounded-function-values-on-text-body-property", "/real-bounded-function-values-on-text-constructor-property",
                 "/real-bounded-function-values-on-text-values", "/real-bounded-function-values-other-key", "/real-charsequence-colon-next-line",
@@ -1689,15 +1755,19 @@ class RouteCallScannerTest {
                 "/real-invariant-narrower-nested-element", "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element",
                 "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-list-of-grouped-maps",
                 "/real-multi-line-function-value-receiver", "/real-named-function-value-receiver", "/real-nullable-bounded-argument-on-text",
-                "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-other-element", "/real-other-element-body-property",
-                "/real-other-element-colon-next-line", "/real-other-element-constructor-property", "/real-other-element-local",
-                "/real-other-element-multi-line", "/real-other-element-trailing-comma", "/real-other-element-type-next-line", "/real-other-map-key",
-                "/real-other-map-value", "/real-other-map-value-multi-line", "/real-other-nested-element", "/real-parameter-function-value-receiver",
-                "/real-parenthesized-element", "/real-parenthesized-list", "/real-parenthesized-nullable-list", "/real-parenthesized-other-element",
-                "/real-parenthesized-whole-type", "/real-plain-map-of-functions", "/real-plain-property-map-of-functions",
-                "/real-plain-receiver-grouped-value", "/real-plain-receiver-plain-value", "/real-project-element-on-int",
-                "/real-project-element-on-string", "/real-tabbed-function-value-receiver", "/real-tabbed-receiver",
-                "/real-text-values-on-function-values", "/real-two-parameter-bound-on-other-arity", "/real-two-parameter-bound-other-key",
+                "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-nullable-receiver-function-on-text", "/real-other-element",
+                "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
+                "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
+                "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
+                "/real-other-nested-element", "/real-parameter-function-value-receiver", "/real-parenthesized-element", "/real-parenthesized-list",
+                "/real-parenthesized-nullable-list", "/real-parenthesized-other-element", "/real-parenthesized-whole-type",
+                "/real-plain-map-of-functions", "/real-plain-property-map-of-functions", "/real-plain-receiver-grouped-value",
+                "/real-plain-receiver-plain-value", "/real-project-element-on-int", "/real-project-element-on-string",
+                "/real-project-values-on-function", "/real-project-values-on-receiver-function",
+                "/real-receiver-function-on-nullable-receiver-function", "/real-receiver-function-on-text-values",
+                "/real-suspend-function-on-text-values", "/real-tabbed-function-value-receiver", "/real-tabbed-receiver",
+                "/real-text-values-on-function-values", "/real-text-values-on-receiver-function", "/real-two-parameter-bound-on-other-arity",
+                "/real-two-parameter-bound-other-key",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )

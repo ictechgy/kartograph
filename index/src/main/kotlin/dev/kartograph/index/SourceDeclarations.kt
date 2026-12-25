@@ -458,11 +458,16 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      * - 둘 다 표준 타입이면 수신 쪽이 값 쪽을 받아야 한다([standardReceives]). 값 쪽만 nullable이면(`String?` → `String`) 받지 못한다.
      * - 타입 매개변수가 불변인 자리([INVARIANT_ARGUMENTS])는 같은 타입만 받는다 — `MutableList<Number>`는 `MutableList<Int>`가 아니다.
      *   같은 타입인지는 그 안쪽 타입 인자까지 본다([exact]): `MutableList<List<Number>>`는 `MutableList<List<Int>>`가 아니다.
-     * - 표준 타입은 프로젝트 타입이 아니고, 프로젝트 타입은 상속할 수 없는 표준 타입([FINAL_TYPES])이 아니다.
+     * - 표준 타입은 프로젝트 타입이 아니고, 프로젝트 타입은 상속할 수 없는 표준 타입([FINAL_TYPES])이 아니다. 함수 타입도 프로젝트
+     *   타입이 아니다(`Map<String, Ticket>`은 `Map<String, () -> Int>` 값을 받지 않는다). 프로젝트 타입이 함수 타입을 구현했는지는
+     *   읽지 않아, 함수 타입 자리는 프로젝트 타입의 값을 받는다고 본다.
      * - 표준 타입 인자의 타입 인자도 같은 방법으로 견준다(`List<List<String>>`은 `MutableList<List<Int>>` 값을 받지 않고,
      *   `List<List<Number>>`는 받는다).
      * - 함수 타입 인자([ResolvedType.Function])는 표준 타입이 아니고(`Map<String, () -> String>`은 `Map<String, String>` 값을 받지
      *   않는다), 함수 타입끼리는 매개변수 수가 같아야 하며 반환 타입은 그대로, 매개변수 타입은 거꾸로 견준다([typeMayReceive]).
+     *   수신 타입, `suspend`, 어노테이션이 붙은 함수 타입([ResolvedType.AnyFunction])도 표준 타입이 아니다. 다른 함수 타입과는
+     *   nullable만 견준다(`Map<String, List<String>.() -> Int>`는 `Map<String, String>` 값을 받지 않고 `Map<String, (List<String>) -> Int>`
+     *   값은 받는다).
      * - 확장 함수 자신의 타입 매개변수가 함수 타입을 상한으로 두면([ResolvedType.UpperBound]) 그 자리는 상한의 하위 타입만 받는다:
      *   `fun <T : () -> String> Map<String, T>.invoke`는 `Map<String, String>` 값을 받지 않고 `Map<String, () -> Nothing>` 값은 받는다.
      * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인
@@ -493,20 +498,22 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
                 else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
             is ResolvedType.Project -> !same && expected.name !in FINAL_TYPES
             // 함수 타입의 값은 표준 타입 가운데 `Any`일 뿐이다.
-            is ResolvedType.Function -> !same && expected.name == "Any" && (expected.nullable || !given.nullable)
+            is ResolvedType.FunctionType -> !same && expected.name == "Any" && (expected.nullable || !given.nullable)
             else -> true
         }
-        is ResolvedType.Project -> given !is ResolvedType.Standard
+        // 프로젝트 타입은 표준 타입의 상위 타입도 함수 타입의 상위 타입도 아니다.
+        is ResolvedType.Project -> given !is ResolvedType.Standard && given !is ResolvedType.FunctionType
         // 타입 매개변수의 자리는 불변인 자리여도 상한의 하위 타입을 받는다: `T : () -> Number`의 `MutableList<T>`는 `MutableList<() -> Int>`다.
         is ResolvedType.UpperBound -> typeMayReceive(given, expected.bound, same = false)
-        is ResolvedType.Function -> when (given) {
+        is ResolvedType.FunctionType -> when (given) {
             // 표의 표준 타입은 함수 타입을 구현하지 않는다. `Nothing`은 표에 없어 읽지 못한 타입으로 남는다.
             is ResolvedType.Standard -> false
             // 함수 타입은 반환 타입에 공변이고 매개변수 타입에 반공변이다: `() -> Int`는 `() -> Number`이고 `(Number) -> Unit`은 `(Int) -> Unit`이다.
-            is ResolvedType.Function -> given.parameters.size == expected.parameters.size &&
-                (if (same) expected.nullable == given.nullable else expected.nullable || !given.nullable) &&
-                typeMayReceive(given.result, expected.result, same) &&
-                given.parameters.indices.all { typeMayReceive(expected.parameters[it], given.parameters[it], same) }
+            // 한쪽이 함수라는 것만 아는 타입이면([ResolvedType.AnyFunction]) nullable만 견준다.
+            is ResolvedType.FunctionType -> (if (same) expected.nullable == given.nullable else expected.nullable || !given.nullable) &&
+                (given !is ResolvedType.Function || expected !is ResolvedType.Function || given.parameters.size == expected.parameters.size &&
+                    typeMayReceive(given.result, expected.result, same) &&
+                    given.parameters.indices.all { typeMayReceive(expected.parameters[it], given.parameters[it], same) })
             else -> true
         }
         else -> true
@@ -519,17 +526,28 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
         /**
          * Kotlin 표준 타입이다. [name]은 [STANDARD_SUPERTYPES]의 단순 이름이다. [arguments]는 표기에 적은 타입 인자를 같은 자리에서 푼
-         * 것이고, 함수 타입 인자는 [Function], 그 밖에 이름 하나로 읽지 못한 인자(`*`, `out T`)는 [Unknown]이다. 타입 인자를 적지 않았거나
+         * 것이고, 함수 타입 인자는 [FunctionType], 그 밖에 이름 하나로 읽지 못한 인자(`*`, `out T`)는 [Unknown]이다. 타입 인자를 적지 않았거나
          * 읽지 않았으면 비어 있다.
          * [nullable]은 타입 인자로 쓴 표기가 `?`로 끝났는지이고(`List<String?>`의 `String?`), 그 밖의 자리에서는 읽지 않는다.
          */
         class Standard(val name: String, val arguments: List<ResolvedType> = emptyList(), val nullable: Boolean = false) : ResolvedType
 
+        /** 타입 인자로 적은 함수 타입이다. [nullable]은 함수 타입 전체가 nullable인지다(`(() -> String)?`). 표준 타입의 값이 아니다. */
+        sealed interface FunctionType : ResolvedType {
+            val nullable: Boolean
+        }
+
         /**
-         * 타입 인자로 적은 함수 타입이다(`(Int) -> String`, `(() -> String)?`). [parameters]와 [result]는 매개변수 타입과 반환 타입을 푼
-         * 것이다. 수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 읽지 않고 [Unknown]으로 둔다([functionTypeTexts]).
+         * 매개변수와 반환 타입을 읽은 함수 타입이다(`(Int) -> String`, `(() -> String)?`). [parameters]와 [result]는 매개변수 타입과 반환
+         * 타입을 푼 것이다([functionTypeTexts]).
          */
-        class Function(val parameters: List<ResolvedType>, val result: ResolvedType, val nullable: Boolean) : ResolvedType
+        class Function(val parameters: List<ResolvedType>, val result: ResolvedType, override val nullable: Boolean) : FunctionType
+
+        /**
+         * 함수 타입이라는 것만 아는 타입이다 — 수신 타입(`List<String>.() -> Int`), `suspend`, 어노테이션이 붙은 함수 타입이다. 매개변수와
+         * 반환 타입은 읽지 않아 견주지 않는다.
+         */
+        class AnyFunction(override val nullable: Boolean) : FunctionType
 
         /**
          * 확장 함수의 수신 타입에서 함수 타입을 상한으로 둔 타입 매개변수의 자리다(`<T : () -> String> Map<String, T>`의 `T`,
@@ -563,13 +581,16 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         return if (head in typeAliasNames || refs == null && explicitImports(file, head).isEmpty()) ResolvedType.Unknown else ResolvedType.Other
     }
 
-    /** 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. */
+    /**
+     * 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. 함수 타입인데
+     * 매개변수 목록으로 시작하지 않는 표기는 [ResolvedType.AnyFunction]이다.
+     */
     private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType =
         if (argument.startsWith(UPPER_BOUND_ARGUMENT)) ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset))
         else when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
             null -> functionTypeTexts(argument)?.let { function ->
                 ResolvedType.Function(function.parameters.map { resolveTypeArgument(file, it, offset) }, resolveTypeArgument(file, function.result, offset), function.nullable)
-            } ?: ResolvedType.Unknown
+            } ?: if (isFunctionType(argument)) ResolvedType.AnyFunction(isNullableFunctionType(argument)) else ResolvedType.Unknown
             is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
             else -> resolved
         }
