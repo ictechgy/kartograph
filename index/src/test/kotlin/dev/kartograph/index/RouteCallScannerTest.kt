@@ -1581,6 +1581,75 @@ class RouteCallScannerTest {
                 operator fun <T : () -> String> T.invoke(path: String) = path.length
                 fun other(call: Int) = call("/real-bounded-function-receiver-other-value")
             }
+            class ReceiverFunctionValues {
+                operator fun Map<String, (List<String>) -> Int>.invoke(path: String) = path.length
+                fun receiver(call: Map<String, List<String>.() -> Int>) = call("/shadowed-function-values-on-receiver-function")
+                fun grouped(call: Map<String, (List<String>).() -> Int>) = call("/shadowed-function-values-on-grouped-receiver-function")
+                fun plain(call: Map<String, (List<String>) -> Int>) = call("/shadowed-function-values-on-same-function")
+                fun other(call: Map<String, (List<Int>) -> Int>) = call("/real-function-values-on-other-parameter-element")
+            }
+            class ReceiverFunctionReceiver {
+                operator fun Map<String, List<String>.() -> Int>.invoke(path: String) = path.length
+                fun plain(call: Map<String, (List<String>) -> Int>) = call("/shadowed-receiver-function-on-function-values")
+            }
+            class MapReceiverFunctionValues {
+                operator fun Map<String, (Map<Int, String>) -> Unit>.invoke(path: String) = path.length
+                fun use(call: Map<String, Map<Int, String>.() -> Unit>) = call("/shadowed-function-values-on-map-receiver-function")
+            }
+            class ParameterReceiverFunctionValues {
+                operator fun Map<String, (List<String>, Int) -> Int>.invoke(path: String) = path.length
+                fun use(call: Map<String, List<String>.(Int) -> Int>) = call("/shadowed-function-values-on-receiver-function-parameter")
+            }
+            class ResultReceiverFunctionValues {
+                operator fun Map<String, () -> (List<String>) -> Int>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> List<String>.() -> Int>) = call("/shadowed-function-values-on-receiver-function-result")
+                fun arity(call: Map<String, (Int) -> List<String>.() -> Int>) = call("/real-function-values-on-receiver-function-result-arity")
+            }
+            class GenericReceiverFunction(val call: Comparable<String>.() -> Int) {
+                fun property() = call("/shadowed-generic-receiver-function-property")
+                fun parameter(call: Comparable<String>.() -> Int) = call("/shadowed-generic-receiver-function-parameter")
+            }
+            class BoundedFunctionValuesOnText(val call: Map<String, String>) {
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/real-bounded-function-values-on-text-constructor-property")
+            }
+            class BoundedFunctionValuesOnTextBody {
+                val call: Map<String, String> = emptyMap()
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun use() = call("/real-bounded-function-values-on-text-body-property")
+            }
+            class BoundedFunctionValuesCompared {
+                operator fun <T : () -> String> Map<String, T>.invoke(path: String) = path.length
+                fun text(call: Map<String, String>) = call("/real-bounded-function-values-on-text-values")
+                fun result(call: Map<String, () -> Int>) = call("/real-bounded-function-values-on-other-result")
+                fun nullable(call: Map<String, (() -> String)?>) = call("/real-bounded-function-values-on-nullable-function")
+                fun same(call: Map<String, () -> String>) = call("/shadowed-bounded-function-values-same-function")
+                fun nothing(call: Map<String, () -> Nothing>) = call("/shadowed-bounded-function-values-nothing-result")
+            }
+            class TwoParameterBoundCompared {
+                operator fun <T : (Int, Int) -> String> Map<String, T>.invoke(path: String) = path.length
+                fun arity(call: Map<String, (Int) -> String>) = call("/real-two-parameter-bound-on-other-arity")
+                fun same(call: Map<String, (Int, Int) -> String>) = call("/shadowed-two-parameter-bound-same-function")
+            }
+            class VariantBound {
+                operator fun <T : (Int) -> Number> Map<String, T>.invoke(path: String) = path.length
+                fun narrower(call: Map<String, (Number) -> Int>) = call("/shadowed-bound-wider-parameter-narrower-result")
+                fun other(call: Map<String, (String) -> Number>) = call("/real-bound-other-parameter")
+            }
+            class InvariantBound {
+                operator fun <T : () -> Number> MutableList<T>.invoke(path: String) = path.length
+                fun narrower(call: MutableList<() -> Int>) = call("/shadowed-invariant-bound-narrower-result")
+                fun other(call: MutableList<() -> String>) = call("/real-invariant-bound-other-result")
+            }
+            class NullableBoundedArgument {
+                operator fun <T : () -> String> Map<String, T?>.invoke(path: String) = path.length
+                fun nullable(call: Map<String, (() -> String)?>) = call("/shadowed-nullable-bounded-argument-nullable-function")
+                fun text(call: Map<String, String?>) = call("/real-nullable-bounded-argument-on-text")
+            }
+            class NullableBound {
+                operator fun <T : (() -> String)?> Map<String, T>.invoke(path: String) = path.length
+                fun nullable(call: Map<String, (() -> String)?>) = call("/shadowed-nullable-bound-nullable-function")
+            }
             """,
         )
         val document = scan(wrappers)
@@ -1598,31 +1667,37 @@ class RouteCallScannerTest {
         // 수신 타입 자체가 함수 타입인 확장 함수는 다른 타입의 값을 받지 않는다. 속성의 타입도 매개변수의 타입과 같게 읽는다.
         // 타입 인자인 함수 타입도 견준다: `Map<String, () -> String>`은 `Map<String, String>`이나 매개변수 수, 반환 타입이 다른 함수의
         // 맵을 받지 않고, 반환 타입이 좁거나 `Nothing`인 함수의 맵은 받는다. 함수 타입을 상한으로 둔 타입 매개변수가 있어도
-        // (`fun <T : () -> String> Map<String, T>.invoke`) 확장 함수로 읽는다.
+        // (`fun <T : () -> String> Map<String, T>.invoke`) 확장 함수로 읽는다. 그 자리는 상한의 하위 타입만 받는다 — `String`이나 매개변수
+        // 수, 반환 타입이 맞지 않는 함수의 맵은 받지 않고, 반환 타입이 좁은 함수의 맵은 불변인 자리(`MutableList<T>`)에서도 받는다.
+        // 제네릭 수신 타입을 쓴 함수 타입(`List<String>.() -> Int`)은 `List`가 아니라 함수 타입이다. 견주지 않고 받는다고 본다.
         assertEquals(
             listOf(
-                "/real-body-property-map-of-functions", "/real-bounded-function-receiver-other-value", "/real-bounded-function-values-other-key",
-                "/real-charsequence-colon-next-line", "/real-charsequence-one-line", "/real-constructor-property-map-of-functions",
-                "/real-function-elements-on-text-elements", "/real-function-receiver-other-value", "/real-function-value-receiver",
-                "/real-function-values-nullable", "/real-function-values-on-number-values", "/real-function-values-on-other-arity",
-                "/real-function-values-on-other-key", "/real-function-values-on-other-result", "/real-function-values-on-text-values",
+                "/real-body-property-map-of-functions", "/real-bound-other-parameter", "/real-bounded-function-receiver-other-value",
+                "/real-bounded-function-values-on-nullable-function", "/real-bounded-function-values-on-other-result",
+                "/real-bounded-function-values-on-text-body-property", "/real-bounded-function-values-on-text-constructor-property",
+                "/real-bounded-function-values-on-text-values", "/real-bounded-function-values-other-key", "/real-charsequence-colon-next-line",
+                "/real-charsequence-one-line", "/real-constructor-property-map-of-functions", "/real-function-elements-on-text-elements",
+                "/real-function-receiver-other-value", "/real-function-value-receiver", "/real-function-values-nullable",
+                "/real-function-values-on-number-values", "/real-function-values-on-other-arity", "/real-function-values-on-other-key",
+                "/real-function-values-on-other-parameter-element", "/real-function-values-on-other-result",
+                "/real-function-values-on-receiver-function-result-arity", "/real-function-values-on-text-values",
                 "/real-function-values-other-parameter", "/real-function-values-wider-result", "/real-grouped-element-receiver",
                 "/real-grouped-function-value-receiver", "/real-grouped-list-receiver", "/real-grouped-map-of-functions",
                 "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value", "/real-grouped-receiver-plain-value",
-                "/real-invariant-comparable-key", "/real-invariant-comparable-other", "/real-invariant-comparable-wider",
-                "/real-invariant-function-narrower-result", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
-                "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-project-element-on-any",
-                "/real-invariant-supertype-element", "/real-list-of-grouped-maps", "/real-multi-line-function-value-receiver",
-                "/real-named-function-value-receiver", "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-other-element",
-                "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
-                "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
-                "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
-                "/real-other-nested-element", "/real-parameter-function-value-receiver", "/real-parenthesized-element", "/real-parenthesized-list",
-                "/real-parenthesized-nullable-list", "/real-parenthesized-other-element", "/real-parenthesized-whole-type",
-                "/real-plain-map-of-functions", "/real-plain-property-map-of-functions", "/real-plain-receiver-grouped-value",
-                "/real-plain-receiver-plain-value", "/real-project-element-on-int", "/real-project-element-on-string",
-                "/real-tabbed-function-value-receiver", "/real-tabbed-receiver", "/real-text-values-on-function-values",
-                "/real-two-parameter-bound-other-key",
+                "/real-invariant-bound-other-result", "/real-invariant-comparable-key", "/real-invariant-comparable-other",
+                "/real-invariant-comparable-wider", "/real-invariant-function-narrower-result", "/real-invariant-map-key",
+                "/real-invariant-narrower-nested-element", "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element",
+                "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-list-of-grouped-maps",
+                "/real-multi-line-function-value-receiver", "/real-named-function-value-receiver", "/real-nullable-bounded-argument-on-text",
+                "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-other-element", "/real-other-element-body-property",
+                "/real-other-element-colon-next-line", "/real-other-element-constructor-property", "/real-other-element-local",
+                "/real-other-element-multi-line", "/real-other-element-trailing-comma", "/real-other-element-type-next-line", "/real-other-map-key",
+                "/real-other-map-value", "/real-other-map-value-multi-line", "/real-other-nested-element", "/real-parameter-function-value-receiver",
+                "/real-parenthesized-element", "/real-parenthesized-list", "/real-parenthesized-nullable-list", "/real-parenthesized-other-element",
+                "/real-parenthesized-whole-type", "/real-plain-map-of-functions", "/real-plain-property-map-of-functions",
+                "/real-plain-receiver-grouped-value", "/real-plain-receiver-plain-value", "/real-project-element-on-int",
+                "/real-project-element-on-string", "/real-tabbed-function-value-receiver", "/real-tabbed-receiver",
+                "/real-text-values-on-function-values", "/real-two-parameter-bound-on-other-arity", "/real-two-parameter-bound-other-key",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
@@ -1863,6 +1938,8 @@ class RouteCallScannerTest {
             annotation class Rank(val rank: Int = 1)
             @Target(AnnotationTarget.TYPE)
             annotation class Label(val text: String = "")
+            @Target(AnnotationTarget.TYPE)
+            annotation class Mark
             class TwoParameters {
                 operator fun invoke(path: String, options: Any) = path + options
             }
@@ -1892,6 +1969,12 @@ class RouteCallScannerTest {
                         Label Int>(),
                 )
                 fun dotThenArguments() = probe("/shadowed-qualified-annotation-dot-arguments", emptyMap<String, @dev.example.feature. Rank(1) Int>())
+                fun joined() = probe("/shadowed-joined-annotations", emptyMap<String, @Rank@Label Int>())
+                fun joinedQualified() = probe("/shadowed-joined-qualified-annotations", emptyMap<String, @dev.example.feature.Rank@dev.example.feature.Label Int>())
+                fun joinedArguments() = probe("/shadowed-joined-annotation-arguments", emptyMap<String, @Rank@Label() Int>())
+                fun joinedThenDot() = probe("/shadowed-joined-annotation-dot-space", emptyMap<String, @Rank@dev.example.feature. Label Int>())
+                fun dotThenJoined() = probe("/shadowed-dot-space-joined-annotation", emptyMap<String, @dev.example.feature. Rank@Label Int>())
+                fun joinedThree() = probe("/shadowed-three-joined-annotations", emptyMap<String, @Rank@Label@Mark Int>())
             }
             class ThreeParameters {
                 operator fun invoke(path: String, left: Any, right: Any) = path + left + right
@@ -1922,6 +2005,12 @@ class RouteCallScannerTest {
                         Label Int>(),
                 )
                 fun dotThenArguments() = probe("/real-qualified-annotation-dot-arguments", emptyMap<String, @dev.example.feature. Rank(1) Int>())
+                fun joined() = probe("/real-joined-annotations", emptyMap<String, @Rank@Label Int>())
+                fun joinedQualified() = probe("/real-joined-qualified-annotations", emptyMap<String, @dev.example.feature.Rank@dev.example.feature.Label Int>())
+                fun joinedArguments() = probe("/real-joined-annotation-arguments", emptyMap<String, @Rank@Label() Int>())
+                fun joinedThenDot() = probe("/real-joined-annotation-dot-space", emptyMap<String, @Rank@dev.example.feature. Label Int>())
+                fun dotThenJoined() = probe("/real-dot-space-joined-annotation", emptyMap<String, @dev.example.feature. Rank@Label Int>())
+                fun joinedThree() = probe("/real-three-joined-annotations", emptyMap<String, @Rank@Label@Mark Int>())
             }
             """,
         )
@@ -1930,15 +2019,17 @@ class RouteCallScannerTest {
         // 타입 하나를 묶은 괄호(`(Int)`, `(Int).(String) -> String`)와 이름 뒤에 공백이나 주석을 둔 어노테이션의 인자(`@Rank (1)`)는
         // 타입 인자 안에 올 수 있다. 어느 표기든 호출 인자는 둘이라 매개변수 둘인 `invoke`가 받고, 매개변수 셋인 `invoke`는 받지 못해
         // 래퍼 호출이다 — 괄호를 뗀 표기(`plain`)와 답이 같아야 한다. 한정한 어노테이션 이름은 점 양쪽에 공백, 주석, 줄바꿈을 둘 수
-        // 있다(`@dev.example.feature. Label`).
+        // 있다(`@dev.example.feature. Label`). 어노테이션을 붙여 써도(`@Rank@Label Int`) 뒤의 `@`는 라벨이 아니라 어노테이션이다.
         assertEquals(
             listOf(
-                "/real-annotated-grouped-type", "/real-annotation-word", "/real-commented-annotation", "/real-grouped-cast",
-                "/real-grouped-projection", "/real-grouped-receiver", "/real-grouped-type", "/real-nullable-function-type", "/real-plain-type",
+                "/real-annotated-grouped-type", "/real-annotation-word", "/real-commented-annotation", "/real-dot-space-joined-annotation",
+                "/real-grouped-cast", "/real-grouped-projection", "/real-grouped-receiver", "/real-grouped-type",
+                "/real-joined-annotation-arguments", "/real-joined-annotation-dot-space", "/real-joined-annotations",
+                "/real-joined-qualified-annotations", "/real-nullable-function-type", "/real-plain-type",
                 "/real-qualified-annotation", "/real-qualified-annotation-dot-arguments", "/real-qualified-annotation-dot-comment",
                 "/real-qualified-annotation-dot-line", "/real-qualified-annotation-dot-space", "/real-qualified-annotation-space-dot",
                 "/real-spaced-annotation", "/real-spaced-text-annotation", "/real-star-projection", "/real-star-projections",
-                "/real-suspend-word", "/real-variance-words",
+                "/real-suspend-word", "/real-three-joined-annotations", "/real-variance-words",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )

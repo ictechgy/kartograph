@@ -756,8 +756,8 @@ internal class RouteSourceFile(
                 }
                 // 이름 둘이 공백만 두고 이어지면 중위 호출이다(`a < scale out b, b >`). 앞 이름이 수식어나 어노테이션일 때만 타입이다.
                 Character.isJavaIdentifierPart(character) -> if (followsOperand(index)) return -1
-                // 이름에 붙여 쓴 `@`는 타입 어노테이션이 아니라 라벨 식이다(`a < this@Bounds.limit, b >`).
-                character == '@' -> if (masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) == true) return -1
+                // 라벨의 `@`는 타입 어노테이션이 아니라 식이다(`a < this@Bounds.limit, b >`).
+                character == '@' -> if (!startsAnnotation(index)) return -1
                 character.isWhitespace() || character in ".,?" -> Unit
                 else -> return -1
             }
@@ -826,20 +826,27 @@ internal class RouteSourceFile(
 
     /**
      * [end]에서 끝나는 이름이 `@`로 시작하는 어노테이션 이름인지 본다. 한정한 이름은 점 양쪽에 공백이나 주석을 둘 수 있다(`@app. Tag`,
-     * `@app .Tag`, `@app. /* 주석 */ Tag`). 점 없이 이어진 이름은 다른 낱말이고(`scale out`), 이름에 붙여 쓴 `@`는 라벨이다(`this@Bounds`).
+     * `@app .Tag`, `@app. /* 주석 */ Tag`). 점 없이 이어진 이름은 다른 낱말이고(`scale out`), 라벨의 `@`는 어노테이션이 아니다
+     * ([startsAnnotation]).
      */
     private fun isAnnotationName(end: Int): Boolean {
         var index = end
         while (index >= 0 && Character.isJavaIdentifierPart(masked[index])) {
             index -= wordEndingAt(index).length
-            // 이름 바로 뒤의 `@`는 라벨이다(`this@Bounds.min()`). 어노테이션이 아니다.
-            if (masked.getOrNull(index) == '@') return masked.getOrNull(index - 1)?.let(Character::isJavaIdentifierPart) != true
+            if (masked.getOrNull(index) == '@') return startsAnnotation(index)
             index = skipWhitespaceBack(index)
             if (masked.getOrNull(index) != '.') return false
             index = skipWhitespaceBack(index - 1)
         }
         return false
     }
+
+    /**
+     * [at]의 `@`가 어노테이션을 여는지 본다. 이름에 붙여 쓴 `@`는 라벨이다(`this@Bounds.min()`, `return@use`). 그 이름이 앞선 어노테이션의
+     * 이름이면 어노테이션을 붙여 쓴 것이다(`@Tag@Label Int`, `@app.Tag@app.Label Int`).
+     */
+    private fun startsAnnotation(at: Int): Boolean =
+        masked.getOrNull(at - 1)?.let(Character::isJavaIdentifierPart) != true || isAnnotationName(at - 1)
 
     /** [from]에서 거꾸로 공백(주석은 [masked]에서 공백이다)을 건너뛴 첫 위치다. 처음까지 공백이면 -1이다. */
     private fun skipWhitespaceBack(from: Int): Int {
@@ -1145,18 +1152,26 @@ internal class RouteSourceFile(
     /**
      * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름과 타입 인자 원문들이다(`<T> pkg.Site<T>?` → `pkg.Site`, `*`). 함수 타입, 자기 타입
      * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 자기 타입 매개변수인 타입 인자는 무엇이든 받으므로
-     * `*`로 둔다.
+     * `*`로 둔다. 함수 타입을 상한으로 둔 타입 매개변수는 그 상한의 하위 타입만 받으므로 상한을 함께 남긴다([UPPER_BOUND_ARGUMENT]:
+     * `<T : () -> String> Map<String, T>` → `String`, `* : () -> String`). `T?`의 자리는 nullable인 상한이다(`* : (() -> String)?`).
      */
     private fun extensionReceiverType(text: String): Pair<String, List<String>>? {
         var rest = text.trim()
-        val parameters = HashSet<String>()
+        val parameters = HashMap<String, String>()
         if (rest.startsWith("<")) {
             val close = angleEnd(rest, 0).takeIf { it > 0 } ?: return null
-            typeParameters(rest.substring(0, close + 1)).mapTo(parameters) { it.first }
+            parameters += typeParameters(rest.substring(0, close + 1))
             rest = rest.substring(close + 1).trim()
         }
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
-        return name to typeArgumentTexts(rest).map { argument -> if (plainTypeName(argument) in parameters) "*" else argument }
+        return name to typeArgumentTexts(rest).map { argument ->
+            val bound = parameters[plainTypeName(argument)] ?: return@map argument
+            when {
+                !isFunctionType(bound) -> "*"
+                argument.trimEnd().endsWith('?') -> "$UPPER_BOUND_ARGUMENT($bound)?"
+                else -> UPPER_BOUND_ARGUMENT + bound
+            }
+        }
     }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
@@ -1513,7 +1528,8 @@ internal data class RouteTypeDecl(
  * 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다.
  *
  * @property receiverType 확장 함수의 수신 타입 이름이다(제네릭 인자·`?` 제외). 이름으로 읽지 못한 수신 타입이면 null이다
- * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신의 타입 매개변수는 `*`다
+ * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신의 타입 매개변수는 `*`이고,
+ *   함수 타입을 상한으로 둔 것은 [UPPER_BOUND_ARGUMENT]와 그 상한이다
  */
 internal data class RouteFunctionDecl(
     val name: String,
@@ -1525,6 +1541,12 @@ internal data class RouteFunctionDecl(
     val receiverType: String? = null,
     val receiverArguments: List<String> = emptyList(),
 )
+
+/**
+ * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 인자 앞에 붙는 표시다(`* : () -> String`). 소스에 쓸 수 있는 타입 표기가
+ * 아니어서 소스의 타입 인자와 겹치지 않는다. 그 자리는 상한과 같은 타입이 아니라 상한의 하위 타입을 받는다.
+ */
+internal const val UPPER_BOUND_ARGUMENT = "* : "
 
 /**
  * Kotlin 문자열 템플릿의 단순 이름 보간(`$name`, `` $`name` ``)이 [start]에서 시작하면 그 끝(다음 문자 위치)이다. 보간이 아니면
@@ -1559,10 +1581,11 @@ internal class ImplicitReceiver(val typeName: String?, val expression: String?, 
 
 /**
  * 타입 표기에서 제네릭 인자와 `?`를 뗀 이름이다(`pkg.Site<T>?` → `pkg.Site`). 점으로 이은 식별자가 아니면(함수 타입 등) null이다.
- * 타입 전체를 묶은 괄호는 벗기고 읽는다(`(Site)?` → `Site`).
+ * 타입 전체를 묶은 괄호는 벗기고 읽는다(`(Site)?` → `Site`). 제네릭 수신 타입을 쓴 함수 타입(`List<String>.() -> Int`)도 함수
+ * 타입이다 — 앞의 `List`는 그 타입의 이름이 아니다.
  */
-internal fun plainTypeName(text: String): String? =
-    withoutTypeParentheses(text).substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "")
+internal fun plainTypeName(text: String): String? = withoutTypeParentheses(text).takeUnless(::hasOuterArrow)
+    ?.run { substringBefore('<').trim().trimEnd('?').trim().takeIf { PLAIN_TYPE_NAME.matches(it) }?.replace(Regex("\\s+"), "") }
 
 /**
  * 타입 표기 전체를 묶은 괄호를 벗긴 표기다(`(Int)` → `Int`, `(List<Int>)?` → `List<Int>?`). 괄호 뒤의 `?`는 남긴다. 표기 일부만 묶은

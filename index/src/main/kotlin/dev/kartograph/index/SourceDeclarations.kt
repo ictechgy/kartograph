@@ -463,6 +463,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   `List<List<Number>>`는 받는다).
      * - 함수 타입 인자([ResolvedType.Function])는 표준 타입이 아니고(`Map<String, () -> String>`은 `Map<String, String>` 값을 받지
      *   않는다), 함수 타입끼리는 매개변수 수가 같아야 하며 반환 타입은 그대로, 매개변수 타입은 거꾸로 견준다([typeMayReceive]).
+     * - 확장 함수 자신의 타입 매개변수가 함수 타입을 상한으로 두면([ResolvedType.UpperBound]) 그 자리는 상한의 하위 타입만 받는다:
+     *   `fun <T : () -> String> Map<String, T>.invoke`는 `Map<String, String>` 값을 받지 않고 `Map<String, () -> Nothing>` 값은 받는다.
      * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인
      *   인자도 견주지 않는다.
      *
@@ -495,6 +497,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             else -> true
         }
         is ResolvedType.Project -> given !is ResolvedType.Standard
+        // 타입 매개변수의 자리는 불변인 자리여도 상한의 하위 타입을 받는다: `T : () -> Number`의 `MutableList<T>`는 `MutableList<() -> Int>`다.
+        is ResolvedType.UpperBound -> typeMayReceive(given, expected.bound, same = false)
         is ResolvedType.Function -> when (given) {
             // 표의 표준 타입은 함수 타입을 구현하지 않는다. `Nothing`은 표에 없어 읽지 못한 타입으로 남는다.
             is ResolvedType.Standard -> false
@@ -528,6 +532,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         class Function(val parameters: List<ResolvedType>, val result: ResolvedType, val nullable: Boolean) : ResolvedType
 
         /**
+         * 확장 함수의 수신 타입에서 함수 타입을 상한으로 둔 타입 매개변수의 자리다(`<T : () -> String> Map<String, T>`의 `T`,
+         * [UPPER_BOUND_ARGUMENT]). [bound]는 그 상한을 푼 것이다. 값의 타입 인자에는 나오지 않는다.
+         */
+        class UpperBound(val bound: ResolvedType) : ResolvedType
+
+        /**
          * 색인에도 표준 타입 표에도 없는 이름이다 — 라이브러리 타입이거나 감싸는 선언의 타입 매개변수다. 어느 쪽이든 프로젝트 타입이나
          * 표준 타입의 값과 같은 타입이라고 볼 근거가 없다: `class Scope<T> { operator fun T.invoke(…) }`는 `Int` 값을 받지 않는다.
          */
@@ -555,7 +565,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /** 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. */
     private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType =
-        when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
+        if (argument.startsWith(UPPER_BOUND_ARGUMENT)) ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset))
+        else when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
             null -> functionTypeTexts(argument)?.let { function ->
                 ResolvedType.Function(function.parameters.map { resolveTypeArgument(file, it, offset) }, resolveTypeArgument(file, function.result, offset), function.nullable)
             } ?: ResolvedType.Unknown

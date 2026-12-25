@@ -309,7 +309,8 @@ class RetrofitBaseUrlTest {
     fun `type arguments over several lines, after a space or holding a function type end a local function`() {
         val names = listOf("MapApi", "SpaceApi", "ArrowApi", "NamedApi", "NestedApi", "LessApi", "RankApi", "KeyApi", "CallApi") +
             listOf("GroupApi", "ReceiverApi", "SpacedApi", "CommentedApi", "TextApi") +
-            listOf("DotSpaceApi", "SpaceDotApi", "DotCommentApi", "DotLineApi", "DotArgumentsApi")
+            listOf("DotSpaceApi", "SpaceDotApi", "DotCommentApi", "DotLineApi", "DotArgumentsApi") +
+            listOf("JoinedApi", "JoinedQualifiedApi", "JoinedArgumentsApi", "JoinedDotApi", "DotJoinedApi")
         names.forEach { name ->
             write("src/main/kotlin/dev/example/api/$name.kt", service("dev.example.api", name, "@GET(\"status\") fun ${name.removeSuffix("Api").lowercase()}(): Any"))
         }
@@ -462,6 +463,41 @@ class RetrofitBaseUrlTest {
                 return Retrofit.Builder().baseUrl("https://second.dotarguments.example/").build()
             }
             fun dotArgumentsApi(flag: Boolean, value: Any) = dotArgumentsProvider(flag, value).create(DotArgumentsApi::class.java)
+
+            fun joinedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joined.example/").build()
+                fun helper() = value as List<@Tag@Label String>
+                return Retrofit.Builder().baseUrl("https://second.joined.example/").build()
+            }
+            fun joinedApi(flag: Boolean, value: Any) = joinedProvider(flag, value).create(JoinedApi::class.java)
+
+            fun joinedQualifiedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joinedqualified.example/").build()
+                fun helper() = value as List<@dev.example.di.Tag@dev.example.di.Label String>
+                return Retrofit.Builder().baseUrl("https://second.joinedqualified.example/").build()
+            }
+            fun joinedQualifiedApi(flag: Boolean, value: Any) = joinedQualifiedProvider(flag, value).create(JoinedQualifiedApi::class.java)
+
+            fun joinedArgumentsProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joinedarguments.example/").build()
+                fun helper() = value as List<@Tag@Label() String>
+                return Retrofit.Builder().baseUrl("https://second.joinedarguments.example/").build()
+            }
+            fun joinedArgumentsApi(flag: Boolean, value: Any) = joinedArgumentsProvider(flag, value).create(JoinedArgumentsApi::class.java)
+
+            fun joinedDotProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.joineddot.example/").build()
+                fun helper() = value as List<@Tag@dev.example.di. Label String>
+                return Retrofit.Builder().baseUrl("https://second.joineddot.example/").build()
+            }
+            fun joinedDotApi(flag: Boolean, value: Any) = joinedDotProvider(flag, value).create(JoinedDotApi::class.java)
+
+            fun dotJoinedProvider(flag: Boolean, value: Any): Retrofit {
+                if (flag) return Retrofit.Builder().baseUrl("https://first.dotjoined.example/").build()
+                fun helper() = value as List<@dev.example.di. Tag@Label String>
+                return Retrofit.Builder().baseUrl("https://second.dotjoined.example/").build()
+            }
+            fun dotJoinedApi(flag: Boolean, value: Any) = dotJoinedProvider(flag, value).create(DotJoinedApi::class.java)
             """,
         )
         val document = scan()
@@ -485,6 +521,10 @@ class RetrofitBaseUrlTest {
         }
         // 한정한 어노테이션 이름의 점 양쪽에 공백, 주석, 줄바꿈이 있어도(`@dev.example.di. Tag`) 어노테이션이다. 중위 호출이 아니다.
         listOf("dotspace", "spacedot", "dotcomment", "dotline", "dotarguments").forEach { name ->
+            assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
+        }
+        // 붙여 쓴 어노테이션(`@Tag@Label String`)의 뒤쪽 `@`는 라벨이 아니다. 띄어 쓴 표기와 같은 타입 인자다.
+        listOf("joined", "joinedqualified", "joinedarguments", "joineddot", "dotjoined").forEach { name ->
             assertEquals(listOf("root first.$name.example /status", "root second.$name.example /status"), hosts(name))
         }
         assertTrue(document.limitations.none { it.startsWith("unresolved-base-url:") }, document.limitations.toString())
