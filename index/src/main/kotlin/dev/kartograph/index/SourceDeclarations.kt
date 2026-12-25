@@ -416,14 +416,24 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *
      * Kotlin 표준 타입([STANDARD_SUPERTYPES])은 멤버 `invoke`가 없고 상위 타입을 알므로 확장 함수만 본다. 수신 타입은 타입 인자까지
      * 견준다([typeArgumentsMayMatch]). 라이브러리 타입, typealias, 색인에 없는 상위 타입을 가진 타입, 이름으로 읽지 못한 표기는 부를 수
-     * 있다고 본다. [declared]에서 보이는 타입 매개변수([RouteSourceFile.typeParametersAt])도 그렇다 — 같은 이름의 import 별칭이나 타입
-     * 선언이 있어도 그 타입이 아니다.
+     * 있다고 본다. [declared]에서 보이는 타입 매개변수([RouteSourceFile.typeParametersAt])는 같은 이름의 import 별칭이나 타입 선언이
+     * 있어도 그 타입이 아니다. 함수 타입을 상한으로 둔 것은 그 상한이 [call]의 인자를 받을 때 부를 수 있고([functionTypeAccepts]),
+     * 상한을 읽지 못한 것은 부를 수 있다고 본다.
      *
      * @param typeText 타입 인자와 `?`를 포함한 표기다(`MutableList<Int>?`). 이름만 넘겨도 된다
      */
     fun mayBeInvocable(file: RouteSourceFile, typeText: String, declared: Int, call: InvokeCall): Boolean {
         val typeName = plainTypeName(typeText) ?: return true
-        if (typeName in file.typeParametersAt(declared)) return true
+        val visible = file.typeParametersAt(declared)
+        visible.firstNotNullOfOrNull { it.bounds[typeName] }?.let { bound ->
+            // 타입 매개변수인 값은 함수 타입 상한의 `invoke`로 부른다. 그 상한이 [call]의 인자를 받지 못하면 함수 타입의 값을 받는 확장
+            // 함수가 남는다 — 수신 타입이 함수 타입이거나, `Any`이거나, 색인에 없는 타입(`Function0<String>`)이다.
+            return typeText.trimEnd().endsWith('?') || functionTypeAccepts(file, bound, declared, call, visible) ||
+                invokeExtensionApplies(file, call, functionInvokeExtensions) { true } ||
+                invokeExtensionApplies(file, call) { receiver ->
+                    receiver !is ResolvedType.Project && (receiver !is ResolvedType.Standard || receiver.name == "Any")
+                }
+        }
         val arguments = file.typeArgumentsAt(typeArgumentTexts(typeText), declared, bounds = true)
         return when (val type = resolveTypeName(file, typeName, declared, arguments)) {
             is ResolvedType.Standard -> {
@@ -498,7 +508,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   아니다. 양쪽에서 그 프로젝션을 벗기고 견준다.
      * - 값의 타입 인자에 쓴 타입 매개변수는 값을 선언한 자리에서 보이는 것이면([RouteSourceFile.typeParametersAt]) 같은 이름의 import
      *   별칭이나 타입 선언보다 먼저다. 함수 타입을 상한으로 둔 것([ResolvedType.TypeParameter])은 그 상한의 상위 타입에만 들고, 같은
-     *   타입이어야 하는 자리에서는 다른 타입과 같지 않다. 그 밖의 것은 읽지 못한 인자다.
+     *   타입이어야 하는 자리에서는 다른 타입과 같지 않다. 거꾸로 견주는 자리(함수 타입의 매개변수, `in` 프로젝션)에서는 그 타입 매개변수가
+     *   받는 쪽이고, 표준 타입도 프로젝트 타입도 함수 타입도 거기에 들지 못한다: `Map<String, (String) -> String>`은
+     *   `Map<String, (T) -> String>` 값을 받지 않는다. 그 밖의 것은 읽지 못한 인자다.
      * - 확장 함수를 감싸는 타입의 타입 매개변수([ENCLOSING_PARAMETER])는 부르는 자리가 그 타입에 준 타입 인자를 알면 그 타입이고
      *   ([enclosingTypeArguments]), 모르면 함수 자신의 타입 매개변수처럼 함수 타입 상한만 견준다.
      * - `*`, 함수 타입이 아닌 변성 표기(`out T`), 함수 상한이 없는 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고
@@ -549,6 +561,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         // 프로젝션한 값은 그 안의 타입으로 견준다. 프로젝션이 아닌 자리가 받는 것은 많아야 그 타입을 받을 때다. 같은 타입이어야 하는
         // 자리에서는 프로젝션이 아닌 타입과 같을 수 없다.
         given is ResolvedType.Projection -> if (exact) expected == ResolvedType.Unknown || expected == ResolvedType.Other else typeMayReceive(given.type, expected, same, exact = false)
+        // 거꾸로 견주는 자리(함수 타입의 매개변수, `in` 프로젝션)에서는 값의 타입 매개변수가 받는 쪽이다. 정해진 타입 매개변수에는
+        // 프로젝트 타입도 표준 타입도 함수 타입도 들지 못한다 — 그 상한과 같은 `() -> Int`도 `T : () -> Int`는 아니다.
+        expected is ResolvedType.TypeParameter -> given !is ResolvedType.Standard && given !is ResolvedType.Project && given !is ResolvedType.FunctionType
         // 값의 타입 매개변수는 그 상한의 상위 타입에만 들고, 같은 타입이어야 하는 자리에서는 다른 타입과 같을 수 없다.
         given is ResolvedType.TypeParameter ->
             if (same) expected !is ResolvedType.Standard && expected !is ResolvedType.Project && expected !is ResolvedType.FunctionType
@@ -770,9 +785,28 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             if (bound[index] != null && index != variadic) return false
             bound[index] = argument
             val literal = argument.literalType ?: return@forEachIndexed
-            if (!literalFits(file, function, literal, parameters[index].type)) return false
+            if (!literalFits(file, function.start, literal, parameters[index].type)) return false
         }
         return parameters.indices.all { bound[it] != null || parameters[it].optional || parameters[it].vararg }
+    }
+
+    /**
+     * 함수 타입 표기 [type]의 값을 부르는 [call]의 인자를 그 `invoke`가 받을 수 있는지 본다. 받지 못한다고 증명한 때만 거짓이다 — 인자
+     * 수가 매개변수 수와 다르거나, 리터럴 인자의 타입이 매개변수 타입에 들지 않을 때다([literalFits]): `() -> String`과
+     * `(Int) -> String`은 `call("/path")`를 받지 않는다. 매개변수 목록으로 시작하지 않는 표기(함수 타입이 아닌 상한, 수신 타입,
+     * `suspend`), nullable인 함수 타입, 읽지 못한 인자, 이름 붙인 인자는 받는다고 본다. 매개변수 타입이 [visible]의 타입 매개변수면
+     * 견주지 않는다.
+     *
+     * @param offset [type]을 적은 자리다. 매개변수 타입의 이름을 여기서 푼다
+     */
+    private fun functionTypeAccepts(file: RouteSourceFile, type: String, offset: Int, call: InvokeCall, visible: List<TypeParameterFrame>): Boolean {
+        val function = functionTypeTexts(type)?.takeUnless { it.nullable } ?: return true
+        val arguments = call.arguments?.takeUnless { list -> list.any { it.name != null } } ?: return true
+        return arguments.size == function.parameters.size && arguments.indices.all { index ->
+            val literal = arguments[index].literalType ?: return@all true
+            val parameter = function.parameters[index]
+            plainTypeName(parameter)?.let { name -> visible.any { name in it.bounds } } == true || literalFits(file, offset, literal, parameter)
+        }
     }
 
     private fun invokeParameter(masked: String): InvokeParameter? {
@@ -783,14 +817,14 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     }
 
     /**
-     * 타입이 [literal]([kotlinLiteralTypeName])인 리터럴을 [function]의 매개변수 타입 [parameterType]에 넘길 수 있는지 본다. 넘길 수 없다고
+     * 타입이 [literal]([kotlinLiteralTypeName])인 리터럴을 [offset]에 적은 매개변수 타입 [parameterType]에 넘길 수 있는지 본다. 넘길 수 없다고
      * 증명한 때만 거짓이다 — 함수 타입이거나, 프로젝트 타입이거나, 리터럴의 타입과 그 상위 타입이 아닌 표준 타입일 때다. 정수 리터럴은
      * 기대 타입을 따라 `Long`·`Short`·`Byte`도 된다. 색인에 없는 이름은 타입 매개변수일 수 있어 받는다고 본다.
      */
-    private fun literalFits(file: RouteSourceFile, function: RouteFunctionDecl, literal: String, parameterType: String): Boolean {
+    private fun literalFits(file: RouteSourceFile, offset: Int, literal: String, parameterType: String): Boolean {
         if ("->" in parameterType) return false
         val name = plainTypeName(parameterType) ?: return true
-        return when (val type = resolveTypeName(file, name, function.start)) {
+        return when (val type = resolveTypeName(file, name, offset)) {
             is ResolvedType.Project -> false
             is ResolvedType.Standard -> {
                 val simple = literal.substringAfterLast('.')
@@ -808,14 +842,29 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
     }
 
     /**
-     * [file]에서 값을 부르는 [call]이 확장 `invoke`로 풀릴 수 있는지 본다. 그 확장 함수는 [call]의 자리에서 래퍼보다 먼저 보이고
+     * 수신 타입이 함수 타입인 확장 함수 `operator fun (() -> String).invoke(…)`들이다([RouteSourceFile.functionReceiverInvokes]). 함수
+     * 타입을 상한으로 둔 타입 매개변수의 값에만 견준다.
+     */
+    private val functionInvokeExtensions: List<Pair<RouteSourceFile, RouteFunctionDecl>> by lazy {
+        files.filterNot { it.isJava }.flatMap { file ->
+            file.functionReceiverInvokes.filter { OPERATOR.containsMatchIn(file.modifiersBefore(it.start)) }.map { file to it }
+        }
+    }
+
+    /**
+     * [file]에서 값을 부르는 [call]이 [extensions]의 확장 `invoke`로 풀릴 수 있는지 본다. 그 확장 함수는 [call]의 자리에서 래퍼보다 먼저 보이고
      * ([invokeExtensionRank]가 [InvokeCall.rank]보다 작다), 수신 타입이 값의 타입을 받고([receives]), [call]의 인자를 받아야 한다
      * ([accepts]). 수신 타입을 읽지 못했거나(자기 타입 매개변수, 함수 타입) 무엇인지 모르면(typealias) 받는다고 본다. 라이브러리 타입이나
      * 감싸는 타입의 타입 매개변수를 받는 확장 함수는 프로젝트 타입이나 표준 타입의 값에 적용되지 않는다. 수신 타입의 타입 인자에 쓴
      * 감싸는 타입의 타입 매개변수는 [call]의 자리에서 정해지는 타입으로 읽는다([enclosingTypeArguments]).
      */
-    private fun invokeExtensionApplies(file: RouteSourceFile, call: InvokeCall, receives: (ResolvedType) -> Boolean): Boolean =
-        invokeExtensions.any { (owner, function) ->
+    private fun invokeExtensionApplies(
+        file: RouteSourceFile,
+        call: InvokeCall,
+        extensions: List<Pair<RouteSourceFile, RouteFunctionDecl>> = invokeExtensions,
+        receives: (ResolvedType) -> Boolean,
+    ): Boolean =
+        extensions.any { (owner, function) ->
             val rank = invokeExtensionRank(file, call.use, owner, function) ?: return@any false
             if (rank >= call.rank) return@any false
             val name = function.receiverType

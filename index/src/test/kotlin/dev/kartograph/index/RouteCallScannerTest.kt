@@ -2007,6 +2007,24 @@ class RouteCallScannerTest {
         }
     }
 
+    @Test
+    fun `a function type bound over the length limit keeps the bounds of its short branches`() {
+        // `F`의 매개변수 쪽 가지는 `E`를 아홉 번 써 한도를 넘는다. 그 가지의 안쪽 이름만 `*`로 두고 반환 타입 `A`의 상한은 끝까지 펼친다.
+        for (maps in listOf(4, 5)) {
+            val parameters = "A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C, C, C) -> C, " +
+                "E : (${List(maps) { "Map<String, List<D>>" }.joinToString()}) -> D, " +
+                "F : (Triple<Triple<E, E, E>, Triple<E, E, E>, Triple<E, E, E>>) -> A"
+            val source = "package demo\noperator fun <$parameters> Map<String, F>.invoke(path: String) = path.length\n"
+            val function = RouteSourceFile("src/main/kotlin/demo/Budget.kt", isJava = false, isTest = false, source = source).functions.single()
+
+            val bound = function.receiverArguments.last()
+            assertTrue(bound.startsWith("$UPPER_BOUND_ARGUMENT((Triple<Triple<"), "$maps maps: ${bound.take(40)}")
+            assertTrue(bound.endsWith(">>) -> * : (() -> Int))"), "$maps maps: ${bound.takeLast(40)}")
+            assertTrue(bound.contains("* : ((Map<String, List<"), "$maps maps: no parameter branch is expanded")
+            assertTrue(bound.length <= 1024, "$maps maps: the expanded bound is ${bound.length} characters long")
+        }
+    }
+
     /** `A : () -> Int, B : (A) -> A, C : (B) -> B, …`로 [levels]단계까지 이은 타입 매개변수 목록이다. */
     private fun boundChain(levels: Int): String =
         (0 until levels).joinToString { index -> if (index == 0) "A : () -> Int" else "${'A' + index} : (${'A' + index - 1}) -> ${'A' + index - 1}" }
@@ -2329,6 +2347,381 @@ class RouteCallScannerTest {
                 "/real-plain-mutable-elements-on-out-elements", "/real-wider-comparable-on-in-comparable", "/real-wider-elements-in-array",
                 "/real-wider-elements-on-out-elements", "/real-wider-list-on-out-list", "/real-wider-out-elements-on-out-elements",
                 "/real-wider-out-elements-on-plain-elements", "/real-wider-values-on-out-values",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a value whose type is a type parameter is called through its function type bound`() {
+        val wrappers = shadowingWrappers()
+        // 값의 타입이 타입 매개변수면 그 값은 상한인 함수 타입의 `invoke`로 부른다. 상한이 호출의 인자를 받지 못하면(`() -> String`,
+        // `(String, String) -> String`, `(Int) -> String`에 `call("/path")`) 래퍼 호출이다. 같은 이름의 import 별칭(`Boolean`)이나 타입
+        // 선언(`class T`)이 있어도 같다.
+        write(
+            "src/main/kotlin/dev/example/bound/Bound.kt",
+            """
+            package dev.example.bound
+            import dev.example.net.call
+            import kotlin.Boolean as T
+            fun <T : () -> String> none(call: T) = call("/real-bound-without-parameters")
+            fun <T : (String, String) -> String> two(call: T) = call("/real-bound-with-two-parameters")
+            fun <T : (String, String) -> String> both(call: T) = call("/shadowed-bound-with-two-parameters", "POST")
+            fun <T : (Int) -> String> number(call: T) = call("/real-bound-with-number-parameter")
+            fun <T : (List<String>) -> String> list(call: T) = call("/real-bound-with-list-parameter")
+            fun <T : (() -> String) -> String> function(call: T) = call("/real-bound-with-function-parameter")
+            fun <T : (String) -> String> text(call: T) = call("/shadowed-bound-with-text-parameter")
+            fun <T : (Any?) -> String> any(call: T) = call("/shadowed-bound-with-any-parameter")
+            fun <T : (CharSequence) -> String> wider(call: T) = call("/shadowed-bound-with-wider-parameter")
+            fun <T : () -> String> local(make: () -> T) { val call: T = make(); call("/real-local-bound-without-parameters") }
+            fun <T : (String) -> String> localText(make: () -> T) { val call: T = make(); call("/shadowed-local-bound-with-text-parameter") }
+            class Holder<T : () -> String>(val call: T) {
+                fun use() = call("/real-property-bound-without-parameters")
+                inner class Inner { fun use() = call("/real-inner-property-bound-without-parameters") }
+            }
+            class TextHolder<T : (String) -> String>(val call: T) { fun use() = call("/shadowed-property-bound-with-text-parameter") }
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/named/Named.kt",
+            """
+            package dev.example.named
+            import dev.example.net.call
+            class T
+            fun <T : () -> String> none(call: T) = call("/real-bound-before-type-of-the-same-name")
+            fun <T : (String) -> String> text(call: T) = call("/shadowed-bound-before-type-of-the-same-name")
+            class Holder<T : (Int) -> String>(val call: T) { fun use() = call("/real-property-bound-before-type-of-the-same-name") }
+            class TextHolder<T : (String) -> String>(val call: T) { fun use() = call("/shadowed-property-bound-before-type-of-the-same-name") }
+            fun plain(call: T) = call("/real-type-of-the-same-name-without-invoke")
+            """,
+        )
+        // 상한이 인자를 받지 못해도 함수 타입의 값을 받는 확장 `invoke`가 보이면 그 함수로 부른다 — 수신 타입이 `Any`, 함수 타입,
+        // 함수 타입을 상한으로 둔 타입 매개변수, `Function0<String>`일 때다. 다른 타입의 확장 함수, 인자 수가 다른 확장 함수, 보이지 않는
+        // 확장 함수는 아니다.
+        write(
+            "src/main/kotlin/dev/example/extension/Extension.kt",
+            """
+            package dev.example.extension
+            import dev.example.net.call
+            class Ticket
+            class OnAny {
+                operator fun Any.invoke(path: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/shadowed-bound-without-parameters-on-any-extension")
+            }
+            class OnNullableAny {
+                operator fun Any?.invoke(path: String) = path.length
+                fun <T> use(call: T) = call("/shadowed-unbounded-type-parameter-on-any-extension")
+            }
+            class OnFunction {
+                operator fun (() -> String).invoke(path: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/shadowed-bound-without-parameters-on-function-extension")
+                fun texts(call: List<String>) = call("/real-texts-on-function-extension")
+            }
+            class OnBoundedReceiver {
+                operator fun <F : () -> String> F.invoke(path: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/shadowed-bound-without-parameters-on-bounded-receiver")
+            }
+            class OnFunctionInterface {
+                operator fun Function0<String>.invoke(path: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/shadowed-bound-without-parameters-on-function-interface")
+            }
+            class OnOtherTypes {
+                operator fun String.invoke(path: String) = path.length
+                operator fun List<String>.invoke(path: String) = path.length
+                operator fun Ticket.invoke(path: String) = path.length
+                operator fun (() -> String).invoke(path: String, other: String) = path.length
+                fun <T : () -> String> use(call: T) = call("/real-bound-without-parameters-on-other-extensions")
+            }
+            class Elsewhere { operator fun (() -> String).invoke(path: String) = path.length }
+            class OutOfScope { fun <T : () -> String> use(call: T) = call("/real-bound-without-parameters-out-of-extension-scope") }
+            fun <T : () -> String> Elsewhere.inScope(call: T) = call("/shadowed-bound-without-parameters-in-extension-scope")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/star/Star.kt",
+            """
+            package dev.example.star
+            import dev.example.net.*
+            operator fun (() -> String).invoke(path: String) = path.length
+            fun <T : () -> String> use(call: T) = call("/shadowed-bound-without-parameters-on-package-extension")
+            fun texts(call: List<String>) = call("/real-texts-on-package-function-extension")
+            """,
+        )
+        write(
+            "src/main/kotlin/dev/example/explicit/Explicit.kt",
+            """
+            package dev.example.explicit
+            import dev.example.net.call
+            operator fun (() -> String).invoke(path: String) = path.length
+            fun <T : () -> String> use(call: T) = call("/real-bound-without-parameters-before-package-extension")
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-bound-before-type-of-the-same-name", "/real-bound-with-function-parameter", "/real-bound-with-list-parameter",
+                "/real-bound-with-number-parameter", "/real-bound-with-two-parameters", "/real-bound-without-parameters",
+                "/real-bound-without-parameters-before-package-extension", "/real-bound-without-parameters-on-other-extensions",
+                "/real-bound-without-parameters-out-of-extension-scope", "/real-inner-property-bound-without-parameters",
+                "/real-local-bound-without-parameters", "/real-property-bound-before-type-of-the-same-name",
+                "/real-property-bound-without-parameters", "/real-texts-on-function-extension", "/real-texts-on-package-function-extension",
+                "/real-type-of-the-same-name-without-invoke",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a bound of an outer type parameter is read where it is declared`() {
+        val wrappers = shadowingWrappers()
+        // `R : () -> T`의 `T`는 `R`을 선언한 클래스의 `T`다. 안쪽 함수나 `inner` 클래스가 `T`를 다시 선언해도 `R`의 상한은 바뀌지 않는다.
+        // 확장 함수의 수신 타입에 쓴 `R`도 같다 — 확장 함수 자신의 `T`가 아니라 클래스의 `T`를 돌려준다.
+        write(
+            "src/main/kotlin/dev/example/scope/Scope.kt",
+            """
+            package dev.example.scope
+            import dev.example.net.call
+            class Outer<T : () -> Int, R : () -> T> {
+                operator fun Map<String, () -> () -> Int>.invoke(path: String) = path.length
+                fun <T : () -> String> shadowing(call: Map<String, R>) = call("/shadowed-outer-bound-under-function-type-parameter")
+                fun <U : () -> String> other(call: Map<String, R>) = call("/shadowed-outer-bound-under-other-type-parameter")
+                fun plain(call: Map<String, R>) = call("/shadowed-outer-bound")
+                fun <T : () -> String> own(call: Map<String, () -> T>) = call("/real-function-type-parameter-on-outer-bound")
+                inner class Inner<T : () -> String> { fun use(call: Map<String, R>) = call("/shadowed-outer-bound-under-inner-class-type-parameter") }
+            }
+            class OuterText<T : () -> Int, R : () -> T> {
+                operator fun Map<String, () -> () -> String>.invoke(path: String) = path.length
+                fun <T : () -> String> shadowing(call: Map<String, R>) = call("/real-outer-bound-not-function-type-parameter")
+                fun <U : () -> String> other(call: Map<String, R>) = call("/real-outer-bound-on-text-result")
+                fun <T : () -> String> own(call: Map<String, () -> T>) = call("/shadowed-function-type-parameter-on-its-bound")
+                inner class Inner<T : () -> String> { fun use(call: Map<String, R>) = call("/real-outer-bound-not-inner-class-type-parameter") }
+            }
+            class ReceiverScope<T : () -> Int, R : () -> T> {
+                operator fun <T : () -> String> Map<T, R>.invoke(path: String) = path.length
+                fun text(call: Map<() -> String, () -> () -> String>) = call("/real-receiver-outer-bound-not-own-type-parameter")
+            }
+            fun ReceiverScope<() -> Int, () -> () -> Int>.outside(call: Map<() -> String, () -> () -> Int>) =
+                call("/shadowed-receiver-outer-bound-from-outside")
+            """,
+        )
+        // 바깥 상한의 `T`가 import 별칭(`Long`)이면 안쪽 함수의 `T`가 그 별칭을 가려도 `R`은 `Long`을 돌려주는 함수다.
+        write(
+            "src/main/kotlin/dev/example/alias/Alias.kt",
+            """
+            package dev.example.alias
+            import dev.example.net.call
+            import kotlin.Long as T
+            class AliasBound<R : () -> T> {
+                operator fun Map<String, () -> T>.invoke(path: String) = path.length
+                fun <T : () -> String> shadowing(call: Map<String, R>) = call("/shadowed-outer-alias-bound-under-function-type-parameter")
+                fun plain(call: Map<String, R>) = call("/shadowed-outer-alias-bound")
+            }
+            class AliasBoundText<R : () -> T> {
+                operator fun Map<String, () -> () -> String>.invoke(path: String) = path.length
+                fun <T : () -> String> shadowing(call: Map<String, R>) = call("/real-outer-alias-bound-not-function-type-parameter")
+                fun <T : () -> () -> String> own(call: Map<String, T>) = call("/shadowed-function-type-parameter-before-alias")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-function-type-parameter-on-outer-bound", "/real-outer-alias-bound-not-function-type-parameter",
+                "/real-outer-bound-not-function-type-parameter", "/real-outer-bound-not-inner-class-type-parameter",
+                "/real-outer-bound-on-text-result", "/real-receiver-outer-bound-not-own-type-parameter",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a type parameter of the value takes nothing else in a contravariant position`() {
+        val wrappers = shadowingWrappers()
+        // 함수 타입의 매개변수와 `in` 프로젝션은 거꾸로 견준다. 값의 타입 매개변수 `T`가 받는 쪽이 되면 `String`도, 프로젝트 타입도, 그 상한과
+        // 같은 `() -> Int`도 `T`에 들지 못한다. `Nothing`, 같은 타입 매개변수, 확장 함수 자신의 타입 매개변수는 든다.
+        write(
+            "src/main/kotlin/dev/example/contra/Contra.kt",
+            """
+            package dev.example.contra
+            import dev.example.net.call
+            class Ticket
+            class TextParameter {
+                operator fun Map<String, (String) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, (T) -> String>) = call("/real-type-parameter-parameter-on-text-parameter")
+                fun <T : () -> Int> nullable(call: Map<String, (T?) -> String>) = call("/real-nullable-type-parameter-parameter-on-text-parameter")
+                fun any(call: Map<String, (Any) -> String>) = call("/shadowed-any-parameter-on-text-parameter")
+            }
+            class FunctionParameter {
+                operator fun Map<String, (() -> Int) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, (T) -> String>) = call("/real-type-parameter-parameter-on-its-bound")
+                fun same(call: Map<String, (() -> Int) -> String>) = call("/shadowed-function-parameter-on-function-parameter")
+            }
+            class ProjectParameter {
+                operator fun Map<String, (Ticket) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, (T) -> String>) = call("/real-type-parameter-parameter-on-project-parameter")
+            }
+            class NothingParameter {
+                operator fun Map<String, (Nothing) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, (T) -> String>) = call("/shadowed-type-parameter-parameter-on-nothing-parameter")
+            }
+            class SameParameter<T : () -> Int> {
+                operator fun Map<String, (T) -> String>.invoke(path: String) = path.length
+                fun same(call: Map<String, (T) -> String>) = call("/shadowed-type-parameter-parameter-on-the-same-type-parameter")
+            }
+            class ReceiverParameter {
+                operator fun <X : () -> Int> Map<String, (X) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, (T) -> String>) = call("/shadowed-type-parameter-parameter-on-receiver-type-parameter")
+            }
+            class ResultParameter {
+                operator fun Map<String, () -> (String) -> String>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: Map<String, () -> (T) -> String>) =
+                    call("/real-type-parameter-parameter-in-result-on-text-parameter")
+            }
+            class InElements {
+                operator fun MutableList<in () -> Int>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: MutableList<T>) = call("/real-type-parameter-elements-on-in-elements")
+                fun any(call: MutableList<Any>) = call("/shadowed-any-elements-on-in-elements")
+                fun same(call: MutableList<() -> Int>) = call("/shadowed-function-elements-on-in-elements")
+            }
+            class OutElements {
+                operator fun MutableList<out () -> Int>.invoke(path: String) = path.length
+                fun <T : () -> Int> bounded(call: MutableList<T>) = call("/shadowed-type-parameter-elements-on-out-elements")
+                fun <T : () -> String> text(call: MutableList<T>) = call("/real-text-type-parameter-elements-on-out-elements")
+            }
+            class InSameElements<T : () -> Int> {
+                operator fun MutableList<in T>.invoke(path: String) = path.length
+                fun same(call: MutableList<T>) = call("/shadowed-type-parameter-elements-on-in-same-type-parameter")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-nullable-type-parameter-parameter-on-text-parameter", "/real-text-type-parameter-elements-on-out-elements",
+                "/real-type-parameter-elements-on-in-elements", "/real-type-parameter-parameter-in-result-on-text-parameter",
+                "/real-type-parameter-parameter-on-its-bound", "/real-type-parameter-parameter-on-project-parameter",
+                "/real-type-parameter-parameter-on-text-parameter",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a function or parameter named where does not start a constraint clause`() {
+        val wrappers = shadowingWrappers()
+        // `where`는 매개변수 목록(클래스는 머리) 뒤에서 `이름 :`으로 이어질 때만 제약절이다. 함수 이름, 매개변수 이름, 기본값의 문자열, 타입
+        // 이름인 `where`가 있어도 `T : () -> String`은 그대로 읽는다. 실제 제약절이 있는 타입 매개변수는 전처럼 상한을 모르는 것으로 둔다.
+        write(
+            "src/main/kotlin/dev/example/clause/Clause.kt",
+            """
+            package dev.example.clause
+            import dev.example.net.call
+            class where
+            class Named {
+                operator fun Map<String, () -> Int>.invoke(path: String) = path.length
+                fun <T : () -> String> where(call: Map<String, T>) = call("/real-bound-of-function-named-where")
+                fun <T : () -> Int> where(call: Map<String, T>, other: Int) = call("/shadowed-number-bound-of-function-named-where")
+                fun <T : () -> String> parameter(where: Int, call: Map<String, T>) = call("/real-bound-with-parameter-named-where")
+                fun <T : () -> Int> numberParameter(where: Int, call: Map<String, T>) = call("/shadowed-number-bound-with-parameter-named-where")
+                fun <T : () -> String> lambda(where: (where: Int) -> Int, call: Map<String, T>) =
+                    call("/real-bound-with-function-parameter-named-where")
+                fun <T : () -> String> default(where: Map<String, Int> = mapOf("where" to 1), call: Map<String, T>) =
+                    call("/real-bound-with-default-of-parameter-named-where")
+                fun <T : () -> String> Map<String, where>.receiver(call: Map<String, T>) = call("/real-bound-with-receiver-argument-named-where")
+                fun <T> constrained(call: Map<String, T>) where T : () -> Int = call("/shadowed-bound-in-where-clause")
+                fun <T : Any> returning(call: Map<String, T>): Int where T : () -> Int = call("/shadowed-bound-in-where-clause-after-return-type")
+            }
+            class Holder<T : () -> String>(val where: Int, val call: Map<String, T>) {
+                operator fun Map<String, () -> Int>.invoke(path: String) = path.length
+                fun use() = call("/real-class-bound-with-property-named-where")
+            }
+            class ConstrainedHolder<T>(val call: Map<String, T>) where T : () -> Int {
+                operator fun Map<String, () -> Int>.invoke(path: String) = path.length
+                fun use() = call("/shadowed-class-bound-in-where-clause")
+            }
+            class SupertypeHolder<T : () -> String>(val call: Map<String, T>) : Comparable<where> {
+                operator fun Map<String, () -> Int>.invoke(path: String) = path.length
+                override fun compareTo(other: where) = 0
+                fun use() = call("/real-class-bound-with-supertype-argument-named-where")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-bound-of-function-named-where", "/real-bound-with-default-of-parameter-named-where",
+                "/real-bound-with-function-parameter-named-where", "/real-bound-with-parameter-named-where",
+                "/real-bound-with-receiver-argument-named-where", "/real-class-bound-with-property-named-where",
+                "/real-class-bound-with-supertype-argument-named-where",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a long branch of a function type bound leaves its short branches readable`() {
+        val wrappers = shadowingWrappers()
+        // `F`의 매개변수 쪽 가지(`E`를 아홉 번 쓴다)는 한도를 넘고 반환 타입 `A`는 짧다. 긴 가지의 안쪽 이름만 `*`로 두므로 `F`가 돌려주는
+        // 것이 `() -> Int`라는 것은 남는다. `E`가 `Map`을 네 번 쓰든 다섯 번 쓰든, 짧은 가지가 긴 가지 앞뒤에 있든, 감싸는 클래스의 타입
+        // 매개변수든 같다.
+        write(
+            "src/main/kotlin/dev/example/budget/Budget.kt",
+            """
+            package dev.example.budget
+            import dev.example.net.call
+            class FourMaps {
+                operator fun <
+                    A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C, C, C) -> C,
+                    E : (Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>) -> D,
+                    F : (Triple<Triple<E, E, E>, Triple<E, E, E>, Triple<E, E, E>>) -> A
+                > Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-four-maps-on-text-result")
+                fun textFunction(call: Map<String, (Any) -> () -> String>) = call("/real-four-maps-on-text-function-result")
+                fun noParameter(call: Map<String, () -> () -> Int>) = call("/real-four-maps-on-other-arity")
+                fun matching(call: Map<String, (Any) -> () -> Int>) = call("/shadowed-four-maps")
+            }
+            class FiveMaps {
+                operator fun <
+                    A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C, C, C) -> C,
+                    E : (Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>) -> D,
+                    F : (Triple<Triple<E, E, E>, Triple<E, E, E>, Triple<E, E, E>>) -> A
+                > Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-five-maps-on-text-result")
+                fun textFunction(call: Map<String, (Any) -> () -> String>) = call("/real-five-maps-on-text-function-result")
+                fun noParameter(call: Map<String, () -> () -> Int>) = call("/real-five-maps-on-other-arity")
+                fun matching(call: Map<String, (Any) -> () -> Int>) = call("/shadowed-five-maps")
+            }
+            class FiveMapsBetween {
+                operator fun <
+                    A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C, C, C) -> C,
+                    E : (Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>) -> D,
+                    F : (A, Triple<Triple<E, E, E>, Triple<E, E, E>, Triple<E, E, E>>, B) -> A
+                > Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any, Any, Any) -> String>) = call("/real-five-maps-between-on-text-result")
+                fun matching(call: Map<String, (Any, Any, Any) -> () -> Int>) = call("/shadowed-five-maps-between")
+            }
+            class FiveMapsEnclosing<
+                A : () -> Int, B : (A) -> A, C : (B) -> B, D : (C, C, C) -> C,
+                E : (Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>, Map<String, List<D>>) -> D,
+                F : (Triple<Triple<E, E, E>, Triple<E, E, E>, Triple<E, E, E>>) -> A
+            > {
+                operator fun Map<String, F>.invoke(path: String) = path.length
+                fun text(call: Map<String, (Any) -> String>) = call("/real-five-enclosing-maps-on-text-result")
+                fun same(call: Map<String, F>) = call("/shadowed-five-enclosing-maps")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-five-enclosing-maps-on-text-result", "/real-five-maps-between-on-text-result", "/real-five-maps-on-other-arity",
+                "/real-five-maps-on-text-function-result", "/real-five-maps-on-text-result", "/real-four-maps-on-other-arity",
+                "/real-four-maps-on-text-function-result", "/real-four-maps-on-text-result",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )

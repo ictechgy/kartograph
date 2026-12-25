@@ -72,6 +72,13 @@ internal class RouteSourceFile(
     private val localFunctions = HashSet<Int>()
 
     /**
+     * 수신 타입이 함수 타입인 확장 함수 `invoke`들이다(`fun (() -> String).invoke(…)`, `fun <F : () -> String> F.invoke(…)`).
+     * [functions]에는 없다. 함수 타입을 상한으로 둔 타입 매개변수의 값만 이 함수들로 부를 수 있다. [functions]를 모으면서 채우므로 그보다
+     * 먼저 둔다.
+     */
+    private val functionInvokes = ArrayList<RouteFunctionDecl>()
+
+    /**
      * 감싸는 타입의 몸체 바로 아래에 선언한 Kotlin 타입의 시작 위치들이다. 함수·초기화 블록·초기식 안에 쓴 지역 타입은 아니다.
      * [functions]가 확장 함수의 수신 타입을 읽을 때 [staticNestedTypes]와 함께 쓰므로([enclosingTypeParameters]) 그보다 먼저 둔다.
      */
@@ -96,6 +103,9 @@ internal class RouteSourceFile(
      * 바로 아래에 선언한 멤버 함수와 최상위 함수는 아니다. 초기화 블록의 지역 함수는 그 타입의 멤버가 아니라 초기화 코드의 일부다.
      */
     fun isLocalFunction(function: RouteFunctionDecl): Boolean = function.start in localFunctions
+
+    /** 수신 타입이 함수 타입이라 [functions]에 넣지 않은 확장 함수 `invoke` 선언들이다. 수신 타입은 읽지 않는다. */
+    val functionReceiverInvokes: List<RouteFunctionDecl> get() = functionInvokes
 
     /** 이름 → 파일 안 상수 선언들이다. 같은 이름이 여러 컨테이너에 있을 수 있다. */
     val constants: Map<String, List<RouteConstant>> = collectConstants().groupBy { it.name }
@@ -1116,8 +1126,12 @@ internal class RouteSourceFile(
         val (bodyStart, end) = kotlinBody(close + 1, local)
         val receiver = header.trimEnd().removeSuffix(name).trimEnd()
         val isExtension = receiver.endsWith('.')
-        // 수신 타입이 함수 타입인 확장 함수(`fun (() -> String).invoke(…)`)는 읽지 않는다 — 함수 타입이 아닌 값을 받지 않는다.
-        if (isExtension && isFunctionReceiver(receiver.removeSuffix(".").trim())) return null
+        // 수신 타입이 함수 타입인 확장 함수(`fun (() -> String).invoke(…)`)는 읽지 않는다 — 함수 타입이 아닌 값을 받지 않는다. `invoke`만
+        // 따로 둔다([functionReceiverInvokes]).
+        if (isExtension && isFunctionReceiver(receiver.removeSuffix(".").trim())) {
+            if (name == "invoke") functionInvokes += RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension = true)
+            return null
+        }
         val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix("."), match.range.first) else null
         return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension, receiverType?.first, receiverType?.second.orEmpty())
     }
@@ -1159,6 +1173,8 @@ internal class RouteSourceFile(
      * 타입으로 바꾼다([withTypeParameterBounds]). 함수 자신의 것과, [start]에서 보이는 감싸는 타입의 것이다([enclosingTypeParameters]) —
      * `class Scope<R>` 안의 `fun Map<String, R>.invoke`는 `Scope<() -> Int>`에서 `Map<String, () -> Int>`를 받는다. 같은 이름이면 함수
      * 자신의 것이 먼저다. 감싸는 타입의 것은 이름을 남겨([ENCLOSING_PARAMETER]) 부르는 자리가 그 타입에 준 타입 인자로 바꿔 읽게 한다.
+     * 상한 안의 이름은 그 상한을 적은 선언에서 읽는다 — `class Scope<T : () -> Int, R : () -> T>`의 `R`은 함수가 `T`를 다시 선언해도
+     * `Scope`의 `T`를 돌려준다.
      */
     private fun extensionReceiverType(text: String, start: Int): Pair<String, List<String>>? {
         var rest = text.trim()
@@ -1171,23 +1187,23 @@ internal class RouteSourceFile(
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
         val arguments = typeArgumentTexts(rest)
         if (arguments.isEmpty()) return name to arguments
-        val enclosing = enclosingTypeParameters(start)
-        return name to arguments.map { withTypeParameterBounds(it, enclosing + parameters, enclosing.keys - parameters.keys) }
+        val frames = listOf(TypeParameterFrame(parameters)) + enclosingTypeParameters(start)
+        return name to arguments.map { withTypeParameterBounds(it, frames) }
     }
 
     /**
-     * [offset]에서 보이는 감싸는 타입들의 타입 매개변수다(이름 → 상한 원문, 상한이 없으면 빈 문자열). 같은 이름이면 안쪽 타입의 것이다.
+     * [offset]에서 보이는 감싸는 타입들의 타입 매개변수다(안쪽 타입 → 바깥 타입). 같은 이름이면 안쪽 타입의 것이다.
      * 바깥 타입의 인스턴스 없이 있는 중첩 타입([isStaticNested]: `inner`가 아닌 중첩 클래스, 인터페이스, `object`, 동반 객체) 안에서는
      * 바깥 타입의 타입 매개변수가 보이지 않는다 — `class Outer<R> { class Nested { … } }`의 `Nested`에서 `R`은 다른 선언이다. 타입
      * 머리(상위 타입 목록)에서도 그 타입의 것이 보인다.
      */
-    private fun enclosingTypeParameters(offset: Int): Map<String, String> {
-        val parameters = LinkedHashMap<String, String>()
+    private fun enclosingTypeParameters(offset: Int): List<TypeParameterFrame> {
+        val frames = ArrayList<TypeParameterFrame>()
         for (type in memberScopeTypes(offset)) {
-            declaredTypeParameters(type).forEach { (name, bound) -> parameters.putIfAbsent(name, bound) }
+            frames += TypeParameterFrame(declaredTypeParameters(type).toMap(), named = true)
             if (isStaticNested(type)) break
         }
-        return parameters
+        return frames
     }
 
     /** [type]의 머리에 선언한 타입 매개변수의 (이름, 상한 원문)들이다(`class Scope<in R, T : Any>` → `R`, `T`와 `Any`). */
@@ -1201,19 +1217,20 @@ internal class RouteSourceFile(
     fun typeParameterNames(type: RouteTypeDecl): List<String> = declaredTypeParameters(type).map { it.first }
 
     /**
-     * [offset]에서 보이는 타입 매개변수다(이름 → 상한 원문, 상한이 없으면 빈 문자열). 감싸는 함수 자신의 것과 감싸는 타입의
-     * 것([enclosingTypeParameters]의 경계)이고, 같은 이름이면 안쪽 선언의 것이다. 타입 매개변수는 같은 이름의 import나 타입 선언보다
-     * 먼저다. `where` 절이 있는 선언의 상한은 읽지 않는다 — 거기에 다른 상한이 더 있을 수 있다.
+     * [offset]에서 보이는 타입 매개변수다(안쪽 선언 → 바깥 선언). 감싸는 함수 자신의 것과 감싸는 타입의 것([enclosingTypeParameters]의
+     * 경계)이고, 같은 이름이면 안쪽 선언의 것이다. 타입 매개변수는 같은 이름의 import나 타입 선언보다 먼저다. 제약절(`where`)이 있는
+     * 선언의 상한은 읽지 않는다 — 거기에 다른 상한이 더 있을 수 있다([hasWhereClause]).
      *
      * 타입 몸체 바로 아래에 선언한 타입([isNestedMember])을 감싸는 함수는 없다. 식 몸체가 다음 줄의 `inner class`까지 이어진다고 읽은
      * 앞 함수의 타입 매개변수를 그 클래스 안에서 세지 않는다.
      */
-    fun typeParametersAt(offset: Int): Map<String, String> {
-        val parameters = LinkedHashMap<String, String>()
-        if (isJava) return parameters
-        fun add(declared: List<Pair<String, String>>, header: String) {
-            val constrained = WHERE.containsMatchIn(header)
-            declared.forEach { (name, bound) -> parameters.putIfAbsent(name, if (constrained) "" else bound) }
+    fun typeParametersAt(offset: Int): List<TypeParameterFrame> {
+        val frames = ArrayList<TypeParameterFrame>()
+        if (isJava) return frames
+        fun add(declared: List<Pair<String, String>>, header: String, function: Boolean) {
+            if (declared.isEmpty()) return
+            val constrained = hasWhereClause(header, afterParameters = function)
+            frames += TypeParameterFrame(declared.associate { (name, bound) -> name to if (constrained) "" else bound })
         }
         val functions = ArrayDeque(enclosingFunctions(offset))
         // [start] 뒤에서 시작한 함수들을 꺼낸다(안쪽 → 바깥). [visible]이 거짓이면 세지 않고 버린다.
@@ -1223,18 +1240,43 @@ internal class RouteSourceFile(
                 val open = skipWhitespace(function.start + "fun".length)
                 val close = if (masked.getOrNull(open) == '<') angleEnd(masked, open) else -1
                 val headerEnd = (if (function.bodyStart >= 0) function.bodyStart else function.end).coerceIn(function.start, masked.length)
-                if (visible && close >= 0) add(typeParameters(masked.substring(open, close + 1)), masked.substring(function.start, headerEnd))
+                if (visible && close >= 0) add(typeParameters(masked.substring(open, close + 1)), masked.substring(function.start, headerEnd), function = true)
             }
         }
         var inside = true
         for (type in memberScopeTypes(offset)) {
             takeFunctionsAfter(type.start, visible = inside)
-            add(declaredTypeParameters(type), masked.substring(type.start, maxOf(type.headerEnd, type.bodyStart).coerceIn(type.start, masked.length)))
-            if (isStaticNested(type)) return parameters
+            val headerEnd = maxOf(type.headerEnd, type.bodyStart).coerceIn(type.start, masked.length)
+            add(declaredTypeParameters(type), masked.substring(type.start, headerEnd), function = false)
+            if (isStaticNested(type)) return frames
             inside = !isNestedMember(type)
         }
         takeFunctionsAfter(-1, visible = inside)
-        return parameters
+        return frames
+    }
+
+    /**
+     * 선언 머리 [header]에 제약절(`where T : Bound`)이 있는지 본다. 괄호와 꺾쇠 밖에서 이름 하나와 `:`가 뒤따르는 `where`만 제약절이다 —
+     * 함수나 매개변수의 이름(`fun where(…)`, `where: Int`)은 아니다. 함수의 제약절은 매개변수 목록이 닫힌 뒤에만 온다([afterParameters]).
+     */
+    private fun hasWhereClause(header: String, afterParameters: Boolean): Boolean {
+        // 괄호마다 그 괄호를 열 때의 꺾쇠 깊이다. 괄호 안의 `<`(비교 연산자일 수 있다)는 괄호가 닫히면 잊는다.
+        val angles = ArrayList<Int>()
+        var angle = 0
+        var closed = !afterParameters
+        for (index in header.indices) {
+            when (header[index]) {
+                '(', '[' -> { angles += angle; angle = 0 }
+                ')', ']' -> { angle = angles.removeLastOrNull() ?: 0; if (angles.isEmpty()) closed = true }
+                '<' -> angle++
+                '>' -> if (angle > 0 && header.getOrNull(index - 1) != '-') angle--
+                'w' -> if (closed && angles.isEmpty() && angle == 0 && WHERE_CLAUSE.matchAt(header, index) != null) {
+                    val before = header.substring(0, index)
+                    if (before.lastOrNull()?.let(Character::isJavaIdentifierPart) != true && before.trimEnd().lastOrNull() != '.') return true
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -1243,61 +1285,113 @@ internal class RouteSourceFile(
      */
     fun typeArgumentsAt(arguments: List<String>, offset: Int, bounds: Boolean = false): List<String> {
         if (isJava || arguments.isEmpty()) return arguments
-        val parameters = typeParametersAt(offset).let { visible -> if (bounds) visible else visible.mapValues { "" } }
-        return if (parameters.isEmpty()) arguments else arguments.map { withTypeParameterBounds(it, parameters) }
+        val frames = typeParametersAt(offset).let { visible -> if (bounds) visible else visible.map { TypeParameterFrame(it.bounds.mapValues { "" }) } }
+        return if (frames.isEmpty()) arguments else arguments.map { withTypeParameterBounds(it, frames) }
     }
 
     /**
-     * 타입 표기 [type]에 쓴 타입 매개변수 [parameters](이름 → 상한 원문, 상한이 없으면 빈 문자열)의 이름을 그 자리가 받는 타입으로
-     * 바꾼 표기다. 타입 매개변수는 같은 이름의 타입 선언보다 먼저다 — `<R, T : () -> R>`의 `R`은 프로젝트의 `class R`이 아니다.
+     * 타입 표기 [type]에 쓴 타입 매개변수 [frames](안쪽 선언 → 바깥 선언)의 이름을 그 자리가 받는 타입으로 바꾼 표기다. 타입 매개변수는
+     * 같은 이름의 타입 선언보다 먼저다 — `<R, T : () -> R>`의 `R`은 프로젝트의 `class R`이 아니다.
      *
      * - 함수 타입을 상한으로 둔 이름은 그 상한의 하위 타입만 받으므로 상한을 남긴다([UPPER_BOUND_ARGUMENT]): `<R : () -> Int>`의
      *   `List<R>` → `List<* : (() -> Int)>`, `R?` → `* : (() -> Int)?`. 상한 안의 이름도 같은 방법으로 바꾼다(`<R : () -> Int, T : () -> R>`의
      *   `T` → `* : (() -> * : (() -> Int))`).
+     * - 상한 안의 이름은 그 상한을 적은 선언과 그 바깥에서 찾는다. 더 안쪽 선언이 같은 이름을 다시 선언해도 바깥 상한의 뜻은 바뀌지
+     *   않는다: `class Scope<T : () -> Int, R : () -> T> { fun <T : () -> String> use(…) }`의 `R`은 `() -> Int`를 돌려준다.
      * - 그 밖의 이름과, 자기 상한 안에 다시 나온 이름(`<R : () -> R>`)은 무엇이든 받는 `*`다.
      * - 앞의 이름을 여러 번 쓰는 상한이 이어지면(`B : (A) -> A`, `C : (B) -> B`, …) 펼친 표기가 곱절씩 는다. 상한은 [BOUND_DEPTH]번까지
-     *   이어 펼치고, 펼친 표기가 [BOUND_LENGTH]자를 넘으면 넘지 않을 때까지 이어 펼치는 횟수를 줄인다([expandBound]). 그 밖의 안쪽
-     *   이름만 `*`가 되고, 바깥 상한의 모양(함수인지, 매개변수 수, 반환 타입이 함수인지)은 남는다.
-     * - [named]의 이름(감싸는 타입의 타입 매개변수)은 `*` 뒤에 이름을 붙여 남긴다([ENCLOSING_PARAMETER]): `*R`, `*R : (() -> Int)`.
+     *   이어 펼치고 펼친 표기는 [BOUND_LENGTH]자를 넘지 않는다([expandedBound]). 넘칠 때는 상한 안의 이름마다 남은 길이를 고르게
+     *   나눠, 짧은 가지(`-> A`)는 다 펼치고 긴 가지만 안쪽 이름을 `*`로 둔다. 바깥 상한의 모양(함수인지, 매개변수 수, 반환 타입이
+     *   함수인지)은 남는다.
+     * - 감싸는 타입의 타입 매개변수([TypeParameterFrame.named])는 `*` 뒤에 이름을 붙여 남긴다([ENCLOSING_PARAMETER]): `*R`,
+     *   `*R : (() -> Int)`.
      * - 한정한 이름의 일부(`app.R`, `R.() -> Int`)와 함수 타입의 매개변수 이름(`(R: Int) -> String`)은 타입 매개변수로 보지 않는다.
      */
-    private fun withTypeParameterBounds(type: String, parameters: Map<String, String>, named: Set<String> = emptySet()): String =
-        replaceTypeParameters(type, parameters, named) { name, bound ->
-            (BOUND_DEPTH downTo 1).firstNotNullOfOrNull { depth -> expandBound(bound, parameters, named, depth, setOf(name)) }
+    private fun withTypeParameterBounds(type: String, frames: List<TypeParameterFrame>): String {
+        val uses = typeParameterUses(type, frames, from = 0)
+        return withTypeParameterMarkers(type, uses) { index ->
+            expandedBound(uses[index], frames, BOUND_LENGTH - BOUND_WRAP - uses[index].marker.length, emptySet())
         }
-
-    /**
-     * 함수 타입 상한 [bound]에 쓴 타입 매개변수 이름을 [withTypeParameterBounds]처럼 바꾼 표기다. 상한을 이어 펼치는 횟수가 [depth]에
-     * 이른 이름과 지금 펼치는 중인 이름([expanding])은 상한 없이 `*`로 둔다. 표기가 [BOUND_LENGTH]자를 넘으면 null이고, 안쪽 표기가
-     * 넘은 때부터는 더 펼치지 않는다.
-     */
-    private fun expandBound(bound: String, parameters: Map<String, String>, named: Set<String>, depth: Int, expanding: Set<String>): String? {
-        var fits = true
-        val text = replaceTypeParameters(bound, parameters, named) { name, inner ->
-            if (!fits || name in expanding || expanding.size >= depth) null
-            else expandBound(inner, parameters, named, depth, expanding + name).also { if (it == null) fits = false }
-        }
-        return text.takeIf { fits && it.length <= BOUND_LENGTH }
     }
 
     /**
-     * [type]에 쓴 타입 매개변수 [parameters]의 이름을 `*`([named]의 이름은 `*이름`)로 바꾸고, 함수 타입을 상한으로 둔 이름에는 [expand]가
-     * 준 상한 표기를 붙인다([UPPER_BOUND_ARGUMENT]). [expand]가 null을 주면 상한을 붙이지 않는다.
+     * 타입 표기에 쓴 타입 매개변수 하나다.
+     *
+     * @property frame 그 이름을 선언한 틀의 자리다. 상한 안의 이름은 여기부터 바깥으로 찾는다
+     * @property bound 선언에 적은 상한 원문이다. 없으면 빈 문자열이다
+     * @property marker 이름 대신 쓰는 표기다(`*`, 감싸는 타입의 것은 `*이름`)
      */
-    private fun replaceTypeParameters(
-        type: String,
-        parameters: Map<String, String>,
-        named: Set<String>,
-        expand: (name: String, bound: String) -> String?,
-    ): String = IDENTIFIER.replace(type) { match ->
-        val name = match.value
-        val bound = parameters[name]
-        val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
-        val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
-        if (bound == null || before == '.' || after == '.' || after == ':') return@replace name
-        val marker = if (name in named) "*$name" else "*"
-        val expanded = if (isFunctionType(bound)) expand(name, bound) else null
-        if (expanded == null) marker else "$marker : ($expanded)"
+    private class TypeParameterUse(val range: IntRange, val name: String, val frame: Int, val bound: String, val marker: String)
+
+    /** [type]에 쓴 타입 매개변수들이다(쓴 순서). 이름은 [frames]의 [from]번째 틀부터 바깥으로 찾는다. */
+    private fun typeParameterUses(type: String, frames: List<TypeParameterFrame>, from: Int): List<TypeParameterUse> =
+        IDENTIFIER.findAll(type).mapNotNull { match ->
+            val name = match.value
+            val frame = (from until frames.size).firstOrNull { name in frames[it].bounds } ?: return@mapNotNull null
+            val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
+            val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
+            if (before == '.' || after == '.' || after == ':') null
+            else TypeParameterUse(match.range, name, frame, frames[frame].bounds.getValue(name), if (frames[frame].named) "*$name" else "*")
+        }.toList()
+
+    /** [type]의 [uses]를 표기([TypeParameterUse.marker])로 바꾸고, [bound]가 준 상한 표기를 붙인다([UPPER_BOUND_ARGUMENT]). */
+    private fun withTypeParameterMarkers(type: String, uses: List<TypeParameterUse>, bound: (index: Int) -> String?): String {
+        val text = StringBuilder()
+        var end = 0
+        uses.forEachIndexed { index, use ->
+            text.append(type, end, use.range.first).append(use.marker)
+            bound(index)?.let { text.append(" : (").append(it).append(')') }
+            end = use.range.last + 1
+        }
+        return text.append(type, end, type.length).toString()
+    }
+
+    /** [use]의 상한을 펼치는지 본다 — 함수 타입이고, 지금 펼치는 중인 이름([expanding])이 아니고, [BOUND_DEPTH]번을 넘지 않았다. */
+    private fun expands(use: TypeParameterUse, expanding: Set<Pair<Int, String>>): Boolean =
+        isFunctionType(use.bound) && (use.frame to use.name) !in expanding && expanding.size < BOUND_DEPTH
+
+    /** 상한 원문 [bound]의 [uses]를 상한 없이 표기로만 바꿨을 때의 길이다. */
+    private fun markedLength(bound: String, uses: List<TypeParameterUse>): Int = bound.length + uses.sumOf { it.marker.length - it.name.length }
+
+    /**
+     * [use]의 함수 타입 상한을 [budget]자 안에서 펼친 표기다([withTypeParameterBounds]). 펼치지 않는 이름이거나([expands]) 안쪽 이름을
+     * 모두 `*`로 둬도 [budget]을 넘으면 null이다.
+     *
+     * 상한 안의 이름들은 남은 길이를 나눠 쓴다. 다 펼쳐도 짧은 것부터 채우고([expandedLength]), 남은 길이를 남은 이름 수로 나눈 몫보다
+     * 긴 것은 그 몫 안에서 같은 방법으로 펼친다. 한 가지가 길다고 다른 가지의 상한까지 버리지 않는다.
+     */
+    private fun expandedBound(use: TypeParameterUse, frames: List<TypeParameterFrame>, budget: Int, expanding: Set<Pair<Int, String>>): String? {
+        if (!expands(use, expanding)) return null
+        val inner = expanding + (use.frame to use.name)
+        val uses = typeParameterUses(use.bound, frames, use.frame)
+        var left = budget - markedLength(use.bound, uses)
+        if (left < 0) return null
+        val wanted = uses.map { expandedLength(it, frames, left, inner) }
+        val bounds = arrayOfNulls<String>(uses.size)
+        var waiting = wanted.count { it > 0 }
+        for (index in uses.indices.filter { wanted[it] > 0 }.sortedBy { wanted[it] }) {
+            val share = left / waiting--
+            val bound = expandedBound(uses[index], frames, minOf(wanted[index], share) - BOUND_WRAP, inner) ?: continue
+            bounds[index] = bound
+            left -= bound.length + BOUND_WRAP
+        }
+        return withTypeParameterMarkers(use.bound, uses) { bounds[it] }
+    }
+
+    /**
+     * [use]의 상한을 끝까지 펼쳤을 때 표기에 더해지는 길이다. 펼치지 않는 이름이면([expands]) 0이다. [limit]을 넘으면 거기서 세기를
+     * 멈추므로, 넘은 값은 넘었다는 뜻일 뿐이다.
+     */
+    private fun expandedLength(use: TypeParameterUse, frames: List<TypeParameterFrame>, limit: Int, expanding: Set<Pair<Int, String>>): Int {
+        if (!expands(use, expanding)) return 0
+        val inner = expanding + (use.frame to use.name)
+        val uses = typeParameterUses(use.bound, frames, use.frame)
+        var length = BOUND_WRAP + markedLength(use.bound, uses)
+        for (nested in uses) {
+            if (length > limit) break
+            length += expandedLength(nested, frames, limit - length, inner)
+        }
+        return length
     }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
@@ -1596,12 +1690,15 @@ internal class RouteSourceFile(
         val COMPANION_BEFORE = Regex("\\bcompanion\\s*$")
         val INNER = Regex("\\binner\\b")
 
-        /** 선언 머리의 제약절(`where T : Bound`)이다. */
-        val WHERE = Regex("\\bwhere\\b")
+        /** 제약절의 시작이다(`where T :`). 제약절인지는 자리도 봐야 한다([hasWhereClause]). */
+        val WHERE_CLAUSE = Regex("where\\s+[A-Za-z_`][\\w`]*\\s*:")
 
         /** 타입 매개변수의 상한을 이어 펼치는 깊이와, 펼친 상한 표기의 길이 한도다([withTypeParameterBounds]). */
         const val BOUND_DEPTH = 8
         const val BOUND_LENGTH = 1024
+
+        /** 이름 표기 뒤에 상한을 붙일 때 더 드는 길이다(` : (`와 `)`). */
+        const val BOUND_WRAP = 5
         val IDENTIFIER = Regex("[A-Za-z_]\\w*")
 
         /** Kotlin `for`·`catch` 매개변수다. 앞에 어노테이션이 올 수 있다. 머리 괄호에서 묶고 이어지는 몸체에서 보인다([headBodyEnd]). */
@@ -1675,6 +1772,14 @@ internal data class RouteFunctionDecl(
     val receiverType: String? = null,
     val receiverArguments: List<String> = emptyList(),
 )
+
+/**
+ * 선언 하나(함수나 타입)가 머리에 적은 타입 매개변수들이다.
+ *
+ * @property bounds 이름 → 상한 원문이다. 상한이 없거나 읽지 않으면 빈 문자열이다
+ * @property named 감싸는 타입의 것이라 표기에 이름을 남기는지다([ENCLOSING_PARAMETER])
+ */
+internal class TypeParameterFrame(val bounds: Map<String, String>, val named: Boolean = false)
 
 /**
  * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 앞에 붙는 표시다(`* : (() -> String)`). 상한은 괄호로 묶는다. 소스에 쓸
