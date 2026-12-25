@@ -2041,6 +2041,33 @@ class RouteCallScannerTest {
         }
     }
 
+    @Test
+    fun `a function type bound within the length limit is expanded in full`() {
+        // `D` 아홉 개는 한 단계만 적어도 다 적은 것이다. 남은 길이는 더 펼칠 것이 있는 반환 타입 `R`이 쓴다 — `R : () -> A`의 `A`까지 남는다.
+        for ((count, length) in listOf(9 to 852, 10 to 924, 11 to 996)) {
+            val texts = List(count) { "String" }.joinToString()
+            val parameters = "A : () -> Int, R : () -> A, D : ($texts) -> Int, F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> R"
+            val source = "package demo\noperator fun <$parameters> Map<String, F>.invoke(path: String) = path.length\n"
+            val function = RouteSourceFile("src/main/kotlin/demo/Nested.kt", isJava = false, isTest = false, source = source).functions.single()
+
+            val bound = function.receiverArguments.last()
+            assertEquals(9, bound.split("$UPPER_BOUND_ARGUMENT(($texts) -> Int)").size - 1, "$count parameters: $bound")
+            assertTrue(bound.endsWith(">>) -> * : (() -> * : (() -> Int)))"), "$count parameters: ${bound.takeLast(40)}")
+            assertEquals(length, bound.length, "$count parameters")
+        }
+        // 한도를 넘으면 매개변수 쪽 `D`부터 `*`로 둔다. 반환 타입의 상한은 끝까지 남는다.
+        for (count in listOf(12, 13, 14)) {
+            val texts = List(count) { "String" }.joinToString()
+            val parameters = "A : () -> Int, R : () -> A, D : ($texts) -> Int, F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> R"
+            val source = "package demo\noperator fun <$parameters> Map<String, F>.invoke(path: String) = path.length\n"
+            val function = RouteSourceFile("src/main/kotlin/demo/Nested.kt", isJava = false, isTest = false, source = source).functions.single()
+
+            val bound = function.receiverArguments.last()
+            assertTrue(bound.endsWith(">>) -> * : (() -> * : (() -> Int)))"), "$count parameters: ${bound.takeLast(40)}")
+            assertTrue(bound.length <= 1024, "$count parameters: the expanded bound is ${bound.length} characters long")
+        }
+    }
+
     /** `A : () -> Int, B : (A) -> A, C : (B) -> B, …`로 [levels]단계까지 이은 타입 매개변수 목록이다. */
     private fun boundChain(levels: Int): String =
         (0 until levels).joinToString { index -> if (index == 0) "A : () -> Int" else "${'A' + index} : (${'A' + index - 1}) -> ${'A' + index - 1}" }
@@ -3009,6 +3036,307 @@ class RouteCallScannerTest {
                 "/real-eleven-parameter-result-on-text-result", "/real-ten-parameter-result-on-other-arity",
                 "/real-ten-parameter-result-on-text-result",
             ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `an extension invoke on a type parameter of its scope does not take another type parameter's values`() {
+        val wrappers = shadowingWrappers()
+        // `T`는 `kotlin.Boolean`의 별칭이기도 하다. 확장 함수의 `T`는 `Scope`가 선언한 타입 매개변수이고, 다른 이름의 타입 매개변수와
+        // 안쪽에서 같은 이름으로 다시 선언한 타입 매개변수의 값은 그 타입이 아니다. `U : T`의 값은 그 타입이다.
+        write(
+            "src/main/kotlin/dev/example/declared/Alias.kt",
+            """
+            package dev.example.declared
+            import dev.example.net.call
+            import kotlin.Boolean as T
+            class Scope<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun same(call: T) = call("/shadowed-by-invoke-on-the-same-type-parameter")
+                fun <U : T> sub(call: U) = call("/shadowed-by-invoke-on-a-bound-of-the-type-parameter")
+                fun <U : () -> String> other(call: U) = call("/real-other-type-parameter-is-not-the-receiver")
+                fun <T : () -> String> redeclared(call: T) = call("/real-redeclared-type-parameter-is-not-the-receiver")
+                inner class Inner { fun use(call: T) = call("/shadowed-by-invoke-on-the-outer-type-parameter") }
+                inner class Again<T : () -> String> { fun use(call: T) = call("/real-inner-type-parameter-is-not-the-receiver") }
+            }
+            class Both<T : () -> String, U : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun first(call: T) = call("/shadowed-by-invoke-on-the-first-type-parameter")
+                fun second(call: U) = call("/real-second-type-parameter-is-not-the-receiver")
+            }
+            """,
+        )
+        // 같은 이름의 타입 선언이 있을 때와 없을 때가 같다.
+        write(
+            "src/main/kotlin/dev/example/declared/named/Named.kt",
+            """
+            package dev.example.declared.named
+            import dev.example.net.call
+            class T
+            class Scope<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun same(call: T) = call("/shadowed-by-invoke-beside-a-class-of-the-same-name")
+                fun <U : () -> String> other(call: U) = call("/real-other-type-parameter-beside-a-class-of-the-same-name")
+            }
+            """,
+        )
+        // `Scope`의 인스턴스가 다른 타입 인자로 보이는 자리에서는 그 `T`가 `U`일 수 있다: 하위 타입의 몸체, 그 타입의 수신 객체, 람다와
+        // 익명 함수(수신 객체가 있을 수 있다) 안이다. 지역 확장 함수는 그것을 선언한 함수의 타입 매개변수 그대로만 받는다.
+        write(
+            "src/main/kotlin/dev/example/declared/plain/Plain.kt",
+            """
+            package dev.example.declared.plain
+            import dev.example.net.call
+            open class Scope<T : () -> String> {
+                operator fun T.invoke(path: String) = path.length
+                fun same(call: T) = call("/shadowed-by-invoke-on-the-declared-type-parameter")
+                fun <U : () -> String> other(call: U) = call("/real-other-type-parameter-of-a-plain-scope")
+                fun <U : () -> String> block(call: U): Any {
+                    listOf(call).forEach { println(it) }
+                    return call("/real-other-type-parameter-after-a-lambda")
+                }
+                fun <U : () -> String> viaWith(scope: Scope<U>, call: U) = with(scope) { call("/shadowed-by-invoke-through-a-receiver") }
+                fun <U : () -> String> Scope<U>.extension(call: U) = call("/shadowed-by-invoke-through-an-extension-receiver")
+                fun <U : () -> String> built(call: U) = build<U> { call("/shadowed-by-invoke-through-a-receiver-lambda") }
+                fun <U : () -> String> typed(call: U): Scope<U>.() -> Any = { call("/shadowed-by-invoke-through-a-typed-lambda") }
+                fun <U : () -> String> passed(call: U) = build<U>(fun Scope<U>.(): Any = call("/shadowed-by-invoke-in-an-anonymous-function"))
+            }
+            fun <U : () -> String> build(block: Scope<U>.() -> Any) = block
+            class Sub<V : () -> String> : Scope<V>() {
+                fun inherited(call: V) = call("/shadowed-by-invoke-inherited-with-another-type-argument")
+            }
+            object Fixed : Scope<() -> String>() {
+                fun <U : () -> String> fixed(call: U) = call("/shadowed-by-invoke-inherited-with-a-function-type")
+            }
+            fun <T : () -> String> local(call: T) {
+                operator fun T.invoke(path: String) = path.length
+                call("/shadowed-by-local-invoke-on-the-same-type-parameter")
+            }
+            fun <T : () -> String, U : () -> String> localOther(call: U) {
+                operator fun T.invoke(path: String) = path.length
+                call("/real-local-invoke-on-another-type-parameter")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-inner-type-parameter-is-not-the-receiver", "/real-local-invoke-on-another-type-parameter",
+                "/real-other-type-parameter-after-a-lambda", "/real-other-type-parameter-beside-a-class-of-the-same-name",
+                "/real-other-type-parameter-is-not-the-receiver", "/real-other-type-parameter-of-a-plain-scope",
+                "/real-redeclared-type-parameter-is-not-the-receiver", "/real-second-type-parameter-is-not-the-receiver",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a function type bound of an invoke's type parameter takes no literal`() {
+        val wrappers = shadowingWrappers()
+        // `invoke`의 매개변수 타입 `P`가 함수 타입을 상한으로 둔 타입 매개변수면 문자열 리터럴을 받지 못한다. 그 밖의 상한(`Comparable<P>`,
+        // `Any`)과 상한 없는 `P`는 전처럼 받는다고 본다. 같은 이름의 `class P`는 어느 쪽에도 상관없다.
+        write(
+            "src/main/kotlin/dev/example/bound/Bound.kt",
+            """
+            package dev.example.bound
+            import dev.example.net.call
+            class P
+            class FunctionBound {
+                operator fun <P : () -> Int> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/real-function-bound-takes-no-text")
+            }
+            class TextFunctionBound {
+                operator fun <P : (String) -> String> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/real-text-function-bound-takes-no-text")
+            }
+            class NullableBound {
+                operator fun <P : (() -> Int)?> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/real-nullable-function-bound-takes-no-text")
+            }
+            class ListReceiver {
+                operator fun <P : () -> Int> List<String>.invoke(path: P) = path.toString().length
+                fun use(call: List<String>) = call("/real-function-bound-of-extension-invoke")
+            }
+            class Member {
+                class Holder { operator fun <P : () -> Int> invoke(path: P) = path.toString().length }
+                fun use(call: Holder) = call("/real-function-bound-of-member-invoke")
+            }
+            class ClassBound {
+                class Holder<P : () -> Int> { operator fun invoke(path: P) = path.toString().length }
+                fun use(call: Holder<() -> Int>) = call("/real-function-bound-of-class-type-parameter")
+            }
+            class OwnBound {
+                class Holder<P> { operator fun <P : () -> Int> invoke(path: P) = path.toString().length }
+                fun use(call: Holder<String>) = call("/real-function-bound-of-redeclared-type-parameter")
+            }
+            class OwnFree {
+                class Holder<P : () -> Int> { operator fun <P> invoke(path: P) = path.toString().length }
+                fun use(call: Holder<() -> Int>) = call("/shadowed-free-type-parameter-redeclared-by-invoke")
+            }
+            class SecondParameter {
+                operator fun <P : () -> Int> (() -> String).invoke(path: String, method: P) = path.length
+                fun <T : () -> String> use(call: T) = call("/real-function-bound-of-second-parameter", "GET")
+            }
+            class SecondFree {
+                operator fun <P> (() -> String).invoke(path: String, method: P) = path.length
+                fun <T : () -> String> use(call: T) = call("/shadowed-free-type-parameter-of-second-parameter", "GET")
+            }
+            class ComparableBound {
+                operator fun <P : Comparable<P>> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/shadowed-comparable-bound-of-function-invoke")
+            }
+            class AnyBound {
+                operator fun <P : Any> List<String>.invoke(path: P) = path.toString().length
+                fun use(call: List<String>) = call("/shadowed-any-bound-of-extension-invoke")
+            }
+            class Free {
+                operator fun <P> (() -> String).invoke(path: P) = path.toString().length
+                fun <T : () -> String> use(call: T) = call("/shadowed-free-type-parameter-of-function-invoke")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-function-bound-of-class-type-parameter", "/real-function-bound-of-extension-invoke", "/real-function-bound-of-member-invoke",
+                "/real-function-bound-of-redeclared-type-parameter", "/real-function-bound-of-second-parameter",
+                "/real-function-bound-takes-no-text", "/real-nullable-function-bound-takes-no-text", "/real-text-function-bound-takes-no-text",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a type argument of the value decides what an invoke with that type parameter takes`() {
+        val wrappers = shadowingWrappers()
+        // 값에 적은 타입 인자가 `invoke(path: P)`의 `P`를 정한다: `Holder<Int>`의 `invoke`는 문자열을 받지 않는다. `P`를 `invoke`가 다시
+        // 선언했거나 문자열을 받는 다른 `invoke`가 있으면 전처럼 가린다.
+        write(
+            "src/main/kotlin/dev/example/given/Member.kt",
+            """
+            package dev.example.given
+            import dev.example.net.call
+            class P
+            class Holder<P> { operator fun invoke(path: P) = path.toString().length }
+            fun useInt(call: Holder<Int>) = call("/real-holder-of-int-takes-no-text")
+            fun useLong(call: Holder<Long>) = call("/real-holder-of-long-takes-no-text")
+            fun useNullable(call: Holder<Int?>) = call("/real-holder-of-nullable-int-takes-no-text")
+            fun useFunction(call: Holder<() -> Int>) = call("/real-holder-of-function-takes-no-text")
+            fun useProject(call: Holder<P>) = call("/real-holder-of-project-type-takes-no-text")
+            fun useText(call: Holder<String>) = call("/shadowed-by-holder-of-text")
+            fun useAny(call: Holder<Any>) = call("/shadowed-by-holder-of-any")
+            fun useChars(call: Holder<CharSequence>) = call("/shadowed-by-holder-of-char-sequence")
+            fun useProjected(call: Holder<in String>) = call("/shadowed-by-holder-of-projected-text")
+            class Two<A, P> { operator fun invoke(path: P) = path.toString().length }
+            fun useSecondText(call: Two<Int, String>) = call("/shadowed-by-second-type-argument-of-text")
+            fun useSecondInt(call: Two<String, Int>) = call("/real-second-type-argument-of-int-takes-no-text")
+            class Own<P> { operator fun <P> invoke(path: P) = path.toString().length }
+            fun useOwn(call: Own<Int>) = call("/shadowed-by-invoke-that-redeclares-the-type-parameter")
+            class Overloaded<P> {
+                operator fun invoke(path: P) = path.toString().length
+                operator fun invoke(path: String, extra: Int = 0) = path.length + extra
+            }
+            fun useOverloaded(call: Overloaded<Int>) = call("/shadowed-by-another-overload-of-holder-of-int")
+            class Property {
+                val call: Holder<Int> = Holder()
+                fun use() = call("/real-property-holder-of-int-takes-no-text")
+            }
+            """,
+        )
+        // 확장 `invoke`의 `P`는 수신 타입의 불변인 자리에 그대로 적었을 때만 값의 타입 인자로 정해진다. 공변인 자리(`List<P>`,
+        // `Map<String, P>`)와 프로젝션(`MutableList<out P>`)의 `P`는 `Any`로 추론될 수 있어 문자열을 받는다.
+        write(
+            "src/main/kotlin/dev/example/given/receiver/Receiver.kt",
+            """
+            package dev.example.given.receiver
+            import dev.example.net.call
+            class P
+            class Mutable {
+                operator fun <P> MutableList<P>.invoke(path: P) = path.toString().length
+                fun ints(call: MutableList<Int>) = call("/real-mutable-list-of-int-takes-no-text")
+                fun functions(call: MutableList<() -> Int>) = call("/real-mutable-list-of-function-takes-no-text")
+                fun texts(call: MutableList<String>) = call("/shadowed-by-mutable-list-of-text")
+                fun anys(call: MutableList<Any>) = call("/shadowed-by-mutable-list-of-any")
+            }
+            class ReadOnly {
+                operator fun <P> List<P>.invoke(path: P) = path.toString().length
+                fun ints(call: List<Int>) = call("/shadowed-by-covariant-list-of-int")
+            }
+            class Projected {
+                operator fun <P> MutableList<out P>.invoke(path: P) = path.toString().length
+                fun ints(call: MutableList<Int>) = call("/shadowed-by-projected-mutable-list-of-int")
+            }
+            class Keys {
+                operator fun <P> Map<P, Int>.invoke(path: P) = path.toString().length
+                fun ints(call: Map<Int, Int>) = call("/real-map-key-of-int-takes-no-text")
+                fun texts(call: Map<String, Int>) = call("/shadowed-by-map-key-of-text")
+            }
+            class Values {
+                operator fun <P> Map<String, P>.invoke(path: P) = path.toString().length
+                fun ints(call: Map<String, Int>) = call("/shadowed-by-covariant-map-value-of-int")
+            }
+            class MutableValues {
+                operator fun <K, V> MutableMap<K, V>.invoke(path: V) = path.toString().length
+                fun ints(call: MutableMap<String, Int>) = call("/real-mutable-map-value-of-int-takes-no-text")
+                fun texts(call: MutableMap<Int, String>) = call("/shadowed-by-mutable-map-value-of-text")
+            }
+            """,
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            listOf(
+                "/real-holder-of-function-takes-no-text", "/real-holder-of-int-takes-no-text", "/real-holder-of-long-takes-no-text",
+                "/real-holder-of-nullable-int-takes-no-text", "/real-holder-of-project-type-takes-no-text", "/real-map-key-of-int-takes-no-text",
+                "/real-mutable-list-of-function-takes-no-text", "/real-mutable-list-of-int-takes-no-text",
+                "/real-mutable-map-value-of-int-takes-no-text", "/real-property-holder-of-int-takes-no-text",
+                "/real-second-type-argument-of-int-takes-no-text",
+            ),
+            document.facts.mapNotNull { it.channel }.sorted(),
+        )
+    }
+
+    @Test
+    fun `a nested return type bound within the length limit still tells its result from other values`() {
+        val wrappers = shadowingWrappers()
+        val names = mapOf(9 to "nine", 10 to "ten", 11 to "eleven")
+        // `F`는 `R : () -> A`, `A : () -> Int`를 돌려준다. `D`를 아홉 번 다 적어도 전체가 한도 안이므로(`String` 9·10·11개에서
+        // 852·924·996자) `R` 안의 `A`까지 읽는다: `String`을 돌려주는 함수를 돌려주는 값은 그 확장 함수에 들지 못한다.
+        write(
+            "src/main/kotlin/dev/example/nested/Nested.kt",
+            "package dev.example.nested\nimport dev.example.net.call\n" + names.entries.joinToString("\n") { (count, name) ->
+                val texts = List(count) { "String" }.joinToString()
+                val bounds = "A : () -> Int, R : () -> A, D : ($texts) -> Int, F : (Triple<Triple<D, D, D>, Triple<D, D, D>, Triple<D, D, D>>) -> R"
+                """
+                class Keyed$count {
+                    operator fun <$bounds> Map<D, F>.invoke(path: String) = path.length
+                    fun text(call: Map<($texts) -> Int, (Any) -> () -> String>) = call("/real-$name-text-keys-on-text-result")
+                    fun matching(call: Map<($texts) -> Int, (Any) -> () -> () -> Int>) = call("/shadowed-$name-text-keys")
+                }
+                class Plain$count {
+                    operator fun <$bounds> Map<String, F>.invoke(path: String) = path.length
+                    fun text(call: Map<String, (Any) -> () -> String>) = call("/real-$name-text-parameters-on-text-result")
+                }
+                class Enclosing$count<$bounds> {
+                    operator fun Map<String, F>.invoke(path: String) = path.length
+                    fun text(call: Map<String, (Any) -> () -> String>) = call("/real-$name-text-enclosing-parameters-on-text-result")
+                    fun same(call: Map<String, F>) = call("/shadowed-$name-text-enclosing-parameters")
+                }
+                """.trimIndent()
+            },
+        )
+        val document = scan(wrappers)
+
+        assertEquals(
+            names.values.flatMap { name ->
+                listOf(
+                    "/real-$name-text-enclosing-parameters-on-text-result", "/real-$name-text-keys-on-text-result",
+                    "/real-$name-text-parameters-on-text-result",
+                )
+            }.sorted(),
             document.facts.mapNotNull { it.channel }.sorted(),
         )
     }

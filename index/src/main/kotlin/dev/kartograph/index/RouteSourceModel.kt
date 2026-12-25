@@ -104,29 +104,53 @@ internal class RouteSourceFile(
      */
     fun isLocalFunction(function: RouteFunctionDecl): Boolean = function.start in localFunctions
 
+    /** 수신 타입이 함수 타입인 확장 함수 `invoke` 선언들이다([functionInvokes]). 수신 타입은 읽지 않는다. [functions]에는 없다. */
+    val functionReceiverInvokes: List<RouteFunctionDecl> get() = functionInvokes
+
     /**
-     * 수신 타입이 함수 타입인 확장 함수 `invoke` 선언들이다. 수신 타입은 읽지 않는다. [functions]에 넣지 않은 것([functionInvokes])과,
-     * 수신 타입이 거기서 보이는 타입 매개변수([typeParametersAt])이고 그 상한이 함수 타입인 것이다 —
+     * 수신 타입이 거기서 보이는 감싸는 선언의 타입 매개변수([typeParametersAt])이고 그 상한이 함수 타입인 확장 함수 `invoke`들이다 —
      * `class Scope<T : () -> String> { operator fun T.invoke(…) }`의 `T`는 같은 이름의 import 별칭이나 타입 선언이 있어도 함수 타입이다.
+     * 그 타입 매개변수를 선언한 자리를 함께 둔다. 이름이 같아도 다른 선언의 타입 매개변수는 다른 타입이다:
+     * `fun <T : () -> String> use(call: T)`가 다시 선언한 `T`의 값은 이 `invoke`로 부르지 못한다.
      */
-    val functionReceiverInvokes: List<RouteFunctionDecl> by lazy {
-        functionInvokes + functions.filter { function ->
-            val receiver = function.receiverType?.takeIf { function.name == "invoke" && function.receiverArguments.isEmpty() }
-            receiver?.let { name -> typeParametersAt(function.start).firstNotNullOfOrNull { it.bounds[name] } }?.let(::isFunctionType) == true
-        }.map { it.copy(receiverType = null) }
+    val typeParameterInvokes: List<TypeParameterInvoke> by lazy {
+        functions.filter { it.name == "invoke" && it.receiverArguments.isEmpty() }.mapNotNull { function ->
+            val receiver = function.receiverType ?: return@mapNotNull null
+            val frame = typeParametersAt(function.start).firstOrNull { receiver in it.bounds } ?: return@mapNotNull null
+            TypeParameterInvoke(function, receiver, frame.offset).takeIf { isFunctionType(frame.bounds.getValue(receiver)) }
+        }
     }
 
     /**
-     * [function]의 머리에서 보이는 타입 매개변수 이름들이다 — 함수 자신의 것과 그 자리에서 보이는 것([typeParametersAt])이다. 그 이름은
-     * 같은 이름의 import나 타입 선언보다 먼저다. [functions]에 없는 선언([functionReceiverInvokes])도 읽는다.
+     * [function]의 머리에서 보이는 타입 매개변수와 그 상한 원문이다(상한을 적지 않았거나 읽지 않으면 빈 문자열) — 함수 자신의 것과 그
+     * 자리에서 보이는 것([typeParametersAt])이고, 같은 이름이면 안쪽 선언의 것이다. 그 이름은 같은 이름의 import나 타입 선언보다 먼저다.
+     * [functions]에 없는 선언([functionReceiverInvokes])도 읽는다.
      */
-    fun typeParameterNames(function: RouteFunctionDecl): Set<String> {
-        if (isJava) return emptySet()
-        val names = typeParametersAt(function.start).flatMapTo(HashSet()) { it.bounds.keys }
+    fun typeParameterBounds(function: RouteFunctionDecl): Map<String, String> {
+        if (isJava) return emptyMap()
+        val bounds = HashMap<String, String>()
+        typeParametersAt(function.start).asReversed().forEach { bounds += it.bounds }
+        return bounds + ownTypeParameters(function)
+    }
+
+    /** [function]이 자기 머리에 선언한 타입 매개변수의 (이름, 상한 원문)들이다(`fun <P : Any> …` → `P`와 `Any`). */
+    fun ownTypeParameters(function: RouteFunctionDecl): List<Pair<String, String>> {
+        if (isJava || !masked.startsWith("fun", function.start)) return emptyList()
         val open = skipWhitespace(function.start + "fun".length)
         val close = if (masked.getOrNull(open) == '<') angleEnd(masked, open) else -1
-        if (close > open) typeParameters(masked.substring(open, close + 1)).mapTo(names) { it.first }
-        return names
+        return if (close > open) typeParameters(masked.substring(open, close + 1)) else emptyList()
+    }
+
+    /**
+     * 확장 함수 [function]의 수신 타입에 적은 타입 인자 자리마다, 그 자리에 그대로 적은 함수 자신의 타입 매개변수 이름이다(아니면 null):
+     * `fun <P> MutableMap<P, List<P>>.invoke` → `P`, null. [RouteFunctionDecl.receiverArguments]는 그 이름을 남기지 않는다.
+     */
+    fun receiverTypeParameters(function: RouteFunctionDecl): List<String?> {
+        val own = ownTypeParameters(function).mapTo(HashSet()) { it.first }.ifEmpty { return emptyList() }
+        val open = functionParameterListOpen(function.start + "fun".length) ?: return emptyList()
+        val header = masked.substring(function.start + "fun".length, open).trim()
+        val receiver = header.substring(angleEnd(header, 0) + 1).trimEnd().removeSuffix(function.name).trimEnd().removeSuffix(".")
+        return typeArgumentTexts(receiver).map { argument -> argument.trim().takeIf { it in own } }
     }
 
     /** 이름 → 파일 안 상수 선언들이다. 같은 이름이 여러 컨테이너에 있을 수 있다. */
@@ -440,6 +464,29 @@ internal class RouteSourceFile(
     fun implicitReceivers(offset: Int): List<ImplicitReceiver> =
         enclosingFunctions(offset).filter { it.isExtension }.map { ImplicitReceiver(it.receiverType, null, it.start, it.receiverArguments) } +
             receiverLambdas.filter { offset in it.body }.map { ImplicitReceiver(null, it.expression, it.start) }
+
+    /**
+     * [offset]이 람다나 이름 없는 함수 안일 수 없는지 본다 — 그것을 감싸는 중괄호가 모두 타입이나 이름 있는 함수의 몸체이고, [from]
+     * 뒤에 적은 이름 없는 함수(`fun Scope<U>.() = …`)가 거기까지 이어질 수 없다. 수신 객체가 있는 람다(`build { … }`,
+     * `val block: Scope<U>.() -> Int = { … }`)와 익명 함수는 [implicitReceivers]가 모르는 암시적 수신 객체를 더한다. 어느 중괄호가 그런
+     * 람다인지는 가리지 않는다: 제어문과 초기화 블록 안도 람다 안일 수 있다고 본다. 이름 없는 함수의 식 몸체는 그것을 적은 함수(없으면
+     * 타입)의 끝까지 이어진다고 본다.
+     */
+    fun outsideLambdas(from: Int, offset: Int): Boolean {
+        val bodies = (types + anonymousTypes).mapTo(HashSet()) { it.bodyStart }
+        functions.mapTo(bodies) { it.bodyStart }
+        val open = ArrayDeque<Int>()
+        for (index in 0 until offset.coerceAtMost(masked.length)) when (masked[index]) {
+            '{' -> open.addLast(index)
+            '}' -> open.removeLastOrNull()
+        }
+        val named = functions.mapTo(HashSet()) { it.start }
+        val unnamed = KOTLIN_FUN.findAll(masked, from.coerceIn(0, masked.length)).map { it.range.first }.takeWhile { it < offset }
+            .filter { it !in named }
+        return open.all { it in bodies } && unnamed.none { start ->
+            offset <= (enclosingFunctions(start).firstOrNull()?.end ?: memberScopeTypes(start).firstOrNull()?.bodyEnd ?: masked.length)
+        }
+    }
 
     /** [start]에 있는 선언 앞에 쓴 수식어들이다. 다음 줄에 쓴 선언의 수식어도 읽고, 사이의 어노테이션은 건너뛴다. */
     fun modifiersBefore(start: Int): String {
@@ -1380,9 +1427,10 @@ internal class RouteSourceFile(
      * 모두 `*`로 둬도 [budget]을 넘으면 null이다.
      *
      * 상한 안의 이름들은 남은 길이를 나눠 쓴다. 먼저 이름마다 그 상한을 한 단계 적을 길이([shapeLength])를 잡는다 — 반환 타입에 쓴
-     * 이름부터다. 그래야 몫보다 조금 긴 상한도 함수라는 것과 매개변수 수를 잃지 않는다. 그다음 남은 길이를 그 이름들이 나눠, 다 펼쳐도
-     * 짧은 것부터 채우고([expandedLength]) 남은 길이를 남은 이름 수로 나눈 몫보다 긴 것은 그 몫 안에서 같은 방법으로 펼친다. 한 가지가
-     * 길다고 다른 가지의 상한까지 버리지 않는다.
+     * 이름부터다. 그래야 몫보다 조금 긴 상한도 함수라는 것과 매개변수 수를 잃지 않는다. 그다음 남은 길이를, 모양보다 더 펼칠 것이 있는
+     * 이름들이 나눠 쓴다([expandedLength]). 더 필요한 길이가 짧은 것부터 채우고, 남은 길이를 남은 이름 수로 나눈 몫보다 긴 것은 그 몫
+     * 안에서 같은 방법으로 펼친다. 이미 다 적은 이름(안쪽에 펼칠 상한이 없다)은 몫을 받지 않는다 — 그런 이름이 많다고 다른 이름의
+     * 몫이 줄지 않는다. 한 가지가 길다고 다른 가지의 상한까지 버리지 않고, 다 펼쳐도 [budget] 안인 상한은 그대로 다 펼친다.
      */
     private fun expandedBound(use: TypeParameterUse, frames: List<TypeParameterFrame>, budget: Int, expanding: Set<Pair<Int, String>>): String? {
         if (!expands(use, expanding)) return null
@@ -1399,12 +1447,13 @@ internal class RouteSourceFile(
             shaped[index] = true
             left -= shapes[index]
         }
-        // 그다음 깊이다. 남은 길이를 모양을 잡은 이름들이 나눠 쓴다.
+        // 그다음 깊이다. 남은 길이는 모양보다 더 펼칠 것이 있는 이름들만 나눠 쓴다. 덜 필요한 이름부터 채워, 쓰지 않은 몫은 다음 이름이
+        // 쓴다. 다 펼쳐도 [budget] 안이면 하나도 버리지 않는다.
         val wanted = uses.indices.map { if (shaped[it]) expandedLength(uses[it], frames, shapes[it] + left, inner) else 0 }
         val bounds = arrayOfNulls<String>(uses.size)
-        var waiting = shaped.count { it }
-        for (index in uses.indices.filter { shaped[it] }.sortedBy { wanted[it] }) {
-            val share = left / waiting--
+        var waiting = uses.indices.count { wanted[it] > shapes[it] }
+        for (index in uses.indices.filter { shaped[it] }.sortedBy { wanted[it] - shapes[it] }) {
+            val share = if (wanted[index] > shapes[index]) left / waiting-- else 0
             val bound = expandedBound(uses[index], frames, minOf(wanted[index], shapes[index] + share) - BOUND_WRAP, inner)
             bounds[index] = bound
             left -= if (bound == null) -shapes[index] else bound.length + BOUND_WRAP - shapes[index]
@@ -1833,6 +1882,14 @@ internal data class RouteFunctionDecl(
  * @property named 감싸는 타입의 것이라 표기에 이름을 남기는지다([ENCLOSING_PARAMETER])
  */
 internal class TypeParameterFrame(val bounds: Map<String, String>, val offset: Int, val named: Boolean = false)
+
+/**
+ * 감싸는 선언의 타입 매개변수를 수신 타입으로 쓴 확장 함수 `invoke`다([RouteSourceFile.typeParameterInvokes]).
+ *
+ * @property parameter 수신 타입으로 쓴 타입 매개변수의 이름이다
+ * @property declared 그 타입 매개변수를 선언한 머리가 시작하는 위치다([TypeParameterFrame.offset])
+ */
+internal class TypeParameterInvoke(val function: RouteFunctionDecl, val parameter: String, val declared: Int)
 
 /**
  * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 앞에 붙는 표시다(`* : (() -> String)`). 상한은 괄호로 묶는다. 소스에 쓸
