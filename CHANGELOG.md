@@ -49,10 +49,14 @@
   타입이어도(`(Map<Int, () -> String>)`) 같다 — 매개변수든 속성이든, 수신 타입의 타입 인자든
   (`fun Map<String, () -> String>.invoke(…)`, 그 안의 탭과 줄바꿈 포함) 같다. 타입 인자인 함수 타입도 견준다 —
   `Map<String, () -> String>`의 확장 함수는 `Map<String, String>` 값이나 매개변수 수, 반환 타입이 다른 함수의 맵을 받지 않고,
-  반환 타입이 더 좁은 함수의 맵은 받는다(수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 견주지 않는다 — 제네릭 수신 타입을 쓴
-  `List<String>.() -> Int`도 `List`가 아니라 함수 타입이다). 함수 타입을 상한으로 둔
+  반환 타입이 더 좁은 함수의 맵은 받는다. 수신 타입, `suspend`, 어노테이션이 붙은 함수 타입은 매개변수와 반환 타입을 견주지 않지만
+  함수 타입이라는 것은 안다 — 제네릭 수신 타입을 쓴 `List<String>.() -> Int`도 `List`가 아니라 함수 타입이라, 어느 쪽에 있든
+  `Map<String, String>`과는 맞지 않고 `Map<String, (List<String>) -> Int>`와는 맞는다. 프로젝트 타입의 맵(`Map<String, Ticket>`)의
+  확장 함수도 함수의 맵을 받지 않는다. 함수 타입을 상한으로 둔
   타입 매개변수가 있는 확장 함수(`fun <T : () -> String> Map<String, T>.invoke(…)`)도 읽고, 그 자리는 상한의 하위 타입만
-  받는다(`Map<String, String>`이나 `Map<String, () -> Int>` 값은 받지 않고 `Map<String, () -> Nothing>` 값은 받는다). 이 비교는 Kotlin 표준 타입의 타입 인자가
+  받는다(`Map<String, String>`이나 `Map<String, () -> Int>` 값은 받지 않고 `Map<String, () -> Nothing>` 값은 받는다). 수신 타입과
+  상한에 쓴 함수 자신의 타입 매개변수(`fun <R, T : () -> R> Map<String, T>.invoke(…)`의 `R`)는 같은 이름의 프로젝트 타입이 있어도
+  타입 매개변수다. 이 비교는 Kotlin 표준 타입의 타입 인자가
   표준 타입일 때(그 안쪽 타입 인자 포함)와 표준 타입·프로젝트 타입이 엇갈릴 때만 한다. 둘 다 프로젝트 타입인 타입 인자
   (`List<Ticket>`과 `MutableList<Key>`), 프로젝트 제네릭 타입의 타입 인자, 타입 매개변수는 견주지 않고 받는다고 본다. 멤버 확장 `invoke`는 그 타입의 인스턴스가 암시적 수신 객체인
   자리(감싸는 타입과 그 상위 타입, 동반 객체, 수신 타입이 그 타입인 확장 함수와 `with`)에서만 보이고, `inner`가 아닌 중첩 클래스의
