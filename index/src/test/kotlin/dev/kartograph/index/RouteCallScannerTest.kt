@@ -1709,9 +1709,93 @@ class RouteCallScannerTest {
                 fun text(call: Map<String, String>) = call("/real-suspend-function-on-text-values")
                 fun same(call: Map<String, suspend () -> Unit>) = call("/shadowed-suspend-function-on-suspend-function")
             }
+            open class Scope<R> {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+            }
+            fun Scope<() -> Int>.scoped(call: Map<String, () -> Int>) = call("/shadowed-enclosing-type-parameter")
+            class ScopeChild : Scope<() -> Int>() {
+                fun use(call: Map<String, () -> Int>) = call("/shadowed-enclosing-type-parameter-subclass")
+            }
+            fun scopedWith(scope: Scope<() -> Int>, call: Map<String, () -> Int>) = with(scope) { call("/shadowed-enclosing-type-parameter-with") }
+            class QualifiedScope<R> {
+                operator fun Map<String, dev.example.feature.R>.invoke(path: String) = path.length
+            }
+            fun QualifiedScope<() -> Int>.qualified(call: Map<String, () -> Int>) = call("/real-enclosing-qualified-project-type")
+            class ProjectScope {
+                operator fun Map<String, R>.invoke(path: String) = path.length
+                fun use(call: Map<String, () -> Int>) = call("/real-project-type-not-parameter")
+                fun same(call: Map<String, R>) = call("/shadowed-project-type-not-parameter")
+            }
+            class ContravariantFunctionElements {
+                operator fun MutableList<in () -> Int>.invoke(path: String) = path.length
+                fun any(call: MutableList<Any>) = call("/shadowed-in-function-on-any-elements")
+                fun nullable(call: MutableList<(() -> Int)?>) = call("/shadowed-in-function-on-nullable-function-elements")
+                fun same(call: MutableList<() -> Int>) = call("/shadowed-in-function-on-function-elements")
+                fun wider(call: MutableList<() -> Number>) = call("/shadowed-in-function-on-wider-result")
+                fun text(call: MutableList<String>) = call("/real-in-function-on-text-elements")
+                fun other(call: MutableList<() -> String>) = call("/real-in-function-on-other-result")
+                fun projected(call: MutableList<in () -> Int>) = call("/shadowed-in-function-on-in-function")
+            }
+            class AnyElementsReceiver {
+                operator fun MutableList<Any>.invoke(path: String) = path.length
+                fun projected(call: MutableList<in () -> Int>) = call("/real-any-elements-on-in-function")
+            }
+            class GroupedContravariantFunctionElements {
+                operator fun MutableList<in (() -> Int)>.invoke(path: String) = path.length
+                fun any(call: MutableList<Any>) = call("/shadowed-in-grouped-function-on-any-elements")
+                fun text(call: MutableList<String>) = call("/real-in-grouped-function-on-text-elements")
+            }
+            class ContravariantReceiverFunctionElements {
+                operator fun MutableList<in List<String>.() -> Int>.invoke(path: String) = path.length
+                fun any(call: MutableList<Any>) = call("/shadowed-in-receiver-function-on-any-elements")
+                fun text(call: MutableList<String>) = call("/real-in-receiver-function-on-text-elements")
+            }
+            class ContravariantFunctionValues {
+                operator fun MutableMap<String, in () -> Int>.invoke(path: String) = path.length
+                fun any(call: MutableMap<String, Any>) = call("/shadowed-in-function-on-any-values")
+                fun text(call: MutableMap<String, String>) = call("/real-in-function-on-text-values")
+            }
+            class ContravariantFunctionArray {
+                operator fun Array<in () -> Int>.invoke(path: String) = path.length
+                fun any(call: Array<Any>) = call("/shadowed-in-function-on-any-array")
+            }
+            class ContravariantFunctionSet {
+                operator fun MutableSet<in () -> Int>.invoke(path: String) = path.length
+                fun any(call: MutableSet<Any>) = call("/shadowed-in-function-on-any-set")
+            }
+            class CovariantFunctionElements {
+                operator fun MutableList<out () -> Number>.invoke(path: String) = path.length
+                fun narrower(call: MutableList<() -> Int>) = call("/shadowed-out-function-on-narrower-result")
+                fun text(call: MutableList<String>) = call("/real-out-function-on-text-elements")
+                fun any(call: MutableList<Any>) = call("/real-out-function-on-any-elements")
+            }
+            class NestedBound {
+                operator fun <R : () -> Int> Map<String, List<R>>.invoke(path: String) = path.length
+                fun text(call: Map<String, List<String>>) = call("/real-nested-bound-on-text-elements")
+                fun same(call: Map<String, List<() -> Int>>) = call("/shadowed-nested-bound-on-function-elements")
+                fun nothing(call: Map<String, List<() -> Nothing>>) = call("/shadowed-nested-bound-on-nothing-result")
+            }
+            class NestedBoundProperty(val call: Map<String, List<String>>) {
+                operator fun <R : () -> Int> Map<String, List<R>>.invoke(path: String) = path.length
+                fun use() = call("/real-nested-bound-constructor-property")
+            }
+            class NestedBoundBody {
+                val call: Map<String, List<String>> = emptyMap()
+                operator fun <R : () -> Int> Map<String, List<R>>.invoke(path: String) = path.length
+                fun use() = call("/real-nested-bound-body-property")
+            }
+            class BoundInBound {
+                operator fun <R : () -> Int, T : () -> R> Map<String, T>.invoke(path: String) = path.length
+                fun text(call: Map<String, () -> String>) = call("/real-bound-in-bound-on-text-result")
+                fun same(call: Map<String, () -> () -> Int>) = call("/shadowed-bound-in-bound-on-function-result")
+            }
+            class RecursiveBound {
+                operator fun <R : () -> R> Map<String, List<R>>.invoke(path: String) = path.length
+                fun text(call: Map<String, List<String>>) = call("/real-recursive-bound-on-text-elements")
+            }
             """,
         )
-        // 함수 자신의 타입 매개변수 `R`과 이름이 같은 프로젝트 타입이다.
+        // 함수 자신이나 감싸는 타입의 타입 매개변수 `R`과 이름이 같은 프로젝트 타입이다.
         write("src/main/kotlin/dev/example/feature/R.kt", "package dev.example.feature\nclass R")
         val document = scan(wrappers)
 
@@ -1733,41 +1817,51 @@ class RouteCallScannerTest {
         // 제네릭 수신 타입을 쓴 함수 타입(`List<String>.() -> Int`)은 `List`가 아니라 함수 타입이다. 매개변수와 반환 타입은 견주지 않지만
         // 함수 타입이라는 것은 알아서, 어느 쪽에 있든 `String` 값과는 맞지 않고 다른 함수 타입, `Any`, `Nothing`과는 맞는다.
         // 프로젝트 타입의 맵(`Map<String, Ticket>`)도 함수의 맵을 받지 않는다.
-        // 상한에 쓴 함수 자신의 타입 매개변수(`<R, T : () -> R>`의 `R`)는 같은 이름의 프로젝트 타입(`class R`)이 아니다.
+        // 상한에 쓴 함수 자신의 타입 매개변수(`<R, T : () -> R>`의 `R`)는 같은 이름의 프로젝트 타입(`class R`)이 아니다. 감싸는 타입의
+        // 타입 매개변수(`class Scope<R>`)도 같다 — `Scope<() -> Int>`에서는 함수의 맵을 받는다. 한정한 이름과 타입 매개변수가 아닌 `R`은
+        // 프로젝트 타입이다. 안쪽에 쓴 타입 매개변수도 함수 타입 상한을 지킨다(`<R : () -> Int> Map<String, List<R>>`는
+        // `Map<String, List<String>>`을 받지 않는다). `in` 프로젝션(`MutableList<in () -> Int>`)은 함수 타입이 아니라 그 상위 타입의
+        // 자리라 `Any`나 nullable 함수의 리스트를 받고 `String`의 리스트는 받지 않는다. `out` 프로젝션은 하위 타입을 받는다.
+        // 값의 타입에 쓴 프로젝션도 같게 읽는다: `MutableList<in () -> Int>` 값은 `MutableList<Any>`의 확장 함수에 들지 못한다.
         assertEquals(
             listOf(
-                "/real-body-property-map-of-functions", "/real-bound-other-parameter", "/real-bound-parameter-type-parameter-other-result",
-                "/real-bound-result-project-type", "/real-bound-result-qualified-project-type", "/real-bound-result-type-parameter-on-text",
+                "/real-any-elements-on-in-function", "/real-body-property-map-of-functions", "/real-bound-in-bound-on-text-result",
+                "/real-bound-other-parameter", "/real-bound-parameter-type-parameter-other-result", "/real-bound-result-project-type",
+                "/real-bound-result-qualified-project-type", "/real-bound-result-type-parameter-on-text",
                 "/real-bound-result-type-parameter-other-arity", "/real-bounded-function-receiver-other-value",
                 "/real-bounded-function-values-on-nullable-function", "/real-bounded-function-values-on-other-result",
                 "/real-bounded-function-values-on-text-body-property", "/real-bounded-function-values-on-text-constructor-property",
                 "/real-bounded-function-values-on-text-values", "/real-bounded-function-values-other-key", "/real-charsequence-colon-next-line",
-                "/real-charsequence-one-line", "/real-constructor-property-map-of-functions", "/real-function-elements-on-text-elements",
-                "/real-function-receiver-other-value", "/real-function-value-receiver", "/real-function-values-nullable",
-                "/real-function-values-on-number-values", "/real-function-values-on-other-arity", "/real-function-values-on-other-key",
-                "/real-function-values-on-other-parameter-element", "/real-function-values-on-other-result",
+                "/real-charsequence-one-line", "/real-constructor-property-map-of-functions", "/real-enclosing-qualified-project-type",
+                "/real-function-elements-on-text-elements", "/real-function-receiver-other-value", "/real-function-value-receiver",
+                "/real-function-values-nullable", "/real-function-values-on-number-values", "/real-function-values-on-other-arity",
+                "/real-function-values-on-other-key", "/real-function-values-on-other-parameter-element", "/real-function-values-on-other-result",
                 "/real-function-values-on-receiver-function-result-arity", "/real-function-values-on-text-values",
                 "/real-function-values-other-parameter", "/real-function-values-wider-result", "/real-grouped-element-receiver",
                 "/real-grouped-function-value-receiver", "/real-grouped-list-receiver", "/real-grouped-map-of-functions",
                 "/real-grouped-map-of-nullable-functions", "/real-grouped-receiver-grouped-value", "/real-grouped-receiver-plain-value",
-                "/real-invariant-bound-other-result", "/real-invariant-comparable-key", "/real-invariant-comparable-other",
-                "/real-invariant-comparable-wider", "/real-invariant-function-narrower-result", "/real-invariant-map-key",
-                "/real-invariant-narrower-nested-element", "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element",
-                "/real-invariant-project-element-on-any", "/real-invariant-supertype-element", "/real-list-of-grouped-maps",
-                "/real-multi-line-function-value-receiver", "/real-named-function-value-receiver", "/real-nullable-bounded-argument-on-text",
-                "/real-nullable-element", "/real-nullable-function-value-receiver", "/real-nullable-receiver-function-on-text", "/real-other-element",
+                "/real-in-function-on-other-result", "/real-in-function-on-text-elements", "/real-in-function-on-text-values",
+                "/real-in-grouped-function-on-text-elements", "/real-in-receiver-function-on-text-elements", "/real-invariant-bound-other-result",
+                "/real-invariant-comparable-key", "/real-invariant-comparable-other", "/real-invariant-comparable-wider",
+                "/real-invariant-function-narrower-result", "/real-invariant-map-key", "/real-invariant-narrower-nested-element",
+                "/real-invariant-narrower-nested-map-key", "/real-invariant-other-nested-element", "/real-invariant-project-element-on-any",
+                "/real-invariant-supertype-element", "/real-list-of-grouped-maps", "/real-multi-line-function-value-receiver",
+                "/real-named-function-value-receiver", "/real-nested-bound-body-property", "/real-nested-bound-constructor-property",
+                "/real-nested-bound-on-text-elements", "/real-nullable-bounded-argument-on-text", "/real-nullable-element",
+                "/real-nullable-function-value-receiver", "/real-nullable-receiver-function-on-text", "/real-other-element",
                 "/real-other-element-body-property", "/real-other-element-colon-next-line", "/real-other-element-constructor-property",
                 "/real-other-element-local", "/real-other-element-multi-line", "/real-other-element-trailing-comma",
                 "/real-other-element-type-next-line", "/real-other-map-key", "/real-other-map-value", "/real-other-map-value-multi-line",
-                "/real-other-nested-element", "/real-parameter-function-value-receiver", "/real-parenthesized-element", "/real-parenthesized-list",
+                "/real-other-nested-element", "/real-out-function-on-any-elements", "/real-out-function-on-text-elements",
+                "/real-parameter-function-value-receiver", "/real-parenthesized-element", "/real-parenthesized-list",
                 "/real-parenthesized-nullable-list", "/real-parenthesized-other-element", "/real-parenthesized-whole-type",
                 "/real-plain-map-of-functions", "/real-plain-property-map-of-functions", "/real-plain-receiver-grouped-value",
                 "/real-plain-receiver-plain-value", "/real-project-element-on-int", "/real-project-element-on-string",
-                "/real-project-values-on-function", "/real-project-values-on-receiver-function",
+                "/real-project-type-not-parameter", "/real-project-values-on-function", "/real-project-values-on-receiver-function",
                 "/real-receiver-function-on-nullable-receiver-function", "/real-receiver-function-on-text-values",
-                "/real-suspend-function-on-text-values", "/real-tabbed-function-value-receiver", "/real-tabbed-receiver",
-                "/real-text-values-on-function-values", "/real-text-values-on-receiver-function", "/real-two-parameter-bound-on-other-arity",
-                "/real-two-parameter-bound-other-key",
+                "/real-recursive-bound-on-text-elements", "/real-suspend-function-on-text-values", "/real-tabbed-function-value-receiver",
+                "/real-tabbed-receiver", "/real-text-values-on-function-values", "/real-text-values-on-receiver-function",
+                "/real-two-parameter-bound-on-other-arity", "/real-two-parameter-bound-other-key",
             ),
             document.facts.mapNotNull { it.channel }.sorted(),
         )

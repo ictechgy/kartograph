@@ -470,8 +470,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *   값은 받는다).
      * - 확장 함수 자신의 타입 매개변수가 함수 타입을 상한으로 두면([ResolvedType.UpperBound]) 그 자리는 상한의 하위 타입만 받는다:
      *   `fun <T : () -> String> Map<String, T>.invoke`는 `Map<String, String>` 값을 받지 않고 `Map<String, () -> Nothing>` 값은 받는다.
-     * - `*`, 변성 표기(`out T`), 타입 매개변수, 라이브러리 타입처럼 읽지 못한 인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인
-     *   인자도 견주지 않는다.
+     *   안쪽에 쓴 타입 매개변수도 같다(`<R : () -> Int> Map<String, List<R>>`는 `Map<String, List<String>>` 값을 받지 않는다).
+     * - 함수 타입의 `in`·`out` 프로젝션([ResolvedType.Projection])은 함수 타입이 아니라 그 상위·하위 타입의 자리다:
+     *   `MutableList<in () -> Int>`는 `MutableList<Any>` 값을 받고 `MutableList<String>` 값은 받지 않는다. 값의 타입에 쓴 프로젝션은
+     *   같은 방향의 프로젝션에만 견주고, 프로젝션이 아닌 자리에는 그 안의 타입으로 견준다.
+     * - `*`, 함수 타입이 아닌 변성 표기(`out T`), 함수 상한이 없는 타입 매개변수(감싸는 타입의 것 포함), 라이브러리 타입처럼 읽지 못한
+     *   인자는 받는다고 본다(`List<*>`). 둘 다 프로젝트 타입인 인자도 견주지 않는다.
      *
      * 표의 타입은 상위 타입으로 올라가도 타입 인자의 자리가 같다(`MutableList<E>` → `List<E>` → `Iterable<E>`, `MutableMap<K, V>` →
      * `Map<K, V>`). `Comparable<in T>`는 인자가 거꾸로 들어가므로(`Comparable<Number>` 값은 `Comparable<Int>`다) 견주지 않는다. 같은
@@ -491,8 +495,20 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
      *
      * @param same 참이면 두 타입이 같은 타입이어야 하는 자리다(불변인 자리와 그 안쪽)
      */
-    private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean): Boolean = when (expected) {
-        is ResolvedType.Standard -> when (given) {
+    private fun typeMayReceive(given: ResolvedType, expected: ResolvedType, same: Boolean): Boolean = when {
+        // 거꾸로 견주는 자리(함수 타입의 매개변수)에 온 타입 매개변수는 상한보다 좁을 수 있어 견주지 않는다.
+        given is ResolvedType.UpperBound -> true
+        // 타입 매개변수의 자리는 불변인 자리여도 상한의 하위 타입을 받는다: `T : () -> Number`의 `MutableList<T>`는 `MutableList<() -> Int>`다.
+        expected is ResolvedType.UpperBound -> given is ResolvedType.Projection || typeMayReceive(given, expected.bound, same = false)
+        // `out` 프로젝션은 하위 타입을 받고 `in` 프로젝션은 거꾸로 상위 타입을 받는다: `MutableList<in () -> Int>`는 `MutableList<Any>`다.
+        // 값도 프로젝션이면 방향이 같을 때만 그 안의 타입끼리 견준다.
+        expected is ResolvedType.Projection -> {
+            val element = if (given is ResolvedType.Projection) given.type.takeIf { given.contravariant == expected.contravariant } else given
+            element == null || if (expected.contravariant) typeMayReceive(expected.type, element, same = false) else typeMayReceive(element, expected.type, same = false)
+        }
+        // 프로젝션한 값은 그 안의 타입으로 견준다. 프로젝션이 아닌 자리가 받는 것은 많아야 그 타입을 받을 때다.
+        given is ResolvedType.Projection -> typeMayReceive(given.type, expected, same)
+        expected is ResolvedType.Standard -> when (given) {
             is ResolvedType.Standard -> typeArgumentsMayMatch(given, expected, same) &&
                 if (same) expected.name == given.name && expected.nullable == given.nullable
                 else standardReceives(expected.name, given.name) && (expected.nullable || !given.nullable)
@@ -502,10 +518,8 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
             else -> true
         }
         // 프로젝트 타입은 표준 타입의 상위 타입도 함수 타입의 상위 타입도 아니다.
-        is ResolvedType.Project -> given !is ResolvedType.Standard && given !is ResolvedType.FunctionType
-        // 타입 매개변수의 자리는 불변인 자리여도 상한의 하위 타입을 받는다: `T : () -> Number`의 `MutableList<T>`는 `MutableList<() -> Int>`다.
-        is ResolvedType.UpperBound -> typeMayReceive(given, expected.bound, same = false)
-        is ResolvedType.FunctionType -> when (given) {
+        expected is ResolvedType.Project -> given !is ResolvedType.Standard && given !is ResolvedType.FunctionType
+        expected is ResolvedType.FunctionType -> when (given) {
             // 표의 표준 타입은 함수 타입을 구현하지 않는다. `Nothing`은 표에 없어 읽지 못한 타입으로 남는다.
             is ResolvedType.Standard -> false
             // 함수 타입은 반환 타입에 공변이고 매개변수 타입에 반공변이다: `() -> Int`는 `() -> Number`이고 `(Number) -> Unit`은 `(Int) -> Unit`이다.
@@ -556,6 +570,12 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
         class UpperBound(val bound: ResolvedType) : ResolvedType
 
         /**
+         * 함수 타입 [type]의 변성 프로젝션이다 — `out`은 그 하위 타입, `in`([contravariant])은 그 상위 타입의 자리다
+         * (`MutableList<in () -> Int>`는 `MutableList<Any>`를 받는다). 함수 타입이 아닌 타입의 프로젝션은 [Unknown]이다.
+         */
+        class Projection(val type: ResolvedType, val contravariant: Boolean) : ResolvedType
+
+        /**
          * 색인에도 표준 타입 표에도 없는 이름이다 — 라이브러리 타입이거나 감싸는 선언의 타입 매개변수다. 어느 쪽이든 프로젝트 타입이나
          * 표준 타입의 값과 같은 타입이라고 볼 근거가 없다: `class Scope<T> { operator fun T.invoke(…) }`는 `Int` 값을 받지 않는다.
          */
@@ -583,17 +603,24 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
     /**
      * 타입 인자 자리에 적은 타입 표기 [argument] 하나를 푼다. 이름 하나도 함수 타입도 아닌 표기는 [ResolvedType.Unknown]이다. 함수 타입인데
-     * 매개변수 목록으로 시작하지 않는 표기는 [ResolvedType.AnyFunction]이다.
+     * 매개변수 목록으로 시작하지 않는 표기는 [ResolvedType.AnyFunction]이다. 변성 표기는 함수 타입인지 보기 전에 뗀다 — `in () -> Int`는
+     * 함수 타입이 아니라 그 상위 타입의 자리다. 함수 타입이 아닌 타입의 프로젝션(`out Number`)은 전처럼 견주지 않는다.
      */
-    private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType =
-        if (argument.startsWith(UPPER_BOUND_ARGUMENT)) ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset))
-        else when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
+    private fun resolveTypeArgument(file: RouteSourceFile, argument: String, offset: Int): ResolvedType {
+        if (argument.startsWith(UPPER_BOUND_ARGUMENT)) return ResolvedType.UpperBound(resolveTypeArgument(file, argument.removePrefix(UPPER_BOUND_ARGUMENT), offset))
+        VARIANCE.find(argument)?.let { variance ->
+            val projected = argument.substring(variance.range.last + 1)
+            return if (!isFunctionType(projected)) ResolvedType.Unknown
+            else ResolvedType.Projection(resolveTypeArgument(file, projected, offset), contravariant = variance.groupValues[1] == "in")
+        }
+        return when (val resolved = plainTypeName(argument)?.let { resolveTypeName(file, it, offset, typeArgumentTexts(argument)) }) {
             null -> functionTypeTexts(argument)?.let { function ->
                 ResolvedType.Function(function.parameters.map { resolveTypeArgument(file, it, offset) }, resolveTypeArgument(file, function.result, offset), function.nullable)
             } ?: if (isFunctionType(argument)) ResolvedType.AnyFunction(isNullableFunctionType(argument)) else ResolvedType.Unknown
             is ResolvedType.Standard -> ResolvedType.Standard(resolved.name, resolved.arguments, nullable = argument.trimEnd().endsWith('?'))
             else -> resolved
         }
+    }
 
     /** 프로젝트가 `typealias`로 선언한 이름 전부다. 다른 패키지에서 import해 쓴 별칭도 무엇을 가리키는지 모른다. */
     private val typeAliasNames: Set<String> by lazy { files.flatMapTo(HashSet()) { it.typeAliases } }
@@ -1061,6 +1088,9 @@ internal class SourceDeclarations(val files: List<RouteSourceFile>) {
 
         /** `invoke`를 연산자로 만드는 수식어다. 연산자를 재정의한 함수는 `operator` 없이도 연산자다. */
         private val OPERATOR = Regex("\\b(?:operator|override)\\b")
+
+        /** 타입 인자 맨 앞의 변성 표기다(`in () -> Int`, `out (Int)`). */
+        private val VARIANCE = Regex("^\\s*(in|out)(?:\\s+|(?=\\())")
         private val PRIVATE_MODIFIER = Regex("\\bprivate\\b")
 
         private val PROTECTED_MODIFIER = Regex("\\bprotected\\b")

@@ -1114,7 +1114,7 @@ internal class RouteSourceFile(
         val isExtension = receiver.endsWith('.')
         // 수신 타입이 함수 타입인 확장 함수(`fun (() -> String).invoke(…)`)는 읽지 않는다 — 함수 타입이 아닌 값을 받지 않는다.
         if (isExtension && isFunctionReceiver(receiver.removeSuffix(".").trim())) return null
-        val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix(".")) else null
+        val receiverType = if (isExtension) extensionReceiverType(receiver.removeSuffix("."), match.range.first) else null
         return RouteFunctionDecl(name, match.range.first, bodyStart, end, parameters, isExtension, receiverType?.first, receiverType?.second.orEmpty())
     }
 
@@ -1151,12 +1151,11 @@ internal class RouteSourceFile(
 
     /**
      * 확장 함수 머리에서 이름 앞에 쓴 수신 타입의 이름과 타입 인자 원문들이다(`<T> pkg.Site<T>?` → `pkg.Site`, `*`). 함수 타입, 자기 타입
-     * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 자기 타입 매개변수인 타입 인자는 무엇이든 받으므로
-     * `*`로 둔다. 함수 타입을 상한으로 둔 타입 매개변수는 그 상한의 하위 타입만 받으므로 상한을 함께 남긴다([UPPER_BOUND_ARGUMENT]:
-     * `<T : () -> String> Map<String, T>` → `String`, `* : () -> String`). `T?`의 자리는 nullable인 상한이다(`* : (() -> String)?`).
-     * 타입 인자와 상한의 안쪽에 쓴 자기 타입 매개변수도 `*`다([withoutTypeParameters]).
+     * 매개변수, 읽지 못한 모양이면 null이다 — 수신 객체가 어떤 속성을 주는지 모른다. 타입 인자에 쓴 타입 매개변수는 그 자리가 받는
+     * 타입으로 바꾼다([withTypeParameterBounds]). 함수 자신의 것과, [start]를 감싸는 타입이 선언한 것이다 — `class Scope<R>` 안의
+     * `fun Map<String, R>.invoke`는 `Scope<() -> Int>`에서 `Map<String, () -> Int>`를 받는다.
      */
-    private fun extensionReceiverType(text: String): Pair<String, List<String>>? {
+    private fun extensionReceiverType(text: String, start: Int): Pair<String, List<String>>? {
         var rest = text.trim()
         val parameters = HashMap<String, String>()
         if (rest.startsWith("<")) {
@@ -1165,27 +1164,42 @@ internal class RouteSourceFile(
             rest = rest.substring(close + 1).trim()
         }
         val name = plainTypeName(rest)?.takeUnless { it in parameters } ?: return null
-        return name to typeArgumentTexts(rest).map { argument ->
-            val bound = parameters[plainTypeName(argument)]?.let { withoutTypeParameters(it, parameters.keys) }
-                ?: return@map withoutTypeParameters(argument, parameters.keys)
-            when {
-                !isFunctionType(bound) -> "*"
-                argument.trimEnd().endsWith('?') -> "$UPPER_BOUND_ARGUMENT($bound)?"
-                else -> UPPER_BOUND_ARGUMENT + bound
-            }
-        }
+        val arguments = typeArgumentTexts(rest)
+        if (arguments.isEmpty()) return name to arguments
+        // 감싸는 타입의 타입 매개변수는 그 타입의 인스턴스마다 다르다. 상한은 읽지 않는다. 같은 이름이면 함수 자신의 것이 먼저다.
+        val visible = enclosingTypes(start).flatMap(::typeParameterNames).associateWith { "" } + parameters
+        return name to arguments.map { withTypeParameterBounds(it, visible) }
+    }
+
+    /** [type]의 머리에 선언한 타입 매개변수 이름들이다(`class Scope<in R, T : Any>` → `R`, `T`). */
+    private fun typeParameterNames(type: RouteTypeDecl): List<String> {
+        val open = skipWhitespace((TYPE_DECL.matchAt(masked, type.start) ?: return emptyList()).range.last + 1)
+        val close = if (masked.getOrNull(open) == '<') angleEnd(masked, open) else -1
+        return if (close < 0) emptyList() else typeParameters(masked.substring(open, close + 1)).map { it.first }
     }
 
     /**
-     * 타입 표기 [type]에서 함수 자신의 타입 매개변수 [names]를 `*`로 바꾼 표기다(`() -> R` → `() -> *`, `List<R>` → `List<*>`). 타입
-     * 매개변수는 같은 이름의 타입 선언보다 먼저다 — `<R, T : () -> R>`의 `R`은 프로젝트의 `class R`이 아니다. 한정한 이름의
-     * 일부(`app.R`)와 함수 타입의 매개변수 이름(`(R: Int) -> String`)은 타입 매개변수가 아니다.
+     * 타입 표기 [type]에 쓴 타입 매개변수 [parameters](이름 → 상한 원문, 상한이 없으면 빈 문자열)의 이름을 그 자리가 받는 타입으로
+     * 바꾼 표기다. 타입 매개변수는 같은 이름의 타입 선언보다 먼저다 — `<R, T : () -> R>`의 `R`은 프로젝트의 `class R`이 아니다.
+     *
+     * - 함수 타입을 상한으로 둔 이름은 그 상한의 하위 타입만 받으므로 상한을 남긴다([UPPER_BOUND_ARGUMENT]): `<R : () -> Int>`의
+     *   `List<R>` → `List<* : (() -> Int)>`, `R?` → `* : (() -> Int)?`. 상한 안의 이름도 같은 방법으로 바꾼다(`<R : () -> Int, T : () -> R>`의
+     *   `T` → `* : (() -> * : (() -> Int))`).
+     * - 그 밖의 이름과, 자기 상한 안에 다시 나온 이름([expanding], `<R : () -> R>`)은 무엇이든 받는 `*`다.
+     * - 한정한 이름의 일부(`app.R`, `R.() -> Int`)와 함수 타입의 매개변수 이름(`(R: Int) -> String`)은 타입 매개변수로 보지 않는다.
      */
-    private fun withoutTypeParameters(type: String, names: Set<String>): String = IDENTIFIER.replace(type) { match ->
-        val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
-        val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
-        if (match.value in names && before != '.' && after != '.' && after != ':') "*" else match.value
-    }
+    private fun withTypeParameterBounds(type: String, parameters: Map<String, String>, expanding: Set<String> = emptySet()): String =
+        IDENTIFIER.replace(type) { match ->
+            val name = match.value
+            val bound = parameters[name]
+            val before = type.substring(0, match.range.first).trimEnd().lastOrNull()
+            val after = type.substring(match.range.last + 1).trimStart().firstOrNull()
+            when {
+                bound == null || before == '.' || after == '.' || after == ':' -> name
+                name in expanding || !isFunctionType(bound) -> "*"
+                else -> "$UPPER_BOUND_ARGUMENT(${withTypeParameterBounds(bound, parameters, expanding + name)})"
+            }
+        }
 
     /** [open]의 `<`와 짝인 `>`의 위치다. `->`의 `>`는 세지 않는다. 짝이 없으면 -1이다. */
     private fun angleEnd(text: String, open: Int): Int {
@@ -1541,8 +1555,8 @@ internal data class RouteTypeDecl(
  * 함수 선언의 범위와 매개변수다. [end]는 블록·식 몸체의 끝이다. [isExtension]은 수신 타입이 있는 Kotlin 확장 함수다.
  *
  * @property receiverType 확장 함수의 수신 타입 이름이다(제네릭 인자·`?` 제외). 이름으로 읽지 못한 수신 타입이면 null이다
- * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신의 타입 매개변수는 `*`이고,
- *   함수 타입을 상한으로 둔 것은 [UPPER_BOUND_ARGUMENT]와 그 상한이다
+ * @property receiverArguments 수신 타입에 적은 타입 인자 원문들이다(`List<String>.invoke`의 `String`). 함수 자신과 감싸는 타입의 타입
+ *   매개변수는 `*`이고, 함수 타입을 상한으로 둔 것은 [UPPER_BOUND_ARGUMENT]와 그 상한이다
  */
 internal data class RouteFunctionDecl(
     val name: String,
@@ -1556,8 +1570,8 @@ internal data class RouteFunctionDecl(
 )
 
 /**
- * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 인자 앞에 붙는 표시다(`* : () -> String`). 소스에 쓸 수 있는 타입 표기가
- * 아니어서 소스의 타입 인자와 겹치지 않는다. 그 자리는 상한과 같은 타입이 아니라 상한의 하위 타입을 받는다.
+ * [RouteFunctionDecl.receiverArguments]에서 상한만 아는 타입 앞에 붙는 표시다(`* : (() -> String)`). 상한은 괄호로 묶는다. 소스에 쓸
+ * 수 있는 타입 표기가 아니어서 소스의 타입 인자와 겹치지 않는다. 그 자리는 상한과 같은 타입이 아니라 상한의 하위 타입을 받는다.
  */
 internal const val UPPER_BOUND_ARGUMENT = "* : "
 
