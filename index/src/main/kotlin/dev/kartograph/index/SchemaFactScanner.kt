@@ -39,18 +39,21 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     public fun scan(generatedAt: String? = null, graph: CodeGraph? = null): BridgeFactsDocument {
         val root = projectRoot.toRealPath()
         val files = mutableListOf<Path>()
-        ProjectTraversal.walkSources(projectRoot, extensions = SCHEMA_EXTENSIONS) { files.add(it) }
+        val exclusions = SourceExclusions()
+        ProjectTraversal.walkSources(projectRoot, extensions = SCHEMA_EXTENSIONS, exclusions = exclusions) { files.add(it) }
         files.sort()
         val stats = ScanStats()
         val sources = files.map { SourceFile(root, it, stats) }
         // 선언 패스를 먼저 돌린다 — DAO 파라미터 타입·DSL 수신자가 선언된
         // 테이블 이름을 나중에 참조하기 때문이다.
-        val entities = mutableMapOf<String, String>()
-        val exposedTables = mutableMapOf<String, String>()
-        sources.forEach { collectDeclarations(it, entities, exposedTables, stats) }
+        val entityTables = mutableListOf<SchemaTable>()
+        val exposedObjects = mutableListOf<SchemaTable>()
+        sources.forEach { collectDeclarations(it, entityTables, exposedObjects, stats) }
+        val entities = SchemaTableNames(entityTables)
+        val exposedTables = SchemaTableNames(exposedObjects)
         val jpa = scanJpa(root, sources, jpaFiles(sources), graph)
         val facts = mutableListOf<BridgeFact>()
-        sources.forEach { scanFile(it, entities, exposedTables, facts, stats, jpa.consumed[it.relative].orEmpty()) }
+        sources.forEach { scanFile(it, entities.scope(it.names), exposedTables.scope(it.names), facts, stats, jpa.consumed[it.relative].orEmpty()) }
         // JPA 사실은 owner 규칙에 따라 스스로 symbol을 정했다 — 소스 범위 기반 부착은 나머지 사실에만 적용한다.
         val attacher = graph?.let { SnapshotSymbolAttacher(it, projectRoot) }
         val attached = facts.map { attacher?.attach(it) ?: it }
@@ -68,7 +71,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             target = if (withSymbols.isEmpty()) null else "persistence",
             project = projectIdentity(root),
             facts = withSymbols,
-            limitations = (limitations(stats) + jpa.limitations).distinct().sorted(),
+            limitations = (limitations(stats) + jpa.limitations + exclusions.limitations()).distinct().sorted(),
         )
     }
 
@@ -117,12 +120,60 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         val jdbc = JDBC_GATE.containsMatchIn(masked)
         val exposed = EXPOSED_GATE.containsMatchIn(masked)
         val jooq = JOOQ_GATE.containsMatchIn(masked)
+        val names = SchemaSourceNames(code, masked)
         val typeDecls = mutableListOf<TypeDecl>()
         val entityDecls = mutableListOf<EntityDecl>()
         val exposedDecls = mutableListOf<ExposedDecl>()
 
         init {
             if (isSqlDelight) stats.sqlDelightFiles++
+        }
+
+        // 아래 뷰는 파일에서 한 번만 만든다. 선언마다 파일을 다시 훑으면 선언이 많은 파일 하나에서 시간이 제곱으로 는다.
+        val properties: List<MatchResult> by lazy { PROPERTY_DECL.findAll(masked).toList() }
+        val javaFields: List<MatchResult> by lazy { if (isJava) JAVA_FIELD.findAll(masked).toList() else emptyList() }
+        val columnInfos: List<MatchResult> by lazy { COLUMN_INFO.findAll(masked).toList() }
+        val foreignKeys: List<MatchResult> by lazy { FOREIGN_KEY.findAll(masked).toList() }
+        val columnFactories: List<MatchResult> by lazy { COLUMN_FACTORY.findAll(masked).toList() }
+
+        /** `depths[i]`는 i번째 글자 앞의 중괄호 깊이다. */
+        val depths: IntArray by lazy {
+            IntArray(masked.length + 1).also { depths ->
+                masked.forEachIndexed { index, c -> depths[index + 1] = depths[index] + if (c == '{') 1 else if (c == '}') -1 else 0 }
+            }
+        }
+
+        private val lineStarts: IntArray by lazy { (listOf(0) + source.indices.filter { source[it] == '\n' }.map { it + 1 }).toIntArray() }
+
+        /** 원문 오프셋의 교환 계약 위치다([sourceLocation]과 같은 값이다). */
+        fun location(offset: Int): BridgeLocation {
+            val at = offset.coerceIn(0, source.length)
+            val line = lineStarts.binarySearch(at).let { if (it >= 0) it else -it - 2 }
+            return BridgeLocation(relative, line + 1, source.substring(lineStarts[line], at).toByteArray(Charsets.UTF_8).size + 1)
+        }
+
+        /** 타입 선언마다 그것을 감싸는 선언의 순번이다. 없으면 -1이다. */
+        private val parents: IntArray by lazy {
+            val open = ArrayDeque<Int>()
+            IntArray(typeDecls.size) { index ->
+                while (open.isNotEmpty() && declRange(typeDecls[open.last()]).last <= typeDecls[index].start) open.removeLast()
+                (open.lastOrNull() ?: -1).also { open.addLast(index) }
+            }
+        }
+
+        /** [offset]을 담은 가장 안쪽 타입 선언이다. */
+        fun ownerAt(offset: Int): TypeDecl? {
+            var index = typeDecls.binarySearchBy(offset) { it.start }.let { if (it >= 0) it else -it - 2 }
+            while (index >= 0 && offset !in declRange(typeDecls[index])) index = parents[index]
+            return typeDecls.getOrNull(index)
+        }
+
+        /** 감싸는 타입까지 이은 선언의 이름이다. */
+        fun qualifiedName(decl: TypeDecl): String {
+            val chain = ArrayDeque(listOf(decl.name))
+            var index = parents[typeDecls.indexOfFirst { it === decl }]
+            while (index >= 0) { chain.addFirst(typeDecls[index].name); index = parents[index] }
+            return (listOf(names.packageName).filter { it.isNotEmpty() } + chain).joinToString(".")
         }
 
         /** 어노테이션의 괄호 인자를 읽는다 — `(`가 없거나 닫히지 않으면 빈 목록이다. */
@@ -154,8 +205,8 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         val decl: TypeDecl?,
     )
 
-    /** Exposed Table-family 객체 선언 하나다. */
-    private data class ExposedDecl(val offset: Int, val objectName: String, val channel: String, val decl: TypeDecl?)
+    /** Exposed Table-family 객체 선언 하나다. [channel]이 null이면 이름 인자 [nameExpression]을 정적으로 못 읽었다는 뜻이다. */
+    private data class ExposedDecl(val offset: Int, val nameExpression: String?, val channel: String?, val decl: TypeDecl?)
 
     private data class AnnotationArgs(val values: List<String>, val range: IntRange?)
 
@@ -164,6 +215,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         var unresolvedExposed = 0
         var unresolvedEntities = 0
         var unattributedColumns = 0
+        var embeddedMembers = 0
         var skippedSqlLiterals = 0
         var sqlDelightFiles = 0
     }
@@ -171,8 +223,8 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** 타입 선언 목록을 채우고 Room 엔티티와 Exposed 객체의 이름→채널 바인딩을 수집한다 — JPA 엔티티는 [JpaPersistenceScanner]가 맡는다. */
     private fun collectDeclarations(
         file: SourceFile,
-        entities: MutableMap<String, String>,
-        exposedTables: MutableMap<String, String>,
+        entities: MutableList<SchemaTable>,
+        exposedTables: MutableList<SchemaTable>,
         stats: ScanStats,
     ) {
         if (file.isSqlDelight) return
@@ -202,7 +254,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                     dynamicChannel = if (dynamic) tableArg?.trim() else null,
                     decl = decl,
                 )
-                if (decl != null && channel != null) entities[decl.name] = channel
+                if (decl != null) entities += SchemaTable(file.names, file.qualifiedName(decl), channel)
             }
         }
         if (file.exposed) {
@@ -213,18 +265,20 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                     val end = balancedEnd(file.code, open)
                     if (end > open) callArguments(file.code, open, end) else emptyList()
                 } else emptyList()
-                val (value, dynamic) = args.firstOrNull()?.takeUnless { it.isNamedArgument() }
-                    ?.let(::literalOrDynamicChannel) ?: (null to false)
-                // Exposed는 인자 없는 Table()의 테이블명으로 object 이름을 쓴다.
-                val channel = if (value != null && !dynamic) escapeName(value) else escapeName(objectName)
-                val decl = file.typeDecls.firstOrNull { it.name == objectName && it.start <= match.range.first }
-                file.exposedDecls += ExposedDecl(match.range.first, objectName, channel, decl)
-                if (dynamic) {
-                    // 이름이 동적인 Table 호출은 바인딩이 불확실하다 — 맵에 싣지 않고 근거만 센다.
-                    stats.unjoinedDynamic++
-                } else {
-                    exposedTables[objectName] = channel
+                val nameArg = args.firstNamed("name") ?: args.firstOrNull()?.takeUnless { it.isBlank() || it.isNamedArgument() }
+                val (value, dynamic) = nameArg?.let(::literalOrDynamicChannel) ?: (null to false)
+                val channel = when {
+                    dynamic -> null
+                    !value.isNullOrEmpty() -> escapeName(value)
+                    // Exposed는 이름이 비면 class 이름에서 끝의 `Table`을 뗀다(`Table.tableName`).
+                    else -> escapeName(objectName.removeSuffix("Table"))
                 }
+                val decl = file.typeDecls.firstOrNull { it.name == objectName && it.start <= match.range.first }
+                file.exposedDecls += ExposedDecl(match.range.first, nameArg?.trim(), channel, decl)
+                // 이름이 동적인 Table도 색인에 남긴다. 빼면 다른 패키지의 동명 객체로 확정한다.
+                exposedTables += SchemaTable(file.names,
+                    decl?.let(file::qualifiedName) ?: listOf(file.names.packageName, objectName).filter { it.isNotEmpty() }.joinToString("."), channel)
+                if (channel == null) stats.unjoinedDynamic++
             }
         }
     }
@@ -250,8 +304,8 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** 사실 방출 패스다 — 선언 맵을 소비해 relation-use 사실을 만든다. */
     private fun scanFile(
         file: SourceFile,
-        entities: Map<String, String>,
-        exposedTables: Map<String, String>,
+        entities: SchemaTableNames.Scope,
+        exposedTables: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         preconsumed: List<IntRange> = emptyList(),
@@ -267,20 +321,25 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                 kind = "relation-use",
                 channel = entity.channel ?: safeDynamicChannel(entity.dynamicChannel),
                 dynamic = entity.channel == null,
-                location = sourceLocation(file.relative, file.source, entity.offset),
+                location = file.location(entity.offset),
                 target = "persistence",
             )
             entity.decl?.let { scanEntityColumns(file, it, entity.channel, entities, facts, stats, consumed) }
         }
         file.exposedDecls.forEach { decl ->
-            facts += relationFact(decl.channel, sourceLocation(file.relative, file.source, decl.offset))
+            val location = file.location(decl.offset)
+            if (decl.channel == null) {
+                facts += dynamicFact(decl.nameExpression, location) // 테이블명이 동적이면 컬럼 귀속도 불확실하다.
+                return@forEach
+            }
+            facts += relationFact(decl.channel, location)
             decl.decl?.let { scanExposedColumns(file, it, decl.channel, exposedTables, facts, stats, consumed) }
         }
         if (file.room && !file.jpa) {
             QUERY_ANNOTATION.findAll(file.masked).forEach { match ->
                 val args = file.annotationArgs(match.range.last + 1)
                 args.range?.let(consumed::add)
-                val location = sourceLocation(file.relative, file.source, match.range.first)
+                val location = file.location(match.range.first)
                 when (match.groupValues[1]) {
                     "Query" -> {
                         // Room은 쿼리 안의 엔티티명을 테이블명으로 해석한다.
@@ -296,7 +355,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                     else -> emitEntityOperation(file, match, args, entities, facts, stats)
                 }
             }
-            COLUMN_INFO.findAll(file.masked).forEach { match ->
+            file.columnInfos.forEach { match ->
                 // 엔티티 몸체 밖의 @ColumnInfo는 어느 테이블의 컬럼인지 귀속할 수 없다.
                 val inside = file.entityDecls.any { d ->
                     d.decl?.let { match.range.first in declRange(it) } == true
@@ -317,7 +376,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                 val args = callArguments(file.code, open, end)
                 if (args.all { it.isBlank() }) return@forEach
                 val expr = args.firstOrNull()?.takeUnless { it.isNamedArgument() }
-                val location = sourceLocation(file.relative, file.source, match.range.first)
+                val location = file.location(match.range.first)
                 val (value, dynamic) = expr?.let(::literalOrDynamicChannel) ?: (null to true)
                 if (value != null && !dynamic) {
                     facts += relationFact(escapeQualified(value), location)
@@ -340,12 +399,12 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         relations.forEach { relation ->
             facts += relationFact(
                 relation.name,
-                sourceLocation(file.relative, file.source, relation.keyword),
+                file.location(relation.keyword),
             )
         }
         if (unresolved > 0) {
             stats.unjoinedDynamic += unresolved
-            facts += dynamicFact("<sql file>", sourceLocation(file.relative, file.source, 0))
+            facts += dynamicFact("<sql file>", file.location(0))
         }
     }
 
@@ -354,7 +413,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         file: SourceFile,
         decl: TypeDecl,
         channel: String?,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: MutableList<IntRange>,
@@ -362,13 +421,12 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         if (channel == null) return // 테이블명이 동적이면 컬럼 귀속도 불확실하다.
         // @ColumnInfo(name=..)는 다음 프로퍼티 선언에 귀속한다 — 선언 순서대로 소비한다.
         val named = mutableListOf<Pair<Int, String>>()
-        COLUMN_INFO.findAll(file.masked).forEach { match ->
-            if (match.range.first !in declRange(decl)) return@forEach
+        file.columnInfos.within(declRange(decl)).forEach { match ->
             val args = file.annotationArgs(match.range.last + 1)
             args.range?.let(consumed::add)
             val expr = args.values.firstNamed("name")
             val (value, dynamic) = expr?.let(::literalOrDynamicChannel) ?: (null to false)
-            val location = sourceLocation(file.relative, file.source, match.range.first)
+            val location = file.location(match.range.first)
             when {
                 dynamic -> {
                     stats.unjoinedDynamic++
@@ -379,35 +437,33 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         }
         // 생성자 파라미터의 val/var와 몸체 직속 프로퍼티·필드가 컬럼이다 — 중첩
         // 블록 안의 지역 변수는 깊이로 걸러낸다.
-        val columnNames = sortedMapOf<Int, String>()
-        PROPERTY_DECL.findAll(file.masked).forEach { match ->
-            if (memberAt(file, decl, match.range.first)) columnNames[match.range.first] = match.groupValues[1]
-        }
-        if (file.isJava) {
-            JAVA_FIELD.findAll(file.masked).forEach { match ->
-                if (memberAt(file, decl, match.range.first)) columnNames[match.range.first] = match.groupValues[1]
+        val members = (file.properties.within(declRange(decl)) + file.javaFields.within(declRange(decl)))
+            .filter { memberAt(file, decl, it.range.first) }.associateBy { it.range.first }.toSortedMap()
+        members.forEach { (offset, match) ->
+            val prefix = if (file.isJava) javaMemberPrefix(file.masked, offset, decl.bodyStart + 1) else kotlinMemberPrefix(file.masked, offset)
+            if (!isColumn(file, match, prefix, stats)) {
+                // 컬럼이 아닌 멤버의 @ColumnInfo를 다음 멤버가 가져가지 않게 한다.
+                named.removeAll { it.first in prefix.start until offset }
+                return@forEach
             }
-        }
-        columnNames.forEach { (offset, property) ->
             val explicit = named.lastOrNull { it.first < offset }?.also { named.remove(it) }?.second
             facts += relationFact(
                 channel,
-                sourceLocation(file.relative, file.source, offset),
-                method = explicit ?: property,
+                file.location(offset),
+                method = explicit ?: match.groupValues[1],
             )
         }
         // 어느 프로퍼티에도 붙지 않은 @ColumnInfo 이름도 선언된 컬럼 근거다.
         named.forEach { (offset, name) ->
-            facts += relationFact(channel, sourceLocation(file.relative, file.source, offset), method = name)
+            facts += relationFact(channel, file.location(offset), method = name)
         }
         // @ForeignKey의 부모 테이블·컬럼도 관계 사용이다.
-        FOREIGN_KEY.findAll(file.masked).forEach { match ->
-            if (match.range.first !in declRange(decl)) return@forEach
+        file.foreignKeys.within(declRange(decl)).forEach { match ->
             val args = file.annotationArgs(match.range.last + 1)
             args.range?.let(consumed::add)
-            val location = sourceLocation(file.relative, file.source, match.range.first)
+            val location = file.location(match.range.first)
             val parent = entityNameArg(args.values.firstNamed("entity"))
-            val parentChannel = parent?.let { entities[it] ?: entities[it.substringAfterLast('.')] }
+            val parentChannel = parent?.let { entities[it] }
             if (parentChannel == null) {
                 if (parent != null) {
                     stats.unresolvedEntities++
@@ -429,35 +485,118 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         }
     }
 
+    /** 선언된 멤버 앞의 어노테이션 단순 이름과 수식어다. [start]는 그 구간의 시작이다. */
+    private class MemberPrefix(val start: Int, val annotations: Set<String>, val modifiers: Set<String>)
+
+    /**
+     * Room이 컬럼으로 만드는 멤버인지 본다. `@Ignore`·`@Relation`·`static`·backing field가 없는 속성은 컬럼이 아니고, `transient`는
+     * `@ColumnInfo`를 달았을 때만 컬럼이다. `@Embedded`는 다른 타입의 컬럼으로 펼쳐지므로 이름을 확정하지 않고 센다.
+     */
+    private fun isColumn(file: SourceFile, match: MatchResult, prefix: MemberPrefix, stats: ScanStats): Boolean = when {
+        "Ignore" in prefix.annotations || "Relation" in prefix.annotations || "static" in prefix.modifiers -> false
+        "Embedded" in prefix.annotations -> { stats.embeddedMembers++; false }
+        ("transient" in prefix.modifiers || "Transient" in prefix.annotations) && "ColumnInfo" !in prefix.annotations -> false
+        else -> file.isJava || !hasNoBackingField(file.masked, match.range.last + 1)
+    }
+
+    /** Java 필드의 앞 구간은 앞 문장이 끝난 자리부터다. */
+    private fun javaMemberPrefix(masked: String, offset: Int, floor: Int): MemberPrefix {
+        val start = SpringSourceSyntax.segmentStart(masked, offset, floor.coerceAtLeast(0))
+        val text = masked.substring(start, offset)
+        return MemberPrefix(start, ANNOTATION_NAME.findAll(text).map { it.groupValues[1].substringAfterLast('.') }.toSet(),
+            WORD.findAll(text).map { it.value }.toSet())
+    }
+
+    /** Kotlin 속성은 문장 끝 표지가 없어 `val`·`var`에서 어노테이션과 수식어를 하나씩 거슬러 올라간다. */
+    private fun kotlinMemberPrefix(masked: String, offset: Int): MemberPrefix {
+        val annotations = mutableSetOf<String>()
+        val modifiers = mutableSetOf<String>()
+        var start = offset
+        while (true) {
+            var index = start
+            while (index > 0 && masked[index - 1].isWhitespace()) index--
+            val bracket = masked.getOrNull(index - 1)
+            val tail = if (bracket == ')' || bracket == ']') openingBefore(masked, index - 1) ?: break else index
+            var name = tail
+            while (name > 0 && (masked[name - 1].isLetterOrDigit() || masked[name - 1] in "_.:")) name--
+            val word = masked.substring(name, tail)
+            when {
+                // `@[Ignore ColumnInfo(…)]`는 대괄호 안의 이름들이 어노테이션이다.
+                masked.getOrNull(name - 1) == '@' && bracket == ']' -> annotations += WORD.findAll(masked.substring(tail, index)).map { it.value }
+                masked.getOrNull(name - 1) == '@' -> annotations += word.substringAfterLast(':').substringAfterLast('.')
+                bracket != ')' && bracket != ']' && word in KOTLIN_MODIFIERS -> { modifiers += word; start = name; continue }
+                else -> break
+            }
+            start = name - 1
+        }
+        return MemberPrefix(start, annotations, modifiers)
+    }
+
+    /** 닫는 괄호 [close]와 짝이 맞는 여는 괄호 위치다. */
+    private fun openingBefore(masked: String, close: Int): Int? {
+        var depth = 0
+        for (index in close downTo 0) when (masked[index]) {
+            ')', ']', '}' -> depth++
+            '(', '[', '{' -> if (--depth == 0) return index
+        }
+        return null
+    }
+
+    /** `val label: String get() = …`처럼 타입 뒤에 초기식 없이 getter가 오는 속성인지 본다. [from]은 `:` 다음이다. */
+    private fun hasNoBackingField(masked: String, from: Int): Boolean {
+        var depth = 0
+        var index = masked.indexOfFirstNonWhitespace(from)
+        while (index < masked.length) {
+            val c = masked[index]
+            when {
+                c in "(<[" -> depth++
+                c == '>' && masked[index - 1] == '-' -> Unit
+                c in ")>]" -> if (--depth < 0) return false
+                depth > 0 -> Unit
+                c in "=;,{}" -> return false
+                c.isWhitespace() -> {
+                    if (GETTER.matchAt(masked, index) != null) return true
+                    val next = masked.indexOfFirstNonWhitespace(index)
+                    // 줄이 바뀌었는데 타입이 이어지지 않으면 이 속성의 선언은 끝났다. 초기식은 다음 줄의 `=`로도 온다.
+                    if ('\n' in masked.substring(index, next) && masked.getOrNull(next)?.let { it in "=.?<-" } != true) return false
+                    index = next
+                    continue
+                }
+            }
+            index++
+        }
+        return false
+    }
+
+    /** 위치 순으로 늘어선 결과에서 [range] 안에서 시작하는 것만 고른다. */
+    private fun List<MatchResult>.within(range: IntRange): List<MatchResult> {
+        fun firstAtLeast(offset: Int): Int = binarySearch { if (it.range.first < offset) -1 else 1 }.let { -it - 1 }
+        return subList(firstAtLeast(range.first), firstAtLeast(range.last + 1))
+    }
+
     /** 위치가 선언의 직속 멤버 구간(헤더 괄호 안·몸체 깊이 0)인지 본다 — 중첩 블록의 지역 변수와 중첩 선언의 멤버를 걸러낸다. */
     private fun memberAt(file: SourceFile, decl: TypeDecl, offset: Int): Boolean {
         // 중첩 class·object의 멤버는 바깥 선언의 컬럼이 아니다.
-        if (file.typeDecls.any { other -> other !== decl && other.start > decl.start && offset in declRange(other) }) {
-            return false
-        }
+        if (file.ownerAt(offset) !== decl) return false
         return when {
             offset in decl.start..decl.headerEnd -> true
-            decl.bodyStart >= 0 && offset in decl.bodyStart..decl.bodyEnd ->
-                braceDepth(file.masked, decl.bodyStart + 1, offset) == 0
+            decl.bodyStart >= 0 && offset in decl.bodyStart..decl.bodyEnd -> file.depths[offset] == file.depths[decl.bodyStart + 1]
             else -> false
         }
     }
-
-    /** 어노테이션 귀속에 쓰는 선언 전체 범위다 — 몸체 없는 선언은 헤더 끝까지다. */
-    private fun declRange(decl: TypeDecl): IntRange = decl.start..maxOf(decl.headerEnd, decl.bodyEnd)
 
     /** Exposed 객체 몸체 안의 컬럼 팩토리 호출을 method 사실로 읽는다. */
     private fun scanExposedColumns(
         file: SourceFile,
         decl: TypeDecl,
         channel: String,
-        exposedTables: Map<String, String>,
+        exposedTables: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: MutableList<IntRange>,
     ) {
         if (decl.bodyStart < 0) return
-        COLUMN_FACTORY.findAll(file.masked).forEach { match ->
+        file.columnFactories.within(declRange(decl)).forEach { match ->
             if (!memberAt(file, decl, match.range.first)) return@forEach
             val open = match.range.last
             val end = balancedEnd(file.code, open)
@@ -466,7 +605,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             val args = callArguments(file.code, open, end)
             val (value, dynamic) = args.firstOrNull()?.takeUnless { it.isNamedArgument() }
                 ?.let(::literalOrDynamicChannel) ?: (null to true)
-            val location = sourceLocation(file.relative, file.source, match.range.first)
+            val location = file.location(match.range.first)
             if (value != null && !dynamic) {
                 facts += relationFact(channel, location, method = value)
             } else {
@@ -495,13 +634,13 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** Exposed DSL 수신자 호출(`Users.select { .. }`)을 관계 사용으로 읽는다. */
     private fun scanExposedUses(
         file: SourceFile,
-        exposedTables: Map<String, String>,
+        exposedTables: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
     ) {
         EXPOSED_USE.findAll(file.masked).forEach { match ->
             val receiver = match.groupValues[1]
-            val location = sourceLocation(file.relative, file.source, match.range.first)
+            val location = file.location(match.range.first)
             val channel = exposedTables[receiver]
             if (channel != null) {
                 facts += relationFact(channel, location)
@@ -541,7 +680,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** `SchemaUtils.create(Users)` 같은 DDL 호출의 테이블 인자를 읽는다. */
     private fun scanSchemaUtils(
         file: SourceFile,
-        exposedTables: Map<String, String>,
+        exposedTables: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
     ) {
@@ -549,7 +688,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             val open = match.range.last
             val end = balancedEnd(file.code, open)
             if (end <= open) return@forEach
-            val location = sourceLocation(file.relative, file.source, match.range.first)
+            val location = file.location(match.range.first)
             val seenReceivers = mutableSetOf<String>()
             EXPOSED_RECEIVER.findAll(file.code.substring(open + 1, end)).forEach { inner ->
                 val innerName = inner.groupValues[1]
@@ -579,7 +718,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     private fun scanSqlCalls(
         file: SourceFile,
         pattern: Regex,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: MutableList<IntRange>,
@@ -594,7 +733,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             val args = callArguments(file.code, open, end)
             if (args.all { it.isBlank() }) return@forEach
             val expr = args.firstOrNull()?.takeUnless { it.isNamedArgument() }
-            emitSqlExpression(expr, sourceLocation(file.relative, file.source, match.range.first), entities, facts, stats)
+            emitSqlExpression(expr, file.location(match.range.first), entities, facts, stats)
         }
     }
 
@@ -602,7 +741,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     private fun emitSqlExpression(
         expression: String?,
         location: BridgeLocation,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         translateEntities: Boolean = false,
@@ -625,7 +764,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     private fun emitSql(
         sql: String,
         location: BridgeLocation,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         strict: Boolean = false,
@@ -633,8 +772,12 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     ) {
         val (relations, unresolved) = sqlRelations(sql, strict)
         relations.forEach { relation ->
-            val name = if (translateEntities) entities[relation.name] ?: relation.name else relation.name
-            facts += relationFact(name, location)
+            val tables = if (translateEntities) entities.channels(relation.name) else emptySet()
+            val name = if (tables.isEmpty()) relation.name else tables.singleOrNull()
+            if (name != null) facts += relationFact(name, location) else {
+                stats.unresolvedEntities++
+                facts += dynamicFact(relation.name, location)
+            }
         }
         if (unresolved > 0) {
             stats.unjoinedDynamic += unresolved
@@ -645,7 +788,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** 게이트 호출이 소비하지 않은 문자열 리터럴 전부를 SQL 모양으로 걸러 스캔한다. */
     private fun scanSqlLiterals(
         file: SourceFile,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: List<IntRange>,
@@ -654,7 +797,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             if (consumed.any { start in it }) return@eachLiteral
             val body = if (raw) file.code.substring(start + 3, end - 3) else file.code.substring(start + 1, end - 1)
             val interpolation = interpolationIndex(body, raw)
-            val location = sourceLocation(file.relative, file.source, start)
+            val location = file.location(start)
             if (interpolation >= 0) {
                 val prefix = if (raw) decodeRawLiteral(body.substring(0, interpolation))
                 else decodeLiteral(body.substring(0, interpolation))
@@ -696,13 +839,13 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         file: SourceFile,
         match: MatchResult,
         args: AnnotationArgs,
-        entities: Map<String, String>,
+        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
     ) {
-        val location = sourceLocation(file.relative, file.source, match.range.first)
+        val location = file.location(match.range.first)
         val typeName = entityNameArg(args.values.firstNamed("entity")) ?: followingParamType(file, match.range.last + 1)
-        val channel = typeName?.let { entities[it] ?: entities[it.substringAfterLast('.')] }
+        val channel = typeName?.let { entities[it] }
         if (channel != null) {
             facts += relationFact(channel, location)
         } else {
@@ -722,7 +865,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         // Kotlin은 `name: Type`, Java는 `Type name` 형태다.
         val type = if (first.contains(':')) first.substringAfter(':').trim()
         else first.substringBeforeLast(' ', first).trim()
-        return IDENTIFIER.findAll(type).lastOrNull()?.groupValues?.get(1)
+        return QUALIFIED_NAME.findAll(type).lastOrNull()?.value?.filterNot(Char::isWhitespace)
     }
 
     /** `entity = X::class`·`X.class` 형태의 인자에서 타입 이름을 읽는다. */
@@ -815,18 +958,6 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         return -1
     }
 
-    /** `[start, end)` 구간의 잔여 중괄호 깊이다 — 멤버와 지역 변수를 가르는 경계다. */
-    private fun braceDepth(masked: String, start: Int, end: Int): Int {
-        var depth = 0
-        for (index in start until end.coerceAtMost(masked.length)) {
-            when (masked[index]) {
-                '{' -> depth++
-                '}' -> depth--
-            }
-        }
-        return depth
-    }
-
     private fun relationFact(channel: String, location: BridgeLocation, method: String? = null): BridgeFact =
         BridgeFact(
             kind = "relation-use",
@@ -860,6 +991,9 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         if (stats.unattributedColumns > 0) add(
             "unattributed-column-info: ${stats.unattributedColumns} column attribute(s) had no enclosing entity declaration",
         )
+        if (stats.embeddedMembers > 0) add(
+            "unexpanded-embedded-columns: ${stats.embeddedMembers} @Embedded member(s) add columns of another type to their entity table; those columns are not reported",
+        )
         if (stats.skippedSqlLiterals > 0) add(
             "skipped-sql-literals: ${stats.skippedSqlLiterals} ungated literal(s) contained SQL verbs but not the uppercase form required for heuristic scanning; not counted",
         )
@@ -869,6 +1003,9 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     }
 
     private companion object {
+        /** 어노테이션 귀속에 쓰는 선언 전체 범위다 — 몸체 없는 선언은 헤더 끝까지다. */
+        private fun declRange(decl: TypeDecl): IntRange = decl.start..maxOf(decl.headerEnd, decl.bodyEnd)
+
         /** 스캔 대상 확장자다 — `.sq`/`.sqm`은 SQLDelight 쿼리 선언 파일이다. */
         val SCHEMA_EXTENSIONS = setOf("kt", "java", "sq", "sqm")
 
@@ -898,6 +1035,11 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         val JAVA_FIELD = Regex("\\b[A-Za-z_][A-Za-z0-9_.<>\\[\\],?]*\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?:=[^;]*)?;")
         val KOTLIN_FUN = Regex("\\bfun\\s+(?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)?[A-Za-z_][A-Za-z0-9_]*\\s*\\(")
         val JAVA_METHOD = Regex("\\b[A-Za-z_][A-Za-z0-9_.<>\\[\\]]*\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\(")
+        val QUALIFIED_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*(?:\\s*\\.\\s*[A-Za-z_][A-Za-z0-9_]*)*")
+        val ANNOTATION_NAME = Regex("@([A-Za-z_][A-Za-z0-9_.]*)")
+        val WORD = Regex("[A-Za-z_][A-Za-z0-9_]*")
+        val KOTLIN_MODIFIERS = setOf("public", "private", "protected", "internal", "open", "final", "abstract", "override", "lateinit", "const")
+        val GETTER = Regex("\\s+(?:@[A-Za-z_][A-Za-z0-9_.:]*(?:\\([^()]*\\))?\\s*)*(?:inline\\s+)?get\\s*\\(\\s*\\)")
         val CLASS_LITERAL = Regex("([A-Za-z_][A-Za-z0-9_.]*)\\s*(?:::class|\\.class)")
         val IDENTIFIER = Regex("([A-Za-z_][A-Za-z0-9_]*)")
         // `=` 뒤에 `=`가 이어지면 비교 식(`flag == x`)이라 명명 인자가 아니다.

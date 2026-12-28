@@ -50,7 +50,8 @@ public class RouteCallScanner(
      */
     public fun scan(generatedAt: String? = null, graph: CodeGraph? = null): BridgeFactsDocument {
         val root = projectRoot.toRealPath()
-        val files = collectFiles(root)
+        val exclusions = SourceExclusions()
+        val files = collectFiles(root, exclusions)
         val stats = RouteScanStats()
         val wrappersByDeclaration = declarations.map { resolveWrapper(it, files) }
         val facts = mutableListOf<BridgeFact>()
@@ -61,8 +62,9 @@ public class RouteCallScanner(
         // Retrofit 사실은 인스턴스 신원으로 소스 선언을 찾는다 — 정렬해도 같은 인스턴스가 남는다.
         val retrofitDeclarations = java.util.IdentityHashMap<BridgeFact, RetrofitDeclaration>()
         val spring = SpringClientSetup.of(root, scanned, sources)
+        val connectionExtensions = UrlConnectionUses.extensions(scanned)
         scanned.forEach { file ->
-            RouteFileScan(file, sources, wrappersByDeclaration, stats, facts, includeTests, retrofitDeclarations, retrofitBases, spring?.calls).run()
+            RouteFileScan(file, sources, wrappersByDeclaration, stats, facts, includeTests, retrofitDeclarations, retrofitBases, spring?.calls, connectionExtensions).run()
         }
         spring?.exchanges?.unresolvedInterfaces?.let(stats.unresolvedExchangeInterfaces::addAll)
         retrofitBases.unboundRewrites?.let { reason ->
@@ -94,7 +96,7 @@ public class RouteCallScanner(
             target = "http",
             project = projectIdentity(root),
             facts = ordered,
-            limitations = (limitations(stats, wrappersByDeclaration, files) + rewriteLimitations.map { it.first }).distinct().sorted(),
+            limitations = (limitations(stats, wrappersByDeclaration, files) + rewriteLimitations.map { it.first } + exclusions.limitations()).distinct().sorted(),
             limitationScopes = rewriteLimitations.mapNotNull { it.second },
             roles = listOf("client"),
             testSources = if (includeTests) "included" else "excluded",
@@ -103,10 +105,10 @@ public class RouteCallScanner(
     }
 
     /** 스캔 루트의 source를 모아 프로젝트 기준 상대 경로 순서로 정렬한다. 겹치는 루트는 한 번만 읽는다. */
-    private fun collectFiles(root: Path): List<RouteSourceFile> {
+    private fun collectFiles(root: Path, exclusions: SourceExclusions): List<RouteSourceFile> {
         val paths = sortedMapOf<String, Path>()
         sourceRoots.ifEmpty { listOf(root) }.forEach { sourceRoot ->
-            ProjectTraversal.walkSources(sourceRoot, includeTests = true) { path ->
+            ProjectTraversal.walkSources(sourceRoot, includeTests = true, base = root, exclusions = exclusions) { path ->
                 val real = path.toRealPath()
                 require(real.startsWith(root)) { "source root is outside the project root" }
                 if (!ProjectTraversal.isPruned(root, real)) paths[root.relativize(real).joinToString("/")] = real
@@ -174,6 +176,10 @@ public class RouteCallScanner(
         if (stats.profileSpringCalls > 0) add(
             "unresolved-base-url: ${stats.profileSpringCalls} Spring HTTP client call(s) take their base URL or path from properties " +
                 "that other profiles override; facts use the default profile value",
+        )
+        if (stats.urlUnmodeled > 0) add(
+            "route-call-coverage: ${stats.urlUnmodeled} java.net.URL request(s) build their URL in a shape this scanner does not model " +
+                "(a URL or URI constructor with more than one argument, a URI value converted with toURL()); their requests are not reported",
         )
         if (stats.springUnmodeled > 0) add(
             "route-call-coverage: ${stats.springUnmodeled} Spring RestTemplate/RestClient/WebClient call(s) use a request shape this " +
@@ -312,6 +318,9 @@ internal class RouteScanStats {
 
     /** 모양을 모델링하지 못한 Spring 클라이언트 호출 수다(`route-call-coverage:`). */
     var springUnmodeled = 0
+
+    /** URL을 만든 모양을 모델링하지 못한 `java.net.URL` 요청 수다(`route-call-coverage:`). */
+    var urlUnmodeled = 0
 }
 
 /**
@@ -348,13 +357,19 @@ private class RouteFileScan(
     private val retrofitDeclarations: MutableMap<BridgeFact, RetrofitDeclaration>,
     private val retrofitBases: RetrofitBaseIndex,
     private val springCalls: SpringClientCalls?,
+    connectionExtensions: Set<String>,
 ) {
+    private val connectionUses = UrlConnectionUses(file, connectionExtensions)
     private val resolver = RoutePathResolver(file, sources)
     private val scopes = sources.scopes
 
     fun run() {
         wrappers.forEach(::scanWrapper)
-        if (seesJavaNetUrl()) URL_CALL.findAll(file.masked).forEach(::scanUrl)
+        val seesUrl = seesJavaNet("URL")
+        val seesUri = seesJavaNet("URI")
+        if (seesUrl) URL_CALL.findAll(file.masked).forEach(::scanUrl)
+        if (seesUri) URI_CALL.findAll(file.masked).forEach(::scanUri)
+        if (seesUrl || seesUri) TO_URL.findAll(file.masked).forEach(::countUnmodeledToUrl)
         val importsRetrofit = file.imports.any { it.path.startsWith("retrofit2.http.") }
         // 짧은 이름(`@GET`)은 Retrofit import가 있을 때만, 완전한 이름(`@retrofit2.http.GET`)은 언제나 Retrofit이다.
         RETROFIT.findAll(file.masked).filter { importsRetrofit || it.groups[1] != null }.forEach(::scanRetrofit)
@@ -599,16 +614,43 @@ private class RouteFileScan(
 
     // ---- java.net.URL ----
 
-    private fun seesJavaNetUrl(): Boolean =
-        file.imports.any { it.path == "java.net.URL" || it.path == "java.net.*" } || "java.net.URL" in file.masked
+    /** [scanUri]가 읽은 `toURL()` 호출의 끝 위치다. [countUnmodeledToUrl]이 다시 세지 않는다. */
+    private val modeledToUrls = HashSet<Int>()
+
+    private fun seesJavaNet(type: String): Boolean =
+        file.imports.any { it.path == "java.net.$type" || it.path == "java.net.*" } || Regex("\\bjava\\.net\\.$type\\b").containsMatchIn(file.masked)
 
     private fun scanUrl(match: MatchResult) {
         if (isDeclarationSite(match.range.first)) return
         val open = match.range.last
         val close = balancedEnd(file, open).takeIf { it > open } ?: return
-        val arguments = callArguments(file, open, close)
-        if (arguments.size != 1 || arguments.single().isBlank()) return
-        val start = match.range.first
+        scanUrlValue(match.range.first, callArguments(file, open, close), close)
+    }
+
+    /** `URI(x).toURL()`·`URI.create(x).toURL()`은 `URL(x)`과 같은 URL 값이다. `URL(…)` 생성자의 권장 대체다. */
+    private fun scanUri(match: MatchResult) {
+        if (isDeclarationSite(match.range.first)) return
+        val open = match.range.last
+        val close = balancedEnd(file, open).takeIf { it > open } ?: return
+        val converted = TO_URL_CALL.matchAt(file.masked, close + 1) ?: return
+        modeledToUrls += converted.range.last
+        scanUrlValue(match.range.first, callArguments(file, open, close), converted.range.last)
+    }
+
+    /** 원천을 따라가지 않는 `uri.toURL()`로 보낸 요청을 센다. `file.toURI().toURL()`은 HTTP 요청이 아니다. */
+    private fun countUnmodeledToUrl(match: MatchResult) {
+        if (match.range.last in modeledToUrls) return
+        if (FILE_URI.containsMatchIn(file.masked.substring((match.range.first - 64).coerceAtLeast(0), match.range.first + 1))) return
+        if (urlRequest(match.range.first, match.range.last) != null) stats.urlUnmodeled++
+    }
+
+    /** [start]의 URL 값 식([close]에서 끝난다)이 요청으로 이어지면 사실로 낸다. 생성자 인자가 하나가 아니면 경로를 풀지 않고 센다. */
+    private fun scanUrlValue(start: Int, arguments: List<String>, close: Int) {
+        if (arguments.all { it.isBlank() }) return
+        if (arguments.size != 1) {
+            if (urlRequest(start, close) != null) stats.urlUnmodeled++
+            return
+        }
         val parts = resolver.parts(arguments.single(), start)
         val composed = RouteUrlRules.compose(parts, JoinMode.Concat(null))
         val request = urlRequest(start, close)
@@ -627,10 +669,10 @@ private class RouteFileScan(
      */
     private fun urlRequest(start: Int, close: Int): String? {
         val chained = REQUEST_CHAIN.find(file.masked.substring(close + 1).take(128))
-        val (action, actionOffset) = if (chained != null) chained.groupValues[1] to close + 1 + chained.groups[1]!!.range.first
+        val (action, actionOffset, expression) = if (chained != null) Triple(chained.groupValues[1], close + 1 + chained.groups[1]!!.range.first, start)
         else variableRequest(start, close) ?: return null
         if (action != "openConnection") return "GET"
-        return connectionMethod(actionOffset) ?: METHOD_DYNAMIC
+        return connectionMethod(expression, actionOffset) ?: METHOD_DYNAMIC
     }
 
     /** URL 식이 곧바로 호출 인자이거나, 담은 변수가 같은 함수의 다른 호출 인자로 넘어가는지 본다. */
@@ -644,13 +686,13 @@ private class RouteFileScan(
         return Regex("[(,]\\s*${Regex.escape(name)}\\s*[,)]").containsMatchIn(file.masked.substring(close, end.coerceAtMost(file.masked.length)))
     }
 
-    /** `val url = URL(...)` 뒤의 `url.openConnection()` 같은 요청을 같은 함수에서 찾는다. 반환 위치는 동작 이름이다. */
-    private fun variableRequest(start: Int, close: Int): Pair<String, Int>? {
+    /** `val url = URL(...)` 뒤의 `url.openConnection()` 같은 요청을 같은 함수에서 찾는다. 동작 이름, 그 위치, 요청 식의 시작이다. */
+    private fun variableRequest(start: Int, close: Int): Triple<String, Int, Int>? {
         val name = assignedName(start) ?: return null
         val function = file.enclosingFunction(start) ?: return null
-        val pattern = Regex("\\b${Regex.escape(name)}\\s*(?:\\?|!!)?\\s*\\.\\s*(openConnection|openStream|readText|readBytes)\\s*\\(")
+        val pattern = Regex("\\b${Regex.escape(name)}\\s*(?:\\?|!!)?\\s*\\.\\s*$REQUEST_ACTION")
         val found = pattern.find(file.masked.substring(0, function.end.coerceAtMost(file.masked.length)), close) ?: return null
-        return found.groupValues[1] to found.groups[1]!!.range.first
+        return Triple(found.groupValues[1], found.groups[1]!!.range.first, found.range.first)
     }
 
     /** [offset]의 식을 대입받는 변수 이름이다(`val url =`, `URL url =`). 줄바꿈 뒤로 이어진 대입도 따라간다. */
@@ -673,17 +715,26 @@ private class RouteFileScan(
     /**
      * 연결 객체의 `requestMethod`/`setRequestMethod`와 `doOutput`으로 동사를 정한다. 다른 객체의 대입은
      * 무시하고, 이 연결의 대입이 하나라도 조건부이거나 값이 서로 다르면 증명하지 못한 것(null)이다.
-     * 이 연결의 대입이 없으면 라이브러리 기본값 GET이다.
+     * 이 연결의 대입이 없으면 라이브러리 기본값(GET, `doOutput`이면 POST)이다. 기본값은 연결의 쓰임을 모두 본 때만 낸다 — 필드·반환값·
+     * 인자로 나간 연결은 다른 곳에서 동사가 바뀔 수 있다([UrlConnectionUses]).
+     *
+     * @param expression 연결을 여는 식(`URL(…)` 또는 URL 변수)의 시작이다
      */
-    private fun connectionMethod(actionOffset: Int): String? {
-        val statement = statementStart(actionOffset)
-        val connection = CONNECTION_NAME.find(file.masked.substring(statement, actionOffset))?.groupValues?.get(1)
-        val end = file.enclosingFunction(actionOffset)?.end ?: file.masked.length
+    private fun connectionMethod(expression: Int, actionOffset: Int): String? {
+        val statement = expressionStatement(expression)
+        val assigned = CONNECTION_NAME.find(file.masked.substring(statement, expression))
+        val connection = assigned?.groupValues?.get(2)
+        val function = file.enclosingFunction(actionOffset)
+        val end = function?.end ?: file.masked.length
+        val local = connection?.takeIf {
+            function != null && (assigned.groupValues[1].isNotEmpty() || !assigned.value.trimStart().startsWith("this") && declaredLocally(it, function, statement))
+        }
         val region = file.masked.substring(0, end.coerceAtMost(file.masked.length))
         fun ours(match: MatchResult) = belongsToConnection(match.range.first, connection)
         fun proven(match: MatchResult) = unconditional(statement, actionOffset, match.range.first, connection)
         val assignments = METHOD_ASSIGNMENT.findAll(region, actionOffset).filter(::ours).toList()
         if (assignments.isEmpty()) {
+            if (!connectionUses.complete(statement, actionOffset, local, end)) return null
             val output = DO_OUTPUT.findAll(region, actionOffset).filter(::ours).toList()
             return when {
                 output.isEmpty() -> "GET"
@@ -698,6 +749,27 @@ private class RouteFileScan(
         }
         val verb = values.distinct().singleOrNull()?.takeIf { it in RouteUrlRules.VERBS } ?: return null
         return verb.takeIf { assignments.all(::proven) }
+    }
+
+    /** `HttpURLConnection c = null;` 뒤 `c = …`처럼 [name]을 같은 함수에서 먼저 선언했는지 본다. */
+    private fun declaredLocally(name: String, function: RouteFunctionDecl, before: Int): Boolean =
+        Regex("\\b(?!return\\b)[A-Za-z_][\\w.]*\\s+${Regex.escape(name)}\\s*[:=;]")
+            .containsMatchIn(file.masked.substring(function.bodyStart.coerceIn(0, before), before))
+
+    /** [expression]을 담은 문장의 시작이다. 한 줄에 여러 문장을 쓴 블록(`fun f() { val c = …; … }`)은 `{`·`;`·`->`에서 끊는다. */
+    private fun expressionStatement(expression: Int): Int {
+        val lineStart = statementStart(expression)
+        var depth = 0
+        for (index in expression - 1 downTo lineStart) {
+            when (file.masked[index]) {
+                ')', ']', '}' -> depth++
+                '(', '[' -> if (depth > 0) depth--
+                '{' -> if (depth > 0) depth-- else return index + 1
+                ';' -> if (depth == 0) return index + 1
+                '>' -> if (depth == 0 && index > lineStart && file.masked[index - 1] == '-') return index + 1
+            }
+        }
+        return lineStart
     }
 
     /** 대입의 수신자가 다른 이름의 객체면(`other.requestMethod`) 이 연결의 대입이 아니다. */
@@ -724,7 +796,7 @@ private class RouteFileScan(
         }
         val localStart = maxOf(file.masked.lastIndexOf('\n', offset - 1), file.masked.lastIndexOf(';', offset - 1), opens.lastOrNull() ?: -1) + 1
         val local = file.masked.substring(localStart, offset).replace(QUALIFIER_NOISE, "")
-        val ownReceiver = connection != null && local == "$connection."
+        val ownReceiver = connection != null && (local == "$connection." || local == "this.$connection.")
         return when (opens.size) {
             0 -> ownReceiver
             1 -> (ownReceiver || local in SCOPE_RECEIVERS) && scopedOnConnection(statement, actionOffset, opens.single(), connection)
@@ -739,7 +811,7 @@ private class RouteFileScan(
         val header = file.masked.substring(statement, brace)
         val segment = header.substring(maxOf(header.lastIndexOf('\n'), header.lastIndexOf(';')) + 1)
         val name = Regex.escape(connection)
-        return Regex("^\\s*(?:$name\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)|with\\s*\\(\\s*$name\\s*\\))\\s*$").matches(segment)
+        return Regex("^\\s*(?:(?:this\\s*\\.\\s*)?$name\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)|with\\s*\\(\\s*(?:this\\s*\\.\\s*)?$name\\s*\\))\\s*$").matches(segment)
     }
 
     // ---- Retrofit ----
@@ -1016,10 +1088,18 @@ private class RouteFileScan(
             "(?:\\b(?:fun|class|object|interface|typealias|constructor)\\s+(?:<[^>]*>\\s*)?(?:[\\w.<>?]+\\.)?|@|(?<!\\?):\\s*|\\bimport\\s+[\\w.]*)$",
         )
         val URL_CALL = Regex("(?<![\\w.])(?:new\\s+)?(?:java\\.net\\.)?URL\\s*\\(")
-        val REQUEST_CHAIN = Regex("^\\s*(?:\\?|!!)?\\s*\\.\\s*(openConnection|openStream|readText|readBytes)\\s*\\(")
+        val URI_CALL = Regex("(?<![\\w.])(?:new\\s+)?(?:java\\.net\\.)?URI\\s*(?:\\.\\s*create\\s*)?\\(")
+        val TO_URL_CALL = Regex("\\s*(?:\\?|!!)?\\s*\\.\\s*toURL\\s*\\(\\s*\\)")
+        val TO_URL = Regex("(?:(?<![\\w.])[A-Za-z_]\\w*|\\))\\s*(?:\\?|!!)?\\s*\\.\\s*toURL\\s*\\(\\s*\\)")
+        val FILE_URI = Regex("\\btoURI\\s*\\(\\s*\\)$")
+
+        /** URL 값에서 요청을 보내는 동작이다. Kotlin은 `getContent()`를 `content`로도 부른다. */
+        const val REQUEST_ACTION = "((?:openConnection|openStream|readText|readBytes|getContent)(?=\\s*\\()|content\\b(?!\\s*\\())"
+        val REQUEST_CHAIN = Regex("^\\s*(?:\\?|!!)?\\s*\\.\\s*$REQUEST_ACTION")
         val ASSIGNED_NAME = Regex("(?:\\b(?:val|var)\\s+|\\bURL\\s+)([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?]+\\s*)?=\\s*(?:new\\s+)?$")
         val METHOD_ASSIGNMENT = Regex("(?:\\brequestMethod\\s*=(?!=)|\\bsetRequestMethod\\s*\\()")
-        val CONNECTION_NAME = Regex("^\\s*(?:(?:val|var)\\s+|[A-Za-z_][\\w.<>]*\\s+)([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?<>]+\\s*)?=(?!=)")
+        /** 연결을 담는 이름이다. 첫 그룹이 비면 지역 선언이 아니라 이미 있는 변수나 필드(`conn =`, `this.conn =`)의 대입이다. */
+        val CONNECTION_NAME = Regex("^\\s*(?!(?:else|do|return|throw)\\b)(?:((?:val|var)\\s+|(?:final\\s+)?[A-Za-z_][\\w.<>]*\\s+)|this\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?<>]+\\s*)?=(?!=)")
         val RECEIVER_BEFORE = Regex("([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*$")
         val CHAINED_SCOPE = Regex("^openConnection\\s*\\(\\s*\\)(?:\\s*as\\??\\s*[\\w.]+)?\\s*\\)?\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)\\s*$")
         val SCOPE_RECEIVERS = setOf("", "this.", "it.")

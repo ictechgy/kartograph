@@ -14,8 +14,11 @@ internal data class SqlRelation(val name: String, val keyword: Int)
  * 그 외엔 식별자 문자열과 단일 기호 토큰만 만든다.
  * `;`는 문장 경계로, `{}`·`$`·`?`·`:`·`@` 같은 플레이스홀더 기호는 미해석
  * 피연산자 계수를 위해 토큰으로 남긴다.
+ *
+ * 문자열 안의 `\'`가 escape인지(MySQL) 끝 따옴표인지(표준 SQL)는 문장만으로 알 수 없다. `ESCAPE '\'`의 인자는 어느 쪽이든 한 글자
+ * 문자열이므로 그대로 읽고, 나머지는 escape로 본다. 문자열이 닫히지 않은 채 끝나면 그 안에 먹힌 글을 [onUnclosed]로 넘긴다.
  */
-internal fun lexSql(text: String): List<SqlToken> {
+internal fun lexSql(text: String, onUnclosed: (String) -> Unit = {}): List<SqlToken> {
     val tokens = mutableListOf<SqlToken>()
     var i = 0
     while (i < text.length) {
@@ -43,16 +46,25 @@ internal fun lexSql(text: String): List<SqlToken> {
                 i += 2
             }
             c == '\'' -> {
+                if (text.startsWith("'\\'", i) && text.getOrNull(i + 3) != '\'' &&
+                    tokens.lastOrNull()?.let { !it.quoted && it.text.equals("escape", true) } == true
+                ) {
+                    i += 3
+                    continue
+                }
                 // 문자열 리터럴은 이름이 아니다 — '' 와 \' 는 escape다.
+                val content = i + 1
+                var closed = false
                 i += 1
                 while (i < text.length) {
                     when {
                         text[i] == '\\' -> { i += 2; continue }
                         text[i] == '\'' && text.getOrNull(i + 1) == '\'' -> { i += 2; continue }
-                        text[i] == '\'' -> { i += 1; break }
+                        text[i] == '\'' -> { i += 1; closed = true; break }
                         else -> i++
                     }
                 }
+                if (!closed) onUnclosed(text.substring(content))
             }
             else -> {
                 if (c == '.' || c == ',' || c == '(' || c == ')' || c == ';' ||
@@ -66,6 +78,8 @@ internal fun lexSql(text: String): List<SqlToken> {
     }
     return tokens
 }
+
+private val SQL_WORD = Regex("[A-Za-z]+")
 
 /**
  * SQL 문을 여는 강한 동사 표다 — 관계 키워드와 겹치는 update·truncate는
@@ -96,7 +110,12 @@ internal fun looksLikeSql(text: String, strict: Boolean = false): Boolean {
  * 관계가 아니다(persistence 생산자 공통 규칙, [SqlRelationContext]).
  */
 internal fun sqlRelations(text: String, strict: Boolean = false): Pair<List<SqlRelation>, Int> {
-    val tokens = lexSql(text)
+    var unresolved = 0
+    // 닫히지 않은 문자열에 관계 키워드가 먹혔으면 읽지 못한 관계가 있다. `LIKE '%`처럼 이어 붙이기 전의 조각이나 산문의 `don't`는
+    // 숨긴 관계가 없으므로 세지 않는다.
+    val tokens = lexSql(text) { hidden ->
+        if (SQL_WORD.findAll(hidden).any { isRelationKeyword(it.value) && (!strict || it.value == it.value.uppercase()) }) unresolved++
+    }
     val context = SqlRelationContext(tokens)
     val out = mutableListOf<SqlRelation>()
     // 같은 키워드의 피연산자 목록 안에서만 중복을 막는다(`FROM a, a`).
@@ -104,7 +123,6 @@ internal fun sqlRelations(text: String, strict: Boolean = false): Pair<List<SqlR
     // `INSERT INTO t`는 각각 사실이어야 한다.
     val seen = mutableSetOf<String>()
     val consumed = BooleanArray(tokens.size) // 이름·별칭·수식어로 소비된 토큰
-    var unresolved = 0
     // strict 모드는 게이트 없이 스캔하는 문자열 리터럴용이다 — 관계 키워드와
     // 동사가 모두 대문자일 때만 발화해 "Select an option from the menu" 같은
     // 산문이 관계 사실을 만들지 않게 한다.

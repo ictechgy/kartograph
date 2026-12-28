@@ -11,7 +11,10 @@ import dev.kartograph.index.SpringSourceSyntax.AnnotationToken
  */
 internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
     private val depthCache = HashMap<String, SpringSourceSyntax.Depths>()
-    private val headers: List<TypeHeader> = files.flatMap { file -> file.types.mapNotNull { header(file, it) } }
+    private val callShapes = HashMap<String, List<MatchResult>>()
+    private val headers: List<TypeHeader> = files.flatMap { file ->
+        file.types.mapIndexedNotNull { index, type -> header(file, type, file.types.getOrNull(index - 1)?.start ?: 0) }
+    }
     private val typesByName: Map<String, TypeHeader> = headers.associateBy { it.name }
     private val constants: Map<String, ConstantDefinition> = collectConstants()
     private val values = SpringSourceValues(this)
@@ -54,9 +57,10 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
 
     // ---- 타입 머리 ----
 
-    private fun header(file: RouteSourceFile, decl: RouteTypeDecl): TypeHeader? {
+    /** @param previous 파일에서 바로 앞 타입 선언의 시작이다. 그보다 앞의 어노테이션·수식어는 이 선언의 것이 아니다 */
+    private fun header(file: RouteSourceFile, decl: RouteTypeDecl, previous: Int): TypeHeader? {
         val keyword = if (decl.start > 0 && file.masked[decl.start - 1] == '@') decl.start - 1 else decl.start
-        val segment = SpringSourceSyntax.segmentStart(file.masked, keyword)
+        val segment = SpringSourceSyntax.segmentStart(file.masked, keyword, previous)
         val modifiers = topLevelWords(file.masked, segment, keyword)
         val chain = file.enclosingTypes(decl.start).filter { it !== decl }.map { it.name }
         val name = (listOf(file.packageName).filter(String::isNotEmpty) + chain + decl.name).joinToString(".")
@@ -248,13 +252,15 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
     private fun kotlinFunctions(header: TypeHeader): List<SpringMethod> {
         val file = header.file
         val depths = depthsOf(file)
-        return KOTLIN_FUN.findAll(file.masked).filter { atMemberDepth(header, depths, it.range.first) }.mapNotNull { match ->
+        val functions = callShapes.getOrPut(file.relative) { KOTLIN_FUN.findAll(file.masked).toList() }
+        return functions.asSequence().withIndex().filter { atMemberDepth(header, depths, it.value.range.first) }.mapNotNull { (index, match) ->
             val open = file.masked.indexOf('(', match.range.last).takeIf { it >= 0 } ?: return@mapNotNull null
             val headerText = file.masked.substring(match.range.last + 1, open)
             if (!FUN_HEADER.matches(headerText)) return@mapNotNull null
             val name = IDENTIFIER_TAIL.find(headerText.trimEnd())?.value ?: return@mapNotNull null
             val close = balancedEnd(file, open).takeIf { it > open } ?: return@mapNotNull null
-            val segment = SpringSourceSyntax.segmentStart(file.masked, match.range.first)
+            // 본문 없는 함수가 줄지어 있으면 구간이 앞 함수들까지 늘어난다. 앞 `fun`에서 끊는다.
+            val segment = SpringSourceSyntax.segmentStart(file.masked, match.range.first, functions.getOrNull(index - 1)?.range?.first ?: 0)
             val modifiers = topLevelWords(file.masked, segment, match.range.first)
             val tokens = SpringSourceSyntax.annotations(file, segment, match.range.first)
             SpringMethod(name, null, parameterCount(file, open, close), tokens.map { annotation(it, file) },
@@ -274,7 +280,7 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
                 '{' -> if (depth <= 0) return true
                 '=' -> if (depth <= 0) return true
                 '}', ';' -> if (depth <= 0) return false
-                '\n' -> if (depth <= 0 && !file.masked.substring(index + 1).trimStart().let { it.startsWith("{") || it.startsWith("=") || it.startsWith(":") }) {
+                '\n' -> if (depth <= 0 && file.masked.getOrNull(file.masked.indexOfFirstNonWhitespace(index + 1)).let { it == null || it !in "{=:" }) {
                     val before = file.masked.substring(from, index)
                     if (!before.trimEnd().endsWith(":")) return false
                 }
@@ -288,7 +294,8 @@ internal class SpringSourceReader(private val files: List<RouteSourceFile>) {
         val file = header.file
         val depths = depthsOf(file)
         val simpleName = header.decl.name
-        return JAVA_CALL_SHAPE.findAll(file.masked).filter { atMemberDepth(header, depths, it.range.first) }.mapNotNull { match ->
+        val shapes = callShapes.getOrPut(file.relative) { JAVA_CALL_SHAPE.findAll(file.masked).toList() }
+        return shapes.asSequence().filter { atMemberDepth(header, depths, it.range.first) }.mapNotNull { match ->
             val name = match.groupValues[1]
             if (name in JAVA_KEYWORDS || name == simpleName || !precededByType(file.masked, match.range.first)) return@mapNotNull null
             val open = match.range.last
