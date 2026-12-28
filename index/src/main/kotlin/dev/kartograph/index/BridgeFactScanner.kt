@@ -30,7 +30,8 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         val facts = mutableListOf<BridgeFact>()
         val stats = ScanStats()
         val sources = mutableListOf<Path>()
-        ProjectTraversal.walkSources(projectRoot) { sources.add(it) }
+        val exclusions = SourceExclusions()
+        ProjectTraversal.walkSources(projectRoot, exclusions = exclusions) { sources.add(it) }
         sources.sorted().forEach { scanFile(it, facts, stats) }
         val ordered = facts.sortedWith(compareBy({ it.location.path }, { it.location.line }, { it.kind }, { it.method.orEmpty() }))
         val filtered = targetFilter?.let { target -> ordered.filter { it.target == target } } ?: ordered
@@ -57,7 +58,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 "unscanned-method-handlers: ${stats.unscannedHandlers} handler callback(s) are not inline lambdas",
             )
             if (stats.unscannedConditions > 0) add(
-                "unscanned-method-conditions: ${stats.unscannedConditions} inline handler scope(s) exceed leading direct braced literal method equality support",
+                "unscanned-method-conditions: ${stats.unscannedConditions} inline handler scope(s) have method conditions beyond literal `when` branches and leading direct braced literal equality",
             )
             if (stats.unresolvedWrites.isNotEmpty()) add(
                 "unresolved-channel-writes: ${stats.unresolvedWrites.size} observed write site(s) invalidate channel receiver/name bindings: " +
@@ -84,6 +85,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             )
             val omitted = ordered.size - filtered.size
             if (targetFilter != null && omitted > 0) add("target-filter: omitted $omitted fact(s) outside --target $targetFilter")
+            addAll(exclusions.limitations())
         }
         return BridgeFactsDocument(
             generatedAt = bridgeTimestamp(generatedAt?.let(Instant::parse) ?: Instant.now()),
@@ -117,8 +119,7 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         val flutterChannels = mutableListOf<ChannelBinding>()
         var pendingChainedChannel: Channel? = null
         var pendingChannel: PendingChannel? = null
-        val handlerScopes = ArrayDeque<HandlerScope>()
-        val methodScopes = ArrayDeque<MethodScope>()
+        val handlerBodies = sortedMapOf<Int, Channel>()
         var pendingReactModule: String? = null
         var reactScope: ReactScope? = null
         var pendingReactMethod = false
@@ -378,11 +379,12 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 stats.unscannedHandlers++
                 return
             }
-            // 기존 when 경로는 줄별 깊이를 사용한다. 다음 줄에서 여는 lambda는 그 줄까지의 깊이를 반영한다.
-            val prefix = maskedSourceCode.substring(lineStarts[lineNumber - 1], openingBrace + 1)
-            val openingLine = lineStarts.binarySearch(openingBrace).let { if (it >= 0) it else -it - 2 } + 1
-            handlerScopes.addLast(HandlerScope(channel, braceDepth + braceDelta(prefix), openingLine))
-            val conditions = scanMethodChannelConditions(sourceCode, maskedSourceCode, openingBrace)
+            handlerBodies.putIfAbsent(openingBrace, channel)
+        }
+        // 안쪽 처리기의 조건을 바깥 채널에 붙이지 않도록 파일의 처리기 람다를 모두 모은 뒤 읽는다.
+        fun emitHandledMethods() = handlerBodies.forEach { (openingBrace, channel) ->
+            val conditions = scanMethodChannelWhens(sourceCode, maskedSourceCode, openingBrace, handlerBodies.keys,
+                scanMethodChannelConditions(sourceCode, maskedSourceCode, openingBrace))
             stats.unscannedConditions += conditions.unsupported
             conditions.methods.forEach { method ->
                 val zeroBased = lineStarts.binarySearch(method.offset).let { if (it >= 0) it else -it - 2 }
@@ -522,31 +524,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                 registerHandler(channel, lineStarts[zeroBased] + code.indexOf("setMethodCallHandler", match.range.first), lineNumber, line)
             }
 
-            val handler = handlerScopes.lastOrNull()?.takeIf { lineNumber >= it.openingLine }
-            if (handler != null) {
-                METHOD_WHEN.findAll(code).forEach { match ->
-                    val openingBrace = code.indexOf('{', match.range.first)
-                    val depth = braceDepth + braceDelta(maskedCode.substring(0, openingBrace + 1))
-                    methodScopes.addLast(MethodScope(handler.channel, depth))
-                    WHEN_METHOD.findAll(code.substring(openingBrace + 1)).forEach { methodMatch ->
-                        val method = methodMatch.groupValues[1]
-                        facts += fact("method-handle", handler.channel.value, method, handler.channel.dynamic, relative, lineNumber, line, method, "flutter")
-                    }
-                }
-                val methodScope = methodScopes.lastOrNull()
-                if (methodScope != null && braceDepth == methodScope.depth &&
-                    !METHOD_WHEN.containsMatchIn(code) && !ANY_WHEN.containsMatchIn(code)
-                ) {
-                    WHEN_METHOD.findAll(code).forEach { match ->
-                        val method = match.groupValues[1]
-                        facts += fact(
-                            "method-handle", methodScope.channel.value, method, methodScope.channel.dynamic,
-                            relative, lineNumber, line, method, "flutter",
-                        )
-                    }
-                }
-            }
-
             REACT_MODULE.find(code)?.let { match ->
                 pendingReactModule = match.groupValues[1]
                 facts += fact(
@@ -635,11 +612,10 @@ public class BridgeFactScanner(private val projectRoot: Path) {
                     expoScope = null
                 }
             }
-            while (methodScopes.lastOrNull()?.let { braceDepth < it.depth } == true) methodScopes.removeLast()
-            while (handlerScopes.lastOrNull()?.let { lineNumber >= it.openingLine && braceDepth < it.depth } == true) handlerScopes.removeLast()
             reactScope?.let { scope -> if (braceDepth < scope.depth) reactScope = null }
             if (code.isNotBlank()) previousCode = code
         }
+        emitHandledMethods()
         // 파일이 클래스 선언 중간에 끝나도 그동안 모은 DSL 증거는 버리지 않는다.
         expoScope?.let { emitExpoModule(it, facts, relative) }
         // JNI 표식은 문자열이 마스킹된 전체 뷰에서 판정한다 — 문자열 안의
@@ -830,10 +806,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
 
     private data class CompletedCall(val arguments: List<String>, val remainder: String)
 
-    private data class HandlerScope(val channel: Channel, val depth: Int, val openingLine: Int)
-
-    private data class MethodScope(val channel: Channel, val depth: Int)
-
     private data class ReactScope(val channel: String, val depth: Int)
 
     private data class PendingExpoClass(val className: String, val line: Int, val source: String)
@@ -984,9 +956,6 @@ public class BridgeFactScanner(private val projectRoot: Path) {
         val CHANNEL_WRITE = Regex("(?<![\\w.])((?:[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\?\\.|\\.)\\s*)*)([A-Za-z_][A-Za-z0-9_]*)\\s*[+*/%\\-]?=(?!=|>)")
         val METHOD_CHANNEL_CALL = Regex("\\bMethodChannel\\s*\\(")
         val SET_HANDLER = Regex("(?<![\\w.])((?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)*[A-Za-z_][A-Za-z0-9_]*)\\s*(?:!!|\\?)?\\s*\\.\\s*setMethodCallHandler\\s*(?:\\(|\\{)")
-        val WHEN_METHOD = Regex("\\\"([^\\\"]+)\\\"\\s*->")
-        val METHOD_WHEN = Regex("\\bwhen\\s*\\(\\s*[A-Za-z_][A-Za-z0-9_]*\\.method\\s*\\)\\s*\\{")
-        val ANY_WHEN = Regex("\\bwhen\\s*\\(")
         val CHAINED_SUFFIX = Regex("^\\s*\\.\\s*setMethodCallHandler\\s*(?:\\(|\\{)")
         val REACT_MODULE = Regex("@ReactModule\\s*\\(\\s*name\\s*=\\s*\\\"([^\\\"]+)\\\"")
         val REACT_METHOD = Regex("@ReactMethod\\b")

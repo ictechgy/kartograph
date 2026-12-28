@@ -43,8 +43,10 @@ Flutter `MethodChannel` 등록·method handler와 React Native `@ReactModule`·`
 그 밖의 문장을 만나면 남은 if 수집을 중단하고 `unscanned-method-conditions`로 해당 callback scope를
 센다. 새 줄만으로 문장의 소유권을 추측하지 않아 while·대입식·로컬 함수·중괄호 없는 조건의 내부 if를
 직접 라우트로 승격하지 않는다. 중첩 함수·lambda·분기 안의 if는 직접 라우트 범위 밖이며, 이 한계 개수는
-전체 소스의 누락 개수가 아니다. `when (call.method)`의 기존
-리터럴 분기는 유지한다. `setMethodCallHandler(null)`은 해제이므로 등록 사실이나 미스캔 콜백으로 세지
+전체 소스의 누락 개수가 아니다. `when (call.method)`는 처리기 몸체 전체에서 가지를 읽는다. 쉼표로 나눈 조건은 줄이
+바뀌어도 각각 메서드로 내고, 상수·이어 붙인 식·보간처럼 단일 문자열 리터럴이 아닌 조건과 `when (val m = call.method)`처럼 다른 식으로
+감싼 대상은 확정하지 않고 같은 `unscanned-method-conditions`로 센다. `if`와 `when` 어디서도 메서드를 읽지 못했는데 호출 객체를 쓰는
+처리기도 센다. `setMethodCallHandler(null)`은 해제이므로 등록 사실이나 미스캔 콜백으로 세지
 않는다. 이름 lookup은 lexical block과 알려진 동명 선언·함수/catch/lambda 매개변수를 지킨다. 단순 lambda
 header에서 타입 표기가 섞여도 모든 매개변수 이름을 shadowing에 반영하며, 일부 이름만 읽히는 복잡한 header는
 미지원 binding으로 남긴다. 타입을 증명하지 못한 lambda/DSL 경계를 가로질러 `this`나 암시적 receiver의 바깥
@@ -79,8 +81,9 @@ accessor·labelled `this`·미해석 class/object/함수 header·한 줄의 여�
 `abstract` 클래스는 인스턴스화할 수 없어 모듈로 읽지 않는다. 여러 줄 `"""` raw string이나 보간 안의
 중첩 따옴표 안에 있는 `{`/`}`는 줄 단위 깊이 추적을 어긋나게 할 수 있다(Flutter 경로와 같은 기존 한계) —
 해당 파일의 Expo 사실은 dynamic으로 남거나 누락될 수 있다.
-문서의 `project`는 현재 입력 root의 canonical POSIX 절대경로이고 모든 위치는 project-relative다. build, test source set,
-`node_modules`, worktree 복제본은 제외한다.
+문서의 `project`는 현재 입력 root의 canonical POSIX 절대경로이고 모든 위치는 project-relative다. build 산출물, test source set,
+`node_modules`, worktree 복제본은 제외한다. `build`·`out`은 앞에 `src`가 있으면 패키지 이름으로 보고 읽으며, 빌드 파일 옆의 산출물이 아닌
+곳에서 `src` 없이 만나 건너뛴 소스는 `excluded-output-sources:`로, 2 MiB를 넘어 읽지 않은 소스는 `oversized-source-files:`로 센다.
 
 `kartograph bridges --project <root> --target flutter --messages`는 Kotlin/JVM Flutter
 `BasicMessageChannel`의 실제 `setMessageHandler` 등록만 bridge-facts v2로 출력한다. Kotlin 송신

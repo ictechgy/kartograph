@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `bridges`가 Flutter 처리기의 `when (call.method)`를 줄이 아니라 가지 단위로 읽는다. 쉼표로 나눈 조건 중 일부만 나오거나 가지 안의
+  다른 `"문자열" ->`가 메서드로 확정됐다. 단일 문자열 리터럴이 아닌 조건과 메서드를 읽지 못한 처리기는 `unscanned-method-conditions:`로 센다.
+- 소스 스캐너(`bridges`·`routes`·`schema`)가 `src` 아래의 `build`·`out` 패키지를 산출물로 보고 버리지 않는다. `src` 밖의 `build`·`out`에서
+  건너뛴 소스는 `excluded-output-sources:`로 알린다. 빌드 파일 옆의 산출물 디렉터리는 지금처럼 세지 않고 제외한다.
+- `routes --role client`가 `HttpURLConnection`의 기본 동사를 연결의 모든 쓰임을 본 때만 확정한다. 연결을 다른 함수에 넘기거나 돌려주면
+  `methodDynamic`이므로, `GET`·`POST`로 확정되던 일부 사실이 바뀔 수 있다. 필드에 담은 연결의 `requestMethod`와 한 줄에 쓴 여러 문장도 읽는다.
+- `routes --role client`가 `URI(…).toURL()`·`URI.create(…).toURL()`과 `getContent()` 요청을 읽고, 모르는 모양으로 만든 URL 요청을
+  `route-call-coverage:`로 센다. 전에는 표시 없이 빠졌다.
+- `schema`가 Exposed의 `name =` 인자와 기본 테이블 이름(객체 이름에서 끝의 `Table`을 뗀 것)을 따른다. 이름이 상수나 식이면 객체 이름으로
+  확정하지 않고 dynamic으로 남긴다.
+- `schema`가 단순 이름이 같은 Room 엔티티와 Exposed 객체를 같은 파일·import·패키지로 구분한다. 전에는 다른 패키지의 테이블로 확정됐다.
+- `schema`가 Room 컬럼이 아닌 멤버(`@Ignore`·`@Relation`, `static`·`transient`, backing field가 없는 속성)를 컬럼으로 내지 않는다.
+  `@Embedded` 멤버는 `unexpanded-embedded-columns:`로 센다.
+- `schema`가 SQL의 `ESCAPE '\'` 뒤에 오는 관계를 읽는다. 닫히지 않은 문자열이 관계 키워드를 가리면 미해석 관계로 센다. 자매 도구와
+  공유하는 conformance vector(`sql-relations.json`)에는 이 사례가 아직 없다. vector는 isthmus에서 따로 맞춘다.
+- 몸체 없는 선언이나 엔티티가 수천 개인 파일에서 `routes --role server`와 `schema`의 시간이 제곱 이상으로 늘지 않는다. 2 MiB를 넘는
+  소스는 읽지 않고 `oversized-source-files:`로 센다.
+
 ## [0.27.0] - 2026-12-25
 
 ### Fixed

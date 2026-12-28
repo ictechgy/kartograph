@@ -36,11 +36,14 @@ internal object SpringSourceSyntax {
     /**
      * [position] 앞에서 같은 깊이의 `;`·`{`·`}`를 거꾸로 찾아 선언 머리가 시작하는 위치를 돌려준다.
      * 괄호 안(어노테이션 인자 배열의 중괄호 등)은 건너뛴다.
+     *
+     * @param floor 더 거슬러 올라가지 않는 위치다. 앞 선언의 키워드를 주면 몸체 없는 선언이 줄지어 있어도 구간이 앞 선언들까지 늘지
+     *   않는다. 앞 선언의 어노테이션과 수식어는 이 선언의 것이 아니다
      */
-    fun segmentStart(masked: String, position: Int): Int {
+    fun segmentStart(masked: String, position: Int, floor: Int = 0): Int {
         var paren = 0
         var index = position - 1
-        while (index >= 0) {
+        while (index >= floor) {
             when (masked[index]) {
                 ')', ']' -> paren++
                 '(', '[' -> paren--
@@ -48,7 +51,7 @@ internal object SpringSourceSyntax {
             }
             index--
         }
-        return 0
+        return floor
     }
 
     /**
@@ -83,10 +86,10 @@ internal object SpringSourceSyntax {
 
     private class Located(val token: AnnotationToken, val end: Int)
 
-    private val ANNOTATION_NAME = Regex("\\G@(?:([A-Za-z]+):)?([A-Za-z_][\\w.]*)")
+    private val ANNOTATION_NAME = Regex("@(?:([A-Za-z]+):)?([A-Za-z_][\\w.]*)")
 
     private fun annotationAt(file: RouteSourceFile, at: Int): Located? {
-        val match = ANNOTATION_NAME.find(file.masked, at) ?: return null
+        val match = ANNOTATION_NAME.matchAt(file.masked, at) ?: return null
         val name = match.groupValues[2].trimEnd('.')
         if (name == "interface" || match.groupValues[1] == "file") return null
         // Java는 이름과 `(` 사이 줄바꿈을 허용한다. Kotlin은 줄바꿈 뒤 괄호를 인자로 읽지 않는다.
@@ -98,11 +101,12 @@ internal object SpringSourceSyntax {
         return Located(token, close + 1)
     }
 
-    private val DECLARATION_KEYWORD = Regex("\\G(?:val|var|fun|class|object|interface|init|constructor|typealias)\\b")
+    // 그 자리만 본다. find는 맞지 않으면 파일 끝까지 다시 훑어 글자마다 파일 크기만큼 일한다.
+    private val DECLARATION_KEYWORD = Regex("(?:val|var|fun|class|object|interface|init|constructor|typealias)\\b")
 
     private fun startsDeclarationKeyword(masked: String, index: Int): Boolean =
         (index == 0 || !masked[index - 1].isLetterOrDigit() && masked[index - 1] != '_' && masked[index - 1] != '@') &&
-            DECLARATION_KEYWORD.find(masked, index) != null
+            DECLARATION_KEYWORD.matchAt(masked, index) != null
 
     /**
      * 최상위 쉼표로 인자를 나눈다. `()`·`[]`·`{}` 안과 문자열 안의 쉼표는 나누지 않는다 — Java 배열 값

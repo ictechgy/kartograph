@@ -13,7 +13,8 @@ internal class ReactNativeEventScanner(private val projectRoot: Path) {
     fun scan(generatedAt: String?, graph: CodeGraph?): BridgeFactsDocument {
         val root = projectRoot.toRealPath()
         val files = mutableListOf<Path>()
-        ProjectTraversal.walkSources(root) { files.add(it) }
+        val exclusions = SourceExclusions()
+        ProjectTraversal.walkSources(root, exclusions = exclusions) { files.add(it) }
         val attacher = graph?.let { SnapshotSymbolAttacher(it, root) }
         val facts = files.sorted().flatMap { path -> scanFile(root, path) }
             .map { fact -> attacher?.attach(fact) ?: fact }
@@ -28,6 +29,7 @@ internal class ReactNativeEventScanner(private val projectRoot: Path) {
                 add("rn-event-scan-scope: only getJSModule(RCTDeviceEventEmitter).emit calls are scanned; Expo, codegen, wrappers and emitter variables are not resolved")
                 if (missing > 0) add("missing-event-usrs: " + missing + " native event emissions lack JVM identities")
                 if (dynamic > 0) add("dynamic-event-names: " + dynamic + " native event emissions have non-literal names")
+                addAll(exclusions.limitations())
             },
         )
     }

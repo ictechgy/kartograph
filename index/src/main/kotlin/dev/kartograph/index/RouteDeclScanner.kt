@@ -39,7 +39,8 @@ public class RouteDeclScanner(
      */
     public fun scan(generatedAt: String? = null, graph: CodeGraph? = null): BridgeFactsDocument {
         val root = projectRoot.toRealPath()
-        val files = collectFiles(root)
+        val exclusions = SourceExclusions()
+        val files = collectFiles(root, exclusions)
         val config = SpringProjectConfig.read(root)
         val signals = SpringProjectSignals.of(files)
         val sources = SpringSourceReader(files).read()
@@ -54,7 +55,7 @@ public class RouteDeclScanner(
         val wholeProject = sourceRoots.isEmpty() || sourceRoots.any { it.toRealPath() == root }
         val security = SpringSecurityRoutes(files, config.bootMajor, config.securityDefaultChainReplaced, config.httpConfigurerFactories, wholeProject) { path -> config.moduleOf(path)?.root }
         val framework = SpringFrameworkRoutes(config, signals, frameworkApps(config, appRoots), emitter::requestPrefix, emitter::webStack, security).limitations()
-        val limitations = (emitter.limitations(resolver.stats) + signals.limitations(config, handlers.isNotEmpty())).map(::ServerLimitation) + framework
+        val limitations = (emitter.limitations(resolver.stats) + signals.limitations(config, handlers.isNotEmpty()) + exclusions.limitations()).map(::ServerLimitation) + framework
         return BridgeFactsDocument(
             generatedAt = bridgeTimestamp(generatedAt?.let(Instant::parse) ?: Instant.now()),
             sourceModifiedAt = files.maxOfOrNull { Files.getLastModifiedTime(root.resolve(it.relative)).toInstant() }?.let(::bridgeTimestamp),
@@ -72,10 +73,10 @@ public class RouteDeclScanner(
     }
 
     /** 스캔 루트의 source를 모아 프로젝트 기준 상대 경로 순서로 정렬한다. 테스트 소스는 포함할 때만 읽는다. */
-    private fun collectFiles(root: Path): List<RouteSourceFile> {
+    private fun collectFiles(root: Path, exclusions: SourceExclusions): List<RouteSourceFile> {
         val paths = sortedMapOf<String, Path>()
         sourceRoots.ifEmpty { listOf(root) }.forEach { sourceRoot ->
-            ProjectTraversal.walkSources(sourceRoot, includeTests = true) { path ->
+            ProjectTraversal.walkSources(sourceRoot, includeTests = true, base = root, exclusions = exclusions) { path ->
                 val real = path.toRealPath()
                 require(real.startsWith(root)) { "source root is outside the project root" }
                 if (!ProjectTraversal.isPruned(root, real)) paths[root.relativize(real).joinToString("/")] = real

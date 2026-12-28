@@ -32,7 +32,8 @@ internal class ChannelBridgeScanner(private val projectRoot: Path, private val s
         val facts = mutableListOf<BridgeFact>()
         val limitations = mutableListOf<String>()
         val files = mutableListOf<Path>()
-        ProjectTraversal.walkSources(projectRoot) { files.add(it) }
+        val exclusions = SourceExclusions()
+        ProjectTraversal.walkSources(projectRoot, exclusions = exclusions) { files.add(it) }
         val stats = ScanStats()
         files.sorted().forEach { scanFile(it, facts, stats) }
 
@@ -56,6 +57,7 @@ internal class ChannelBridgeScanner(private val projectRoot: Path, private val s
         if (stats.jniInteropSources > 0) {
             limitations += "unscanned-ffi-interop: ${stats.jniInteropSources} Kotlin/Java source file(s) declare JNI/native interop outside channel join coverage"
         }
+        limitations += exclusions.limitations()
         val newest = files.maxOfOrNull { Files.getLastModifiedTime(it).toInstant() }
         return BridgeFactsDocument(
             generatedAt = bridgeTimestamp(generatedAt?.let(Instant::parse) ?: Instant.now()),
