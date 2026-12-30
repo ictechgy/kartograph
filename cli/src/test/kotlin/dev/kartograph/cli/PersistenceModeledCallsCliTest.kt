@@ -135,4 +135,44 @@ class PersistenceModeledCallsCliTest {
         }
         assertContains(run("reach", "--help").output, "--persistence-facts")
     }
+
+    @Test
+    fun `a schema document without facts is empty evidence`(@TempDir root: Path) {
+        write(root, "app/Foo.java", "public class Foo { public int value() { return 1; } }")
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", root.resolve("classes").toString(), root.resolve("app/Foo.java").toString()))
+        val sql = "allRows:\nSELECT * FROM orders;\n"
+        val limit = 2 * 1024 * 1024
+        fun reach(size: Int): Pair<Map<*, *>, Execution> {
+            Files.writeString(root.resolve("app/Report.sq"), sql.padEnd(size))
+            val snapshot = run("snapshot", "--project", root.toString(), "--classes", root.resolve("classes").toString(), "--include-paths")
+            assertEquals(0, snapshot.status, snapshot.error)
+            val graph = root.resolve("graph.json").also { Files.writeString(it, snapshot.output) }
+            val schema = run("schema", "--project", root.toString(), "--graph-file", graph.toString())
+            assertEquals(0, schema.status, schema.error)
+            val facts = root.resolve("facts.json").also { Files.writeString(it, schema.output) }
+            return McpJsonCodec.parse(schema.output) as Map<*, *> to run("reach", "method:Foo#value()I", "--project", root.toString(),
+                "--graph-file", graph.toString(), "--persistence-facts", facts.toString())
+        }
+        val (full, fullReach) = reach(limit)
+        assertEquals("persistence", full["target"])
+        assertEquals(0, fullReach.status, fullReach.error)
+        val (empty, emptyReach) = reach(limit + 1)
+        assertEquals(null to emptyList<Any?>(), empty["target"] to empty["facts"])
+        assertTrue((empty["limitations"] as List<*>).any { (it as String).startsWith("oversized-source-files: 1 ") })
+        assertEquals(0, emptyReach.status, emptyReach.error)
+
+        // null target은 빈 facts와 함께 명시했을 때만 받는다.
+        val project = root.toRealPath().toString().replace('\\', '/')
+        listOf(
+            """{"format": "bridge-facts", "project": "$project", "facts": []}""",
+            """{"format": "bridge-facts", "target": null, "project": "$project"}""",
+            """{"format": "bridge-facts", "target": null, "project": "/elsewhere", "facts": []}""",
+            """{"format": "bridge-facts", "target": null, "project": "$project", "facts": [{"kind": "relation-use"}]}""",
+            """{"format": "bridge-facts", "target": "http", "project": "$project", "facts": []}""",
+        ).forEach { content ->
+            val bad = root.resolve("bad.json").also { Files.writeString(it, content) }
+            assertEquals(2, run("reach", "method:Foo#value()I", "--project", root.toString(), "--graph-file", root.resolve("graph.json").toString(),
+                "--persistence-facts", bad.toString()).status, content)
+        }
+    }
 }

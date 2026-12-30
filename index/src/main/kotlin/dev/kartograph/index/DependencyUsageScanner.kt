@@ -111,7 +111,8 @@ public class DependencyUsageScanner {
             val known = kotlin?.methods?.get(key)
             if (!(published || (known ?: (notPrivate(method.access) && !synthetic(method.access))))) continue
             if (method.name == "<clinit>") continue
-            val visitor = ReferenceVisitor()
+            // inline 몸체의 지역 변수 제네릭은 사용 근거일 뿐 공개 API가 아니다.
+            val visitor = ReferenceVisitor(localSignatures = false)
             if (key in kotlin?.inlineMethods.orEmpty()) {
                 method.accept(visitor)
             } else {

@@ -65,8 +65,8 @@ internal class UrlConnectionUses(private val file: RouteSourceFile, private val 
      */
     private fun usesSeen(name: String, start: Int, end: Int, ownOutput: Boolean): Boolean {
         val region = masked.substring(0, end.coerceAtMost(masked.length))
-        val self = if (name == "this") "" else "(?:this\\s*\\.\\s*)?"
-        return Regex("(?<![\\w.@])$self${Regex.escape(name)}\\b(?!\\s*@)").findAll(region, start.coerceAtMost(region.length)).all { use ->
+        // [name]은 언제나 지역 이름이거나 `this`다. `this.c`는 이름만 같은 필드라 이 연결의 쓰임이 아니다.
+        return Regex("(?<![\\w.@])${Regex.escape(name)}\\b(?!\\s*@)").findAll(region, start.coerceAtMost(region.length)).all { use ->
             useSeen(use.range.first, use.range.last + 1, ownOutput)
         }
     }

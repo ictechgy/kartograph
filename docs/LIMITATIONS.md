@@ -285,7 +285,8 @@ kartograph는 컴파일러 산출물에서 관찰한 dependency graph를 질의�
   가는 host는 모르므로 버린 base를 공급하던 인스턴스의 `baseRef`는 그대로 싣는다 — 매니페스트가 그 `baseRef`를 다른 서비스로 선언하면
   isthmus는 그 서비스로 귀속한다.
 - `java.net.URL` 요청의 기본 동사(`GET`, `doOutput`이면 `POST`)는 연결의 모든 쓰임이 아는 멤버 접근일 때만 확정한다. 연결을 다른 함수에
-  넘기거나 돌려주거나 다른 변수·필드에 담으면 `methodDynamic`이다. URL을 만드는 모양을 모르는 요청은 `route-call-coverage:`로 센다.
+  넘기거나 돌려주거나 다른 변수·필드에 담으면 `methodDynamic`이다. URL을 만드는 모양을 모르는 요청과, URL을 필드·
+  범위 함수·조건식에 담아 보낸 요청은 `route-call-coverage:`로 센다. `doOutput`에 `true`·`false`가 아닌 식을 넣어도 `methodDynamic`이다.
 - `schema`는 Room `@Embedded` 멤버를 임베드한 타입의 컬럼으로 펼치지 않고 `unexpanded-embedded-columns:`로 센다. 같은 단순 이름의 Room
   엔티티나 Exposed 객체는 같은 파일·import·패키지로 고르고, 고를 수 없으면 dynamic으로 남긴다.
 - Spring HTTP 클라이언트(`RestTemplate`·`RestClient`·`WebClient`·`@HttpExchange`) 사실도 소스 어휘 해석이다. 수신 식을 import한 타입의

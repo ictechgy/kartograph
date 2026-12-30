@@ -25,6 +25,18 @@
   공유하는 conformance vector(`sql-relations.json`)에는 이 사례가 아직 없다. vector는 isthmus에서 따로 맞춘다.
 - 몸체 없는 선언이나 엔티티가 수천 개인 파일에서 `routes --role server`와 `schema`의 시간이 제곱 이상으로 늘지 않는다. 2 MiB를 넘는
   소스는 읽지 않고 `oversized-source-files:`로 센다.
+- `routes --role client`가 URL 변수 하나로 보낸 여러 요청을 모두 읽고, 다시 대입된 변수의 경로와 동사를 앞 요청에 붙이지 않는다. 필드·범위
+  함수(`url.run { … }`)·조건식으로 고른 URL의 요청은 `route-call-coverage:`로 센다. 전에는 표시 없이 빠졌다.
+- `routes --role client`가 `file:`·`jar:`처럼 HTTP가 아닌 scheme의 URL을 서버 호출로 내지 않는다. `doOutput`에 리터럴이 아닌 값을 넣은
+  연결은 `GET`이 아니라 `methodDynamic`이다.
+- `bridges`가 처리기의 호출 객체가 아닌 값의 `when (request.method)` 가지를 Flutter 메서드로 내지 않는다. 처리기가 수천 개인 파일에서
+  시간과 메모리가 제곱으로 늘지 않는다.
+- `schema`가 Room `@Query` SQL의 테이블 이름을 그대로 쓴다. 엔티티 클래스 이름과 같은 물리 테이블을 그 엔티티의 테이블로 바꿨다.
+- `schema`가 한정한 Exposed 객체(`Tables.Users`)를 한정자까지 보고 고른다. 단순 이름만 같은 다른 객체의 테이블로 확정됐다.
+- `dependencies` 사용 분석이 지역 변수의 제네릭 타입 인자(`List<lib.Type>`)를 사용으로 읽는다. 전에는 쓰는 의존성을 미사용으로 볼 수 있었다.
+- 소스 스캐너가 `src/testDebug`·`src/integrationTest` 같은 test source set을 `routes`와 같은 규칙으로 제외한다. 건너뛴 production 소스가
+  있으면 `routes --role server`가 Spring Security 구성이 없다고 단정하지 않는다.
+- `reach`·`impact`가 사실이 0건인 `schema` 문서(`target: null`)를 `--persistence-facts`로 받는다. 전에는 오류로 끝났다.
 
 ## [0.27.0] - 2026-12-25
 

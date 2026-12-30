@@ -1,5 +1,6 @@
 package dev.kartograph.index
 
+import dev.kartograph.core.TestSourceSets
 import java.nio.file.Path
 import java.io.IOException
 import java.nio.file.Files
@@ -89,7 +90,8 @@ internal object ProjectTraversal {
         fun pruned(path: Path): Boolean = if (includeTests) isPruned(realBase, path) else isPrunedSource(realBase, path)
         Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (!pruned(dir)) return FileVisitResult.CONTINUE
+                // 변형 test 집합(`src/testDebug`)은 파일의 전체 경로로만 판정한다. `src/LoadTest/app/src/main`의 앞부분만 보면 test로 오인한다.
+                if (!(if (includeTests) isPruned(realBase, dir) else isPrunedSourceDirectory(realBase, dir))) return FileVisitResult.CONTINUE
                 if (exclusions != null && isAmbiguousOutput(dir)) countOutputSources(dir, extensions, exclusions)
                 return FileVisitResult.SKIP_SUBTREE
             }
@@ -180,7 +182,8 @@ internal object ProjectTraversal {
     }
 
     /**
-     * source 탐색에서 제외할 경로인지 확인한다. 가지치기 디렉터리에 더해 `src/<test 집합>`도 제외한다.
+     * source 탐색에서 제외할 파일인지 확인한다. 가지치기 디렉터리에 더해 `src/<test 집합>`도 제외한다. test 집합은 `routes`와 같은
+     * [TestSourceSets] 규칙(`src/testDebug`·`src/integrationTest` 포함)에 [PRUNED_SOURCE_SETS]를 더한 것이다.
      *
      * test 컴파일물의 class debug 정보도 경로 해석 대상이므로 [SourcePathIndex]는 이 검사가 아닌
      * [isPruned]만 써서 test source를 인덱스에 남긴다. bridges·staleness는 test를 project 사실에서
@@ -190,7 +193,11 @@ internal object ProjectTraversal {
      * @param path 검사할 source 파일 경로
      * @return 제외 대상이면 true
      */
-    fun isPrunedSource(projectRoot: Path, path: Path): Boolean {
+    fun isPrunedSource(projectRoot: Path, path: Path): Boolean = isPrunedSourceDirectory(projectRoot, path) ||
+        TestSourceSets.isTestSourcePath(relativeSegments(projectRoot, path).joinToString("/"))
+
+    /** 열거하지 않을 디렉터리인지 확인한다. 하위 경로가 무엇이든 제외되는 것만 고른다. */
+    private fun isPrunedSourceDirectory(projectRoot: Path, path: Path): Boolean {
         val segments = relativeSegments(projectRoot, path)
         if (hasPrunedSegment(projectRoot, segments)) return true
         return segments.windowed(2).any { (first, second) ->
@@ -215,6 +222,10 @@ internal class SourceExclusions {
 
     /** [ProjectTraversal.MAX_SOURCE_BYTES]를 넘어 읽지 않은 source다. */
     val oversized: MutableSet<Path> = mutableSetOf()
+
+    /** production source로 볼 수 있는 파일을 하나라도 읽지 않았는지 본다. 읽지 않은 구성이 없다고 가정하는 판단은 이때 하지 않는다. */
+    fun skippedProduction(root: Path): Boolean =
+        (output + oversized).any { !TestSourceSets.isTestSourcePath(root.relativize(it).joinToString("/")) }
 
     /** 교환 문서에 싣는 한계다. 경로는 싣지 않고 개수만 센다. */
     fun limitations(): List<String> = buildList {

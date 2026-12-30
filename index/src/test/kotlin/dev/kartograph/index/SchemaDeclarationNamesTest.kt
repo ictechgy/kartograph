@@ -69,16 +69,6 @@ class SchemaDeclarationNamesTest {
         dao("a/Qualified.kt", "a", type = "b.User")
         dao("c/Elsewhere.kt", "c", import = "import other.User")
         dao("c/Unknown.kt", "c")
-        write("a/Query.kt", """
-            package a
-            import androidx.room.*
-            @Dao interface Q { @Query("SELECT * FROM User") fun all(): List<User> }
-        """)
-        write("c/AmbiguousQuery.kt", """
-            package c
-            import androidx.room.*
-            @Dao interface Q { @Query("SELECT * FROM User") fun all(): List<Any> }
-        """)
         val document = scan()
         fun result(name: String) = document.inFile(name).single().let { if (it.dynamic) "dynamic" else it.channel }
         assertEquals("users", result("a/Same.kt"))
@@ -88,9 +78,37 @@ class SchemaDeclarationNamesTest {
         assertEquals("admin_users", result("Qualified.kt"))
         assertEquals("dynamic", result("Elsewhere.kt"))
         assertEquals("dynamic", result("Unknown.kt"))
-        assertEquals("users", result("a/Query.kt"))
-        assertEquals("dynamic", result("AmbiguousQuery.kt"))
-        assertTrue(document.limitations.any { it.startsWith("unresolved-room-entities: 3 ") }, document.limitations.toString())
+        assertTrue(document.limitations.any { it.startsWith("unresolved-room-entities: 2 ") }, document.limitations.toString())
+    }
+
+    @Test
+    fun `room sql keeps physical table names while dao arguments resolve kotlin types`() {
+        write("a/Entities.kt", """
+            package a
+            import androidx.room.*
+            @Entity(tableName = "accounts") data class Account(val id: Int)
+            @Entity(tableName = "Archive") data class ArchivedRow(val id: Int)
+        """)
+        write("b/Store.kt", """
+            package b
+            import androidx.room.*
+            import a.Account as Archive
+            @Dao interface Store {
+                @Query("SELECT id FROM Archive")
+                fun ids(): List<Int>
+                @Insert fun put(a: Archive)
+            }
+        """)
+        // SQL의 이름이 같은 패키지의 타입 이름과 같아도 물리 테이블이다.
+        write("a/Same.kt", """
+            package a
+            import androidx.room.*
+            @Dao interface Same { @Query("DELETE FROM Account") fun clear() }
+        """)
+        val document = scan()
+        assertEquals(listOf(5 to "Archive", 7 to "accounts"), document.inFile("Store.kt").map { it.location.line to it.channel })
+        assertEquals(listOf<String?>("Account"), document.inFile("Same.kt").map { it.channel })
+        assertTrue(document.facts.none { it.dynamic })
     }
 
     @Test
@@ -181,5 +199,39 @@ class SchemaDeclarationNamesTest {
         assertEquals(listOf("a_t") to 1, names("SELECT * FROM a_t WHERE p = 'C:\\' UNION SELECT * FROM b_t"))
         assertEquals(listOf("a_t") to 0, names("SELECT * FROM a_t WHERE n LIKE '%"))
         assertEquals(0, sqlRelations("SELECT a row; it doesn't come from a table", strict = true).second)
+    }
+
+    @Test
+    fun `an exposed receiver keeps its qualifier`() {
+        listOf("a" to "a_users", "b" to "b_users").forEach { (name, table) ->
+            write("$name/Users.kt", "package $name\nimport org.jetbrains.exposed.sql.*\nobject Users : Table(\"$table\")")
+        }
+        write("b/Tables.kt", "package b\nimport org.jetbrains.exposed.sql.*\nobject Tables {\n  object Users : Table(\"nested_users\")\n}")
+        fun use(name: String, body: String, import: String = "") =
+            write("a/$name.kt", "package a\nimport org.jetbrains.exposed.sql.*\n$import\n$body")
+        use("Plain", "fun f() = Users.selectAll()")
+        use("Qualified", "fun f() = b.Users.selectAll()")
+        use("Spaced", "fun f() = b\n  .Users\n  .selectAll()")
+        use("Nested", "fun f() = Tables.Users.selectAll()", "import b.Tables")
+        use("Alias", "fun f() = T.Users.selectAll()", "import b.Tables as T")
+        use("Unknown", "fun f() = c.Users.selectAll()")
+        use("Expression", "fun f() = tables().Users.selectAll()")
+        use("Foreign", "fun f() = Tables.Users.selectAll()", "import remote.Tables")
+        use("Join", "fun f() = Users.innerJoin(b.Users)")
+        use("Create", "fun f() = SchemaUtils.create(b.Users)")
+        use("Refer", "object Orders : Table(\"orders\") { val user = reference(\"user\", b.Users.id) }")
+        val document = scan()
+        fun channels(name: String) = document.inFile("a/$name.kt").map { if (it.dynamic) "?" else it.channel }.distinct()
+        assertEquals(listOf<String?>("a_users"), channels("Plain"))
+        assertEquals(listOf<String?>("b_users"), channels("Qualified"))
+        assertEquals(listOf<String?>("b_users"), channels("Spaced"))
+        assertEquals(listOf<String?>("nested_users"), channels("Nested"))
+        assertEquals(listOf<String?>("nested_users"), channels("Alias"))
+        // 명시한 경로를 풀지 못하면 같은 패키지의 단순 이름으로 확정하지 않는다.
+        listOf("Unknown", "Expression", "Foreign").forEach { assertEquals(listOf<String?>("?"), channels(it), it) }
+        assertEquals(listOf<String?>("a_users", "b_users"), channels("Join"))
+        assertEquals(listOf<String?>("b_users"), channels("Create"))
+        assertEquals(listOf<String?>("orders", "b_users"), channels("Refer").sortedBy { it != "orders" })
+        assertEquals(1, document.limitations.count { it.startsWith("unresolved-exposed-relations: 3 ") }, document.limitations.toString())
     }
 }

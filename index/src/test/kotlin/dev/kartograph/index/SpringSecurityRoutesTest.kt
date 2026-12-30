@@ -333,4 +333,28 @@ class SpringSecurityRoutesTest {
         app()
         assertTrue(scan().limitations.any { it.startsWith("framework-provided-routes: Spring Security") })
     }
+
+    @Test
+    fun `a skipped production source leaves the scope unproven`() {
+        build()
+        app()
+        val chain = "http.formLogin(form -> form.loginProcessingUrl(\"/signin\")); return http.build();"
+        val file = project.resolve("src/main/java/demo/Security.java")
+        fun pad(size: Long) { file.writeText(java.nio.file.Files.readString(file).let { it + "//" + "x".repeat((size - it.length - 2).toInt()) }) }
+
+        javaChain(chain)
+        pad(ProjectTraversal.MAX_SOURCE_BYTES)
+        assertEquals(true, scan().security()?.templates?.contains("/signin"))
+
+        javaChain(chain)
+        pad(ProjectTraversal.MAX_SOURCE_BYTES + 1)
+        assertEquals(1, scan().limitations.count { it.startsWith("oversized-source-files: 1 ") })
+        assertUnscoped("oversized security configuration")
+
+        // 읽지 않은 test 소스는 production 구성을 가리지 않는다.
+        javaChain(chain)
+        project.resolve("src/testDebug/java/demo").createDirectories().resolve("Huge.java")
+            .writeText("//" + "x".repeat(ProjectTraversal.MAX_SOURCE_BYTES.toInt()))
+        assertEquals(true, scan().security()?.templates?.contains("/signin"))
+    }
 }

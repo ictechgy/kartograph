@@ -51,8 +51,8 @@ public class RouteDeclScanner(
         val emitter = SpringRouteEmitter(config, signals, lines, graph, includeTests, appRoots)
         val handlers = resolver.handlers()
         val facts = emitter.emit(handlers)
-        // 일부 source 루트만 스캔하면 보지 못한 Security 구성이 있을 수 있다.
-        val wholeProject = sourceRoots.isEmpty() || sourceRoots.any { it.toRealPath() == root }
+        // 일부 source 루트만 스캔하거나 production source를 건너뛰면 보지 못한 Security 구성이 있을 수 있다.
+        val wholeProject = (sourceRoots.isEmpty() || sourceRoots.any { it.toRealPath() == root }) && !exclusions.skippedProduction(root)
         val security = SpringSecurityRoutes(files, config.bootMajor, config.securityDefaultChainReplaced, config.httpConfigurerFactories, wholeProject) { path -> config.moduleOf(path)?.root }
         val framework = SpringFrameworkRoutes(config, signals, frameworkApps(config, appRoots), emitter::requestPrefix, emitter::webStack, security).limitations()
         val limitations = (emitter.limitations(resolver.stats) + signals.limitations(config, handlers.isNotEmpty()) + exclusions.limitations()).map(::ServerLimitation) + framework
