@@ -96,4 +96,23 @@ class SourceExclusionsTest {
             assertEquals(1, document.excluded().count { it.startsWith("oversized-source-files: 1 source file(s) larger than 2 MiB") }, scanner)
         }
     }
+
+    @Test
+    fun `variant test source sets are not production sources`() {
+        listOf("testDebug", "androidTestRelease", "integrationTest", "commonTest", "testFixtures", "test").forEach {
+            write("app/src/$it/kotlin/com/acme/build/Only.kt", "only")
+            write("app/src/$it/kotlin/com/acme/Plain.kt", "plain")
+        }
+        write("app/src/main/kotlin/com/acme/build/X.kt", "main")
+        // test처럼 보이는 상위 디렉터리와 이름만 비슷한 source set은 production이다.
+        write("src/LoadTest/app/src/main/kotlin/Load.kt", "load")
+        write("app/src/latest/kotlin/Latest.kt", "latest")
+        val huge = project.resolve("app/src/testDebug/kotlin/Huge.kt")
+        huge.writeText("//" + "x".repeat(ProjectTraversal.MAX_SOURCE_BYTES.toInt()))
+        scanners().filterKeys { it != "client" && it != "server" }.forEach { (scanner, document) ->
+            assertEquals(setOf("main", "load", "latest"), document.names(), scanner)
+            assertEquals(emptyList(), document.excluded(), scanner)
+        }
+        assertEquals(setOf("main", "load", "latest"), scanners().getValue("client").names())
+    }
 }

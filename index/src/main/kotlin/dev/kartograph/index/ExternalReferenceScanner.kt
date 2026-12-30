@@ -75,7 +75,12 @@ public class ExternalReferenceScanner(private val javaFeature: Int = Runtime.ver
     }
 }
 
-internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
+/**
+ * class 하나가 참조하는 class 이름을 모은다.
+ *
+ * @param localSignatures 지역 변수의 제네릭 Signature도 읽는다. 공개 API만 모으는 호출자는 끈다
+ */
+internal class ReferenceVisitor(private val localSignatures: Boolean = true) : ClassVisitor(Opcodes.ASM9) {
     val referenced: MutableSet<String> = sortedSetOf()
 
     private fun add(owner: String?) {
@@ -267,6 +272,8 @@ internal class ReferenceVisitor : ClassVisitor(Opcodes.ASM9) {
                 index: Int,
             ) {
                 addDescriptor(descriptor)
+                // `List<lib.Type>`의 `lib.Type`은 LocalVariableTypeTable에만 남는다. 디버그 정보가 없는 class에는 이 근거가 없다.
+                if (localSignatures) referenced += signatureClassNames(signature, typeOnly = true)
             }
 
             override fun visitLocalVariableAnnotation(

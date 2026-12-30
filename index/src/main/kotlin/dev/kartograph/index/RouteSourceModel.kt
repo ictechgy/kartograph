@@ -917,6 +917,17 @@ internal class RouteSourceFile(
         return null
     }
 
+    /**
+     * [offset]에서 보이는 지역 이름 [name]을 묶은 자리의 위치다([localBinding]과 같은 순서로 찾는다). 값은 읽지 않고, 두 사용 위치의 같은
+     * 이름이 같은 변수인지 견줄 때 쓴다. 지역 이름이 아니면(필드 등) null이다.
+     */
+    fun localSite(name: String, offset: Int): Int? {
+        val use = offset.coerceAtMost(masked.length)
+        return localScopes(offset).firstNotNullOfOrNull { scope ->
+            lastSite(scope, name, use) { true }?.start ?: scope.start.takeIf { scope.parameters.any { it.name == name } }
+        }
+    }
+
     /** [scope]의 색인에서 [use] 앞에서 끝나고 그 위치까지 블록이 열려 있는([inScope]와 같은 판정) 마지막 [name] 선언이다. */
     private inline fun lastSite(scope: RouteFunctionDecl, name: String, use: Int, matches: (LocalSite) -> Boolean): LocalSite? =
         localIndexes.getOrPut(scope.start) { indexLocals(scope) }[name]?.lastOrNull { it.end <= use && it.scopeEnd >= use && matches(it) }

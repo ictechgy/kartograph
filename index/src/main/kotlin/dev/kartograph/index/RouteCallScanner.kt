@@ -179,7 +179,8 @@ public class RouteCallScanner(
         )
         if (stats.urlUnmodeled > 0) add(
             "route-call-coverage: ${stats.urlUnmodeled} java.net.URL request(s) build their URL in a shape this scanner does not model " +
-                "(a URL or URI constructor with more than one argument, a URI value converted with toURL()); their requests are not reported",
+                "(a URL or URI constructor with more than one argument, a URI value converted with toURL()) or send it from a field, a scope " +
+                "function or a conditional initializer; their requests are not reported",
         )
         if (stats.springUnmodeled > 0) add(
             "route-call-coverage: ${stats.springUnmodeled} Spring RestTemplate/RestClient/WebClient call(s) use a request shape this " +
@@ -370,6 +371,8 @@ private class RouteFileScan(
         if (seesUrl) URL_CALL.findAll(file.masked).forEach(::scanUrl)
         if (seesUri) URI_CALL.findAll(file.masked).forEach(::scanUri)
         if (seesUrl || seesUri) TO_URL.findAll(file.masked).forEach(::countUnmodeledToUrl)
+        if (seesUrl) URL_REFERENCE.findAll(file.masked).forEach { countUnmodeled(it.range.first, it.range.last) }
+        stats.urlUnmodeled += unmodeledRequests.size
         val importsRetrofit = file.imports.any { it.path.startsWith("retrofit2.http.") }
         // 짧은 이름(`@GET`)은 Retrofit import가 있을 때만, 완전한 이름(`@retrofit2.http.GET`)은 언제나 Retrofit이다.
         RETROFIT.findAll(file.masked).filter { importsRetrofit || it.groups[1] != null }.forEach(::scanRetrofit)
@@ -641,38 +644,166 @@ private class RouteFileScan(
     private fun countUnmodeledToUrl(match: MatchResult) {
         if (match.range.last in modeledToUrls) return
         if (FILE_URI.containsMatchIn(file.masked.substring((match.range.first - 64).coerceAtLeast(0), match.range.first + 1))) return
-        if (urlRequest(match.range.first, match.range.last) != null) stats.urlUnmodeled++
+        countUnmodeled(match.range.first, match.range.last)
+    }
+
+    /** 사실로 풀지 못한 URL 요청의 위치다. 요청 하나를 여러 경로로 보아도 한 번만 센다(`route-call-coverage:`). */
+    private val unmodeledRequests = HashSet<Int>()
+
+    /** 경로를 풀지 않는 URL 값 `[start, close]`로 보낸 요청을 모두 센다. */
+    private fun countUnmodeled(start: Int, close: Int) {
+        urlRequests(start, close).mapTo(unmodeledRequests) { it.actionOffset }
+        unmodeledRequests += unfollowedRequests(start, close)
     }
 
     /** [start]의 URL 값 식([close]에서 끝난다)이 요청으로 이어지면 사실로 낸다. 생성자 인자가 하나가 아니면 경로를 풀지 않고 센다. */
     private fun scanUrlValue(start: Int, arguments: List<String>, close: Int) {
         if (arguments.all { it.isBlank() }) return
-        if (arguments.size != 1) {
-            if (urlRequest(start, close) != null) stats.urlUnmodeled++
-            return
-        }
+        if (arguments.size != 1) return countUnmodeled(start, close)
         val parts = resolver.parts(arguments.single(), start)
+        // `file:`·`jar:`처럼 HTTP가 아님을 증명한 scheme은 서버 호출이 아니다. scheme을 모르면 요청으로 본다.
+        if (provesOtherScheme(parts)) return
+        unmodeledRequests += unfollowedRequests(start, close)
         val composed = RouteUrlRules.compose(parts, JoinMode.Concat(null))
-        val request = urlRequest(start, close)
+        val requests = urlRequests(start, close)
         // URL을 여는 요청도, 다른 호출로 넘기는 흐름도 없으면 검증·파싱용 URL이다 — 호출이 아니다.
-        if (request == null && !urlPassedOn(start, close)) return
+        if (requests.isEmpty() && !urlPassedOn(start, close)) return
         // 매개변수에서 온 경로는 요청을 다른 함수에서 열어도 싱크다 — 요청 확인보다 먼저 센다.
-        if (isParameterSink(composed, parts, start) || request == null) return
+        if (isParameterSink(composed, parts, start) || requests.isEmpty()) return
         if (composed.limitation != null) stats.ambiguousJoins++
-        emit(start, request, composed, arguments.single(), service = null, fallbackAnchor = "base")
+        // 사실의 위치는 URL을 만든 곳이므로 같은 동사의 요청 여럿은 사실 하나다.
+        requests.map(::requestMethod).distinct().forEach { method ->
+            emit(start, method, composed, arguments.single(), service = null, fallbackAnchor = "base")
+        }
+    }
+
+    /** 앞쪽 리터럴이 `http`·`https`가 아닌 scheme을 증명하는지 본다. scheme이 보간이면 모른다. */
+    private fun provesOtherScheme(parts: List<UrlPart>): Boolean {
+        val literal = parts.takeWhile { it is UrlPart.Literal }.joinToString("") { (it as UrlPart.Literal).text }.trimStart()
+        val scheme = URL_SCHEME.find(literal)?.groupValues?.get(1)?.lowercase() ?: return false
+        return scheme != "http" && scheme != "https"
     }
 
     /**
-     * URL 식이 실제 요청으로 이어지는지와 그 동사를 정한다.
+     * URL 값이 보낸 요청 하나다.
      *
-     * @return 동사(증명하지 못하면 [METHOD_DYNAMIC]), 요청을 못 찾으면 null
+     * @property action [REQUEST_ACTION]의 동작 이름이고 [actionOffset]은 그 위치다
+     * @property expression 요청 식(`URL(…)` 또는 URL 변수)의 시작이다
      */
-    private fun urlRequest(start: Int, close: Int): String? {
-        val chained = REQUEST_CHAIN.find(file.masked.substring(close + 1).take(128))
-        val (action, actionOffset, expression) = if (chained != null) Triple(chained.groupValues[1], close + 1 + chained.groups[1]!!.range.first, start)
-        else variableRequest(start, close) ?: return null
-        if (action != "openConnection") return "GET"
-        return connectionMethod(expression, actionOffset) ?: METHOD_DYNAMIC
+    private class UrlRequest(val action: String, val actionOffset: Int, val expression: Int)
+
+    /** 요청의 동사다. 증명하지 못하면 [METHOD_DYNAMIC]이다. */
+    private fun requestMethod(request: UrlRequest): String =
+        if (request.action != "openConnection") "GET" else connectionMethod(request.expression, request.actionOffset) ?: METHOD_DYNAMIC
+
+    /**
+     * URL 값 `[start, close]`가 보낸 요청들이다. 식에 곧바로 이어진 요청이거나, 값을 담은 지역 변수가 다시 대입되기 전까지 같은 함수에서
+     * 보낸 모든 요청이다.
+     */
+    private fun urlRequests(start: Int, close: Int): List<UrlRequest> {
+        REQUEST_CHAIN.find(file.masked.substring(close + 1).take(128))?.let { chained ->
+            return listOf(UrlRequest(chained.groupValues[1], close + 1 + chained.groups[1]!!.range.first, start))
+        }
+        val holder = assignedHolder(start) ?: return emptyList()
+        val function = file.enclosingFunction(start) ?: return emptyList()
+        if (holder.site == null || holder.site < function.start) return emptyList()
+        val end = bindingEnd(holder, close + 1, function.end.coerceAtMost(file.masked.length))
+        return namedRequests.within(holder.name, close + 1, end).filter { file.localSite(holder.name, it.start) == holder.site }
+            .map { UrlRequest(it.action, it.actionOffset, it.start) }
+    }
+
+    /**
+     * 요청임은 보이지만 [urlRequests]가 따라가지 않는 요청의 위치들이다 — 범위 함수 블록 안의 요청(`url.run { openStream() }`), 필드에 담은
+     * URL의 요청, 조건식으로 고른 URL을 담은 변수의 요청이다. 어느 요청이 어느 값의 것인지 증명하지 않으므로 사실로 내지 않고 센다.
+     */
+    private fun unfollowedRequests(start: Int, close: Int): Set<Int> {
+        val masked = file.masked
+        val found = HashSet<Int>()
+        scopedRequests(close + 1, found)
+        if (WITH_OPEN.containsMatchIn(masked.substring((start - 32).coerceAtLeast(0), start))) withRequests(close + 1, found)
+        val direct = assignedHolder(start)
+        val holder = direct ?: conditionalHolder(start, close) ?: return found
+        val function = file.enclosingFunction(start)
+        val followed = direct != null && function != null && holder.site != null && holder.site >= function.start
+        val (from, end) = if (holder.site != null && function != null) close + 1 to function.end.coerceAtMost(masked.length) else 0 to masked.length
+        // 동반 객체의 속성은 바깥 타입에서도 이름만으로 보인다.
+        val owner = file.enclosingTypes(start).dropLastWhile { it.companion }.lastOrNull()
+        // 지역 변수는 같은 선언을, 필드는 그것을 선언한 타입 안의 가리지 않은 이름이나 `this.`·타입 이름으로 한정한 이름을 가리켜야 한다.
+        fun refers(use: Int): Boolean {
+            val qualifier = QUALIFIER_BEFORE.find(masked.substring((use - 64).coerceAtLeast(0), use))?.groupValues?.get(1)
+            val site = file.localSite(holder.name, use)
+            return when {
+                qualifier != null -> (holder.site == null || function == null) && (qualifier == "this" || qualifier.first().isUpperCase())
+                site != null -> site == holder.site
+                else -> (holder.site == null || function == null) && (owner == null || owner in file.enclosingTypes(use))
+            }
+        }
+        if (!followed) namedRequests.within(holder.name, from, end).filter { refers(it.start) }.mapTo(found) { it.actionOffset }
+        namedScopes.within(holder.name, from, end).filter { refers(it.start) }.forEach {
+            if (it.action == "with") withRequests(it.actionOffset, found) else scopedRequests(it.actionOffset, found)
+        }
+        return found
+    }
+
+    /**
+     * 이름 하나에 대한 동작이다.
+     *
+     * @property start 이름의 위치다
+     * @property action 요청 동작이나 범위 함수의 이름이다. 대입이면 빈 문자열이다
+     * @property actionOffset 요청 동작의 위치, 또는 범위 함수를 읽기 시작할 이름 다음 위치다
+     */
+    private class NamedUse(val start: Int, val action: String, val actionOffset: Int, val viaThis: Boolean = false)
+
+    // 이름마다 파일을 다시 훑으면 URL 상수가 많은 파일에서 시간이 제곱으로 는다. 파일에서 한 번만 모은다.
+    private val namedRequests: Map<String, List<NamedUse>> by lazy {
+        NAMED_REQUEST.findAll(file.masked).groupBy({ it.groupValues[1] }) { NamedUse(it.range.first, it.groupValues[2], it.groups[2]!!.range.first) }
+    }
+    private val namedScopes: Map<String, List<NamedUse>> by lazy {
+        (NAMED_SCOPE.findAll(file.masked).map { it.groups[1]!! to it.groupValues[2] } + WITH_NAME.findAll(file.masked).map { it.groups[1]!! to "with" })
+            .groupBy({ (name) -> name.value }) { (name, scope) -> NamedUse(name.range.first, scope, name.range.last + 1) }
+            .mapValues { (_, uses) -> uses.sortedBy { it.start } }
+    }
+
+    /** `null`이 아닌 값을 넣는 대입들이다. 새 선언(`val url =`)과 명명 인자는 뺀다. */
+    private val namedAssignments: Map<String, List<NamedUse>> by lazy {
+        NAMED_ASSIGNMENT.findAll(file.masked).filter { match ->
+            val before = previousCode(match.range.first)
+            before < 0 || file.masked[before] !in "(," && ('\n' in file.masked.substring(before, match.range.first) ||
+                !Character.isJavaIdentifierPart(file.masked[before]) && file.masked[before] !in ">]" ||
+                CONTROL_WORD.containsMatchIn(file.masked.substring((before - 5).coerceAtLeast(0), before + 1)))
+        }.groupBy({ it.groupValues[2] }) { NamedUse(it.range.first, "", it.range.last + 1, viaThis = it.groups[1] != null) }
+    }
+
+    /** `[from, end)`에서 시작하는 [name]의 사용이다. */
+    private fun Map<String, List<NamedUse>>.within(name: String, from: Int, end: Int): List<NamedUse> {
+        val uses = this[name] ?: return emptyList()
+        fun firstAtLeast(offset: Int): Int = uses.binarySearch { if (it.start < offset) -1 else 1 }.let { -it - 1 }
+        return uses.subList(firstAtLeast(from), firstAtLeast(end).coerceAtLeast(firstAtLeast(from)))
+    }
+
+    /** [from]에 이어진 범위 함수 사슬의 블록들과 그 뒤의 요청을 [found]에 모은다. `apply`·`also`의 값은 URL 자신이다. */
+    private fun scopedRequests(from: Int, found: MutableSet<Int>) {
+        var position = from
+        while (true) {
+            val scope = URL_SCOPE.matchAt(file.masked, position) ?: return
+            val end = blockRequests(scope.range.last, receiver = scope.groupValues[1] in setOf("run", "apply"), found) ?: return
+            if (scope.groupValues[1] !in setOf("apply", "also")) return
+            position = end + 1
+            REQUEST_CHAIN.find(file.masked.substring(position).take(128))?.let { found += position + it.groups[1]!!.range.first }
+        }
+    }
+
+    /** `with(url)`의 닫는 괄호 [from]에 이어진 블록의 요청을 [found]에 모은다. */
+    private fun withRequests(from: Int, found: MutableSet<Int>) {
+        WITH_BLOCK.matchAt(file.masked, from)?.let { blockRequests(it.range.last, receiver = true, found) }
+    }
+
+    /** 범위 함수 블록 [brace] 안에서 URL 수신 객체나 람다 매개변수로 보낸 요청을 [found]에 모으고 블록을 닫는 위치를 돌려준다. */
+    private fun blockRequests(brace: Int, receiver: Boolean, found: MutableSet<Int>): Int? {
+        val end = file.braceEnd(brace).takeIf { it > brace } ?: return null
+        if (receiver) RECEIVER_REQUEST.findAll(file.masked.substring(brace, end)).mapTo(found) { brace + it.groups[1]!!.range.first }
+        else namedRequests.within(BLOCK_PARAMETER.matchAt(file.masked, brace + 1)?.groupValues?.get(1) ?: "it", brace, end).mapTo(found) { it.actionOffset }
+        return end
     }
 
     /** URL 식이 곧바로 호출 인자이거나, 담은 변수가 같은 함수의 다른 호출 인자로 넘어가는지 본다. */
@@ -681,23 +812,87 @@ private class RouteFileScan(
         val after = file.masked.substring(close + 1).trimStart()
         // `f(URL(x))`처럼 URL 값 자체가 인자일 때만이다 — `require(URL(x).protocol == …)`는 넘기지 않는다.
         if ((before.endsWith('(') || before.endsWith(',')) && (after.startsWith(',') || after.startsWith(')'))) return true
-        val name = assignedName(start) ?: return false
+        val name = assignedHolder(start)?.name ?: return false
         val end = file.enclosingFunction(start)?.end ?: return false
         return Regex("[(,]\\s*${Regex.escape(name)}\\s*[,)]").containsMatchIn(file.masked.substring(close, end.coerceAtMost(file.masked.length)))
     }
 
-    /** `val url = URL(...)` 뒤의 `url.openConnection()` 같은 요청을 같은 함수에서 찾는다. 동작 이름, 그 위치, 요청 식의 시작이다. */
-    private fun variableRequest(start: Int, close: Int): Triple<String, Int, Int>? {
-        val name = assignedName(start) ?: return null
-        val function = file.enclosingFunction(start) ?: return null
-        val pattern = Regex("\\b${Regex.escape(name)}\\s*(?:\\?|!!)?\\s*\\.\\s*$REQUEST_ACTION")
-        val found = pattern.find(file.masked.substring(0, function.end.coerceAtMost(file.masked.length)), close) ?: return null
-        return Triple(found.groupValues[1], found.groups[1]!!.range.first, found.range.first)
+    /** 값을 담은 이름과 그 이름을 묶은 자리다. [site]가 null이면 지역 변수가 아니다(필드, 또는 선언을 보지 못한 이름). */
+    private class Holder(val name: String, val site: Int?)
+
+    /**
+     * [offset]의 식을 대입받는 이름이다(`val url =`, `URL url =`, `url =`, `this.url =`). 줄바꿈 뒤로 이어진 대입도 따라간다. 명명 인자
+     * (`open(url = URL(…))`)는 대입이 아니다.
+     */
+    private fun assignedHolder(offset: Int): Holder? {
+        val start = statementStart(offset)
+        val match = ASSIGNED_NAME.find(file.masked.substring(start, offset)) ?: return null
+        val name = match.groups[2]!!
+        val before = previousCode(start + match.range.first)
+        if (before >= 0 && file.masked[before] in "(,") return null
+        return Holder(name.value, if (match.groups[1] != null) null else file.localSite(name.value, offset))
     }
 
-    /** [offset]의 식을 대입받는 변수 이름이다(`val url =`, `URL url =`). 줄바꿈 뒤로 이어진 대입도 따라간다. */
-    private fun assignedName(offset: Int): String? =
-        ASSIGNED_NAME.find(file.masked.substring(statementStart(offset), offset))?.groupValues?.get(1)
+    /** `val url = if (…) URL(…) else URL(…)`처럼 조건식의 갈래로 [start]의 값을 담는 이름이다. 값이 인자나 수신 객체면 담는 것이 아니다. */
+    private fun conditionalHolder(start: Int, close: Int): Holder? {
+        val statement = statementStart(start)
+        val match = CONNECTION_NAME.find(file.masked.substring(statement, start)) ?: return null
+        val between = file.masked.substring(statement + match.range.last + 1, start)
+        val reference = file.masked.startsWith("::", start)
+        if (!reference && between.count { it == '(' } != between.count { it == ')' }) return null
+        val next = file.masked.getOrNull(file.masked.indexOfFirstNonWhitespace(close + 1))
+        if (next == '.' || next == '?' && file.masked.getOrNull(file.masked.indexOfFirstNonWhitespace(close + 1) + 1) == '.') return null
+        val name = match.groupValues[2]
+        return Holder(name, if (match.value.trimStart().startsWith("this")) null else file.localSite(name, start))
+    }
+
+    /** [offset]에 쓴 [holder]의 이름이 같은 변수인지 본다. `this.`로 한정한 이름은 필드다. */
+    private fun refersTo(holder: Holder, offset: Int, viaThis: Boolean): Boolean =
+        if (viaThis) holder.site == null else file.localSite(holder.name, offset) == holder.site
+
+    /** [from] 뒤에서 [holder]에 `null`이 아닌 값을 다시 대입하는 자리들이다. */
+    private fun reassignments(holder: Holder, from: Int, end: Int): Sequence<Int> =
+        namedAssignments.within(holder.name, from, end).asSequence().filter { refersTo(holder, it.start, it.viaThis) }.map { it.start }
+
+    /**
+     * [from]에서 담은 값이 반드시 바뀌는 첫 대입의 위치다. 없으면 [end]다. 조건부 대입(`if (x) url = …`)이나 다른 블록의 대입 뒤에는 앞의
+     * 값이 남아 있을 수 있으므로 끊지 않는다.
+     */
+    private fun bindingEnd(holder: Holder, from: Int, end: Int): Int = reassignments(holder, from, end).firstOrNull { replaces(from, it) } ?: end
+
+    /** [from]과 같은 블록에서 조건 없이 이어지는 문장이 [offset]에서 시작하는지 본다. */
+    private fun replaces(from: Int, offset: Int): Boolean {
+        var depth = 0
+        for (index in from until offset) when (file.masked[index]) {
+            '{' -> depth++
+            '}' -> if (--depth < 0) return false
+        }
+        if (depth != 0) return false
+        val before = previousCode(offset)
+        return when {
+            before < 0 || file.masked[before] in ";{}" -> true
+            '\n' !in file.masked.substring(before, offset) -> false
+            file.masked[before] == ')' -> !openingParenthesis(before).let { CONTROL_HEAD.containsMatchIn(file.masked.substring((it - 16).coerceAtLeast(0), it)) }
+            else -> !file.masked.substring((before - 5).coerceAtLeast(0), before + 1).let { CONTROL_WORD.containsMatchIn(it) || it.endsWith("->") }
+        }
+    }
+
+    /** 닫는 괄호 [close]와 짝인 여는 괄호의 위치다. 짝이 없으면 0이다. */
+    private fun openingParenthesis(close: Int): Int {
+        var depth = 0
+        for (index in close downTo 0) when (file.masked[index]) {
+            ')' -> depth++
+            '(' -> if (--depth == 0) return index
+        }
+        return 0
+    }
+
+    /** [offset] 앞에서 공백이 아닌 마지막 글자의 위치다. 없으면 -1이다. */
+    private fun previousCode(offset: Int): Int {
+        var index = offset - 1
+        while (index >= 0 && file.masked[index].isWhitespace()) index--
+        return index
+    }
 
     /**
      * [offset]을 담은 문장이 시작하는 위치다. 앞 줄이 대입 `=`로 끝나면(`val url =` 줄바꿈 뒤 식) 그 줄부터다.
@@ -723,38 +918,44 @@ private class RouteFileScan(
     private fun connectionMethod(expression: Int, actionOffset: Int): String? {
         val statement = expressionStatement(expression)
         val assigned = CONNECTION_NAME.find(file.masked.substring(statement, expression))
-        val connection = assigned?.groupValues?.get(2)
-        val function = file.enclosingFunction(actionOffset)
-        val end = function?.end ?: file.masked.length
-        val local = connection?.takeIf {
-            function != null && (assigned.groupValues[1].isNotEmpty() || !assigned.value.trimStart().startsWith("this") && declaredLocally(it, function, statement))
+        val holder = assigned?.let {
+            val name = it.groupValues[2]
+            // `this.c`와 지역 변수 `c`는 이름이 같아도 다른 연결이다.
+            Holder(name, if (it.value.trimStart().startsWith("this")) null else file.localSite(name, actionOffset))
         }
-        val region = file.masked.substring(0, end.coerceAtMost(file.masked.length))
-        fun ours(match: MatchResult) = belongsToConnection(match.range.first, connection)
-        fun proven(match: MatchResult) = unconditional(statement, actionOffset, match.range.first, connection)
+        val function = file.enclosingFunction(actionOffset)
+        val functionEnd = (function?.end ?: file.masked.length).coerceAtMost(file.masked.length)
+        val end = holder?.let { bindingEnd(it, file.statementEnd(actionOffset), functionEnd) } ?: functionEnd
+        val local = holder?.takeIf { it.site != null && function != null && it.site >= function.start }?.name
+        val region = file.masked.substring(0, end)
+        fun ours(match: MatchResult) = belongsToConnection(match.range.first, holder)
+        fun proven(match: MatchResult) = unconditional(statement, actionOffset, match.range.first, holder)
         val assignments = METHOD_ASSIGNMENT.findAll(region, actionOffset).filter(::ours).toList()
         if (assignments.isEmpty()) {
             if (!connectionUses.complete(statement, actionOffset, local, end)) return null
-            val output = DO_OUTPUT.findAll(region, actionOffset).filter(::ours).toList()
+            val outputs = DO_OUTPUT.findAll(region, actionOffset).filter(::ours).toList()
+            // 값을 읽지 못한 `doOutput = body != null`도 대입이다. 빼면 본문을 보내는 요청을 `GET`으로 확정한다.
+            val values = outputs.mapTo(mutableSetOf()) { assignedText(it).trim() }
             return when {
-                output.isEmpty() -> "GET"
-                output.all(::proven) -> "POST"
+                values.all { it == "false" } -> "GET"
+                values == setOf("true") && outputs.all(::proven) -> "POST"
                 else -> null
             }
         }
-        val values = assignments.map { assignment ->
-            val valueStart = assignment.range.last + 1
-            val valueEnd = if (assignment.value.trimEnd().endsWith("(")) balancedEnd(file, assignment.range.last) else file.statementEnd(valueStart)
-            resolver.literalValue(file.code.substring(valueStart, valueEnd.coerceAtLeast(valueStart)).trim(), valueStart)
-        }
+        // 조건부로 연결이 바뀐 뒤의 대입만 있으면 이 연결의 동사인지 모른다.
+        val replaced = holder?.let { reassignments(it, file.statementEnd(actionOffset), end).firstOrNull() }
+        if (replaced != null && assignments.first().range.first > replaced) return null
+        val values = assignments.map { resolver.literalValue(assignedText(it).trim(), it.range.last + 1) }
         val verb = values.distinct().singleOrNull()?.takeIf { it in RouteUrlRules.VERBS } ?: return null
         return verb.takeIf { assignments.all(::proven) }
     }
 
-    /** `HttpURLConnection c = null;` 뒤 `c = …`처럼 [name]을 같은 함수에서 먼저 선언했는지 본다. */
-    private fun declaredLocally(name: String, function: RouteFunctionDecl, before: Int): Boolean =
-        Regex("\\b(?!return\\b)[A-Za-z_][\\w.]*\\s+${Regex.escape(name)}\\s*[:=;]")
-            .containsMatchIn(file.masked.substring(function.bodyStart.coerceIn(0, before), before))
+    /** 속성 대입(`requestMethod = …`)의 우변이나 setter 호출(`setRequestMethod(…)`)의 인자 원문이다. */
+    private fun assignedText(assignment: MatchResult): String {
+        val start = assignment.range.last + 1
+        val end = if (assignment.value.endsWith("(")) balancedEnd(file, assignment.range.last) else file.statementEnd(start)
+        return file.code.substring(start, end.coerceAtLeast(start))
+    }
 
     /** [expression]을 담은 문장의 시작이다. 한 줄에 여러 문장을 쓴 블록(`fun f() { val c = …; … }`)은 `{`·`;`·`->`에서 끊는다. */
     private fun expressionStatement(expression: Int): Int {
@@ -772,11 +973,13 @@ private class RouteFileScan(
         return lineStart
     }
 
-    /** 대입의 수신자가 다른 이름의 객체면(`other.requestMethod`) 이 연결의 대입이 아니다. */
-    private fun belongsToConnection(offset: Int, connection: String?): Boolean {
-        val receiver = RECEIVER_BEFORE.find(file.masked.substring((offset - 128).coerceAtLeast(0), offset))?.groupValues?.get(1)
-            ?: return true
-        return receiver == connection || receiver == "it" || receiver == "this"
+    /** 대입의 수신자가 다른 이름의 객체거나(`other.requestMethod`) 이름만 같은 필드·지역 변수면 이 연결의 대입이 아니다. */
+    private fun belongsToConnection(offset: Int, connection: Holder?): Boolean {
+        val from = (offset - 128).coerceAtLeast(0)
+        val receiver = RECEIVER_BEFORE.find(file.masked.substring(from, offset))?.groups ?: return true
+        val name = receiver[2]!!
+        if (name.value == "it" || name.value == "this") return true
+        return name.value == connection?.name && refersTo(connection, from + name.range.first, viaThis = receiver[1] != null)
     }
 
     /**
@@ -786,7 +989,7 @@ private class RouteFileScan(
      * (`c.apply {`·`with(c) {`)만 인정한다. 같은 줄의 조건(`if (x) c.requestMethod = …`)이나 연결을
      * 감싸지 않는 중첩 `if`/`when` 블록은 조건부다.
      */
-    private fun unconditional(statement: Int, actionOffset: Int, offset: Int, connection: String?): Boolean {
+    private fun unconditional(statement: Int, actionOffset: Int, offset: Int, connection: Holder?): Boolean {
         val opens = ArrayDeque<Int>()
         for (index in statement until offset) {
             when (file.masked[index]) {
@@ -796,7 +999,7 @@ private class RouteFileScan(
         }
         val localStart = maxOf(file.masked.lastIndexOf('\n', offset - 1), file.masked.lastIndexOf(';', offset - 1), opens.lastOrNull() ?: -1) + 1
         val local = file.masked.substring(localStart, offset).replace(QUALIFIER_NOISE, "")
-        val ownReceiver = connection != null && (local == "$connection." || local == "this.$connection.")
+        val ownReceiver = connection != null && (local == "${connection.name}." || local == "this.${connection.name}.")
         return when (opens.size) {
             0 -> ownReceiver
             1 -> (ownReceiver || local in SCOPE_RECEIVERS) && scopedOnConnection(statement, actionOffset, opens.single(), connection)
@@ -805,13 +1008,15 @@ private class RouteFileScan(
     }
 
     /** [brace] 블록이 연결에 대한 범위 함수 블록인지 본다. */
-    private fun scopedOnConnection(statement: Int, actionOffset: Int, brace: Int, connection: String?): Boolean {
+    private fun scopedOnConnection(statement: Int, actionOffset: Int, brace: Int, connection: Holder?): Boolean {
         if (brace > actionOffset && CHAINED_SCOPE.matches(file.masked.substring(actionOffset, brace))) return true
         if (connection == null) return false
         val header = file.masked.substring(statement, brace)
         val segment = header.substring(maxOf(header.lastIndexOf('\n'), header.lastIndexOf(';')) + 1)
-        val name = Regex.escape(connection)
-        return Regex("^\\s*(?:(?:this\\s*\\.\\s*)?$name\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)|with\\s*\\(\\s*(?:this\\s*\\.\\s*)?$name\\s*\\))\\s*$").matches(segment)
+        val name = Regex.escape(connection.name)
+        val scope = Regex("^\\s*(?:(this\\s*\\.\\s*)?$name\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)|with\\s*\\(\\s*(this\\s*\\.\\s*)?$name\\s*\\))\\s*$")
+            .matchEntire(segment) ?: return false
+        return refersTo(connection, brace, viaThis = scope.groups[1] != null || scope.groups[2] != null)
     }
 
     // ---- Retrofit ----
@@ -1096,14 +1301,37 @@ private class RouteFileScan(
         /** URL 값에서 요청을 보내는 동작이다. Kotlin은 `getContent()`를 `content`로도 부른다. */
         const val REQUEST_ACTION = "((?:openConnection|openStream|readText|readBytes|getContent)(?=\\s*\\()|content\\b(?!\\s*\\())"
         val REQUEST_CHAIN = Regex("^\\s*(?:\\?|!!)?\\s*\\.\\s*$REQUEST_ACTION")
-        val ASSIGNED_NAME = Regex("(?:\\b(?:val|var)\\s+|\\bURL\\s+)([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?]+\\s*)?=\\s*(?:new\\s+)?$")
+
+        val NAMED_REQUEST = Regex("(?<!\\w)([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*$REQUEST_ACTION")
+        val NAMED_SCOPE = Regex("(?<!\\w)([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*(run|let|apply|also|use)\\s*\\{")
+        val NAMED_ASSIGNMENT = Regex("(?<![\\w.])(this\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*=(?!=)(?!\\s*null\\b)")
+        val WITH_NAME = Regex("\\bwith\\s*\\(\\s*(?:this\\s*\\.\\s*)?([A-Za-z_]\\w*)(?=\\s*\\)\\s*\\{)")
+
+        /** 범위 함수 블록 안에서 수신 객체로 보내는 요청이다(`openStream()`, `this.readText()`). */
+        val RECEIVER_REQUEST = Regex("(?<![\\w.])(?:this\\s*\\.\\s*)?((?:openConnection|openStream|readText|readBytes|getContent)(?=\\s*\\())")
+        val URL_SCOPE = Regex("\\s*(?:\\?|!!)?\\s*\\.\\s*(run|let|apply|also|use)\\s*\\{")
+        val WITH_OPEN = Regex("\\bwith\\s*\\(\\s*$")
+        val WITH_BLOCK = Regex("\\s*\\)\\s*\\{")
+        val BLOCK_PARAMETER = Regex("\\s*([A-Za-z_]\\w*)\\s*(?::[^{}\\n]*?)?->")
+        val QUALIFIER_BEFORE = Regex("([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*$")
+
+        /** 생성자 참조로 만드는 URL이다(`"…".let(::URL)`). */
+        val URL_REFERENCE = Regex("::\\s*(?:java\\.net\\.)?URL\\s*\\)")
+
+        /** URL 리터럴의 scheme이다. `host:8080/x`의 `host`는 아니다. */
+        val URL_SCHEME = Regex("^([A-Za-z][A-Za-z0-9+.-]*):(?!\\d)")
+
+        /** URL 값을 대입받는 이름이다. 첫 묶음이 있으면 `this.`로 한정한 필드다. */
+        val ASSIGNED_NAME = Regex("(?<![\\w.])(this\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?]+\\s*)?=\\s*(?:new\\s+)?$")
+        val CONTROL_WORD = Regex("\\b(?:else|do)$")
+        val CONTROL_HEAD = Regex("\\b(?:if|while|for|when)\\s*$")
         val METHOD_ASSIGNMENT = Regex("(?:\\brequestMethod\\s*=(?!=)|\\bsetRequestMethod\\s*\\()")
         /** 연결을 담는 이름이다. 첫 그룹이 비면 지역 선언이 아니라 이미 있는 변수나 필드(`conn =`, `this.conn =`)의 대입이다. */
         val CONNECTION_NAME = Regex("^\\s*(?!(?:else|do|return|throw)\\b)(?:((?:val|var)\\s+|(?:final\\s+)?[A-Za-z_][\\w.<>]*\\s+)|this\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*(?::\\s*[\\w.?<>]+\\s*)?=(?!=)")
-        val RECEIVER_BEFORE = Regex("([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*$")
+        val RECEIVER_BEFORE = Regex("(?:(?<![\\w.])(this)\\s*\\.\\s*)?([A-Za-z_]\\w*)\\s*(?:\\?|!!)?\\s*\\.\\s*$")
         val CHAINED_SCOPE = Regex("^openConnection\\s*\\(\\s*\\)(?:\\s*as\\??\\s*[\\w.]+)?\\s*\\)?\\s*(?:\\?|!!)?\\s*\\.\\s*(?:apply|run|also|use|let)\\s*$")
         val SCOPE_RECEIVERS = setOf("", "this.", "it.")
-        val DO_OUTPUT = Regex("\\bdoOutput\\s*=\\s*true\\b|\\bsetDoOutput\\s*\\(\\s*true\\s*\\)")
+        val DO_OUTPUT = Regex("\\bdoOutput\\s*=(?!=)|\\bsetDoOutput\\s*\\(")
         val RETROFIT = Regex("@(retrofit2\\s*\\.\\s*http\\s*\\.\\s*)?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|HTTP)\\b")
         val RETROFIT_LEADING_ANNOTATIONS = Regex("^(?:\\s*@[A-Za-z_][\\w.]*(?:\\s*\\([^()]*\\))?)*")
         val KOTLIN_SIGNATURE = Regex("\\bfun\\s+(?:<[^>]*>\\s*)?([A-Za-z_]\\w*)\\s*\\(")

@@ -88,4 +88,47 @@ class MethodChannelWhenScannerTest {
         val second = document.facts.single { it.method == "y" }
         assertEquals(7 to 28, second.location.line to second.location.column)
     }
+
+    @Test
+    fun `branches over another object are not channel methods`() {
+        check(listOf("open"), false, branches(
+            "\"open\" -> {\n when (req?.method) {\n \"GET\", \"POST\" -> result.success(1)\n else -> result.success(0)\n }\n }\n else -> result.notImplemented()"))
+        check(emptyList(), false, "{ call, result -> when (http.method) { \"GET\" -> x() } }")
+        check(listOf("a"), false, "{ call, result ->\n val req = http.current()\n when (req.method) { \"GET\" -> x() }\n when (call.method) { \"a\" -> x() } }")
+        check(emptyList(), false, "{ _, result -> when (request.method) { \"GET\" -> x() } }")
+        // 대조: 매개변수 이름과 안전 호출은 결과를 바꾸지 않는다.
+        check(listOf("a", "b"), false, "{ methodCall: MethodCall, r: Result -> when (methodCall?.method) { \"a\", \"b\" -> r.success(1) } }")
+    }
+
+    @Test
+    fun `a receiver bound inside the handler is counted instead of trusted`() {
+        check(emptyList(), true, "{ call, result -> val same = call\n when (same.method) { \"a\" -> x() } }")
+        check(emptyList(), true, "{ call, result -> call.let { c -> when (c.method) { \"a\" -> x() } } }")
+        check(emptyList(), true, "{ call, result -> requests.forEach { call -> when (call.method) { \"GET\" -> x() } } }")
+        check(emptyList(), true, "{ call, result -> for (call in requests) { when (call.method) { \"GET\" -> x() } } }")
+        // 가린 이름의 범위가 끝난 뒤에는 다시 호출 객체다.
+        check(listOf("a"), false, "{ call, result -> requests.forEach { call -> log(call) }\n when (call.method) { \"a\" -> x() } }")
+        check(listOf("a"), false, "{ call, result ->\n fun log(call: Any) { println(call) }\n when (call.method) { \"a\" -> x() } }")
+    }
+
+    @Test
+    fun `allocation grows with the source and not with the square of the handlers`() {
+        fun source(count: Int) = "class Plugin {\n  fun attach(m: Any) {\n" + (0 until count).joinToString("") {
+            "    MethodChannel(m, \"c$it\").setMethodCallHandler { call, result -> when (call.method) { \"view\" -> result.success(1) } }\n"
+        } + "  }\n}\n"
+        fun allocated(count: Int): Long {
+            val project = Files.createTempDirectory(root, "growth")
+            project.resolve("Plugin.kt").writeText(source(count))
+            val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+            val before = threads.getThreadAllocatedBytes(Thread.currentThread().id)
+            val document = BridgeFactScanner(project).scan("2026-01-01T00:00:00Z")
+            val used = threads.getThreadAllocatedBytes(Thread.currentThread().id) - before
+            assertEquals(count, document.facts.count { it.kind == "method-handle" })
+            return used
+        }
+        allocated(400)
+        // 처리기 수가 4배면 할당도 4배 안팎이다. 처리기마다 파일 앞부분을 복사하던 때는 13배를 넘었다.
+        val ratio = allocated(1_600).toDouble() / allocated(400)
+        kotlin.test.assertTrue(ratio < 7, "allocation ratio $ratio")
+    }
 }

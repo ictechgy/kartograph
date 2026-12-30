@@ -382,17 +382,21 @@ public class BridgeFactScanner(private val projectRoot: Path) {
             handlerBodies.putIfAbsent(openingBrace, channel)
         }
         // 안쪽 처리기의 조건을 바깥 채널에 붙이지 않도록 파일의 처리기 람다를 모두 모은 뒤 읽는다.
-        fun emitHandledMethods() = handlerBodies.forEach { (openingBrace, channel) ->
-            val conditions = scanMethodChannelWhens(sourceCode, maskedSourceCode, openingBrace, handlerBodies.keys,
-                scanMethodChannelConditions(sourceCode, maskedSourceCode, openingBrace))
-            stats.unscannedConditions += conditions.unsupported
-            conditions.methods.forEach { method ->
-                val zeroBased = lineStarts.binarySearch(method.offset).let { if (it >= 0) it else -it - 2 }
-                val methodLine = zeroBased + 1
-                facts += BridgeFact("method-handle", channel.value, method.name, channel.dynamic,
-                    BridgeLocation(relative, methodLine,
-                        sourceLines[zeroBased].substring(0, method.offset - lineStarts[zeroBased]).toByteArray(Charsets.UTF_8).size + 1),
-                    target = "flutter")
+        fun emitHandledMethods() {
+            if (handlerBodies.isEmpty()) return
+            val handlers = MethodChannelHandlers(maskedSourceCode, handlerBodies.keys)
+            handlerBodies.forEach { (openingBrace, channel) ->
+                val conditions = scanMethodChannelWhens(sourceCode, maskedSourceCode, openingBrace, handlers,
+                    scanMethodChannelConditions(sourceCode, maskedSourceCode, openingBrace, handlers.closing(openingBrace)))
+                stats.unscannedConditions += conditions.unsupported
+                conditions.methods.forEach { method ->
+                    val zeroBased = lineStarts.binarySearch(method.offset).let { if (it >= 0) it else -it - 2 }
+                    val methodLine = zeroBased + 1
+                    facts += BridgeFact("method-handle", channel.value, method.name, channel.dynamic,
+                        BridgeLocation(relative, methodLine,
+                            sourceLines[zeroBased].substring(0, method.offset - lineStarts[zeroBased]).toByteArray(Charsets.UTF_8).size + 1),
+                        target = "flutter")
+                }
             }
         }
         // 문자열 리터럴 안의 import 텍스트로 게이트가 켜지지 않게 가린 뷰에서 판정한다.

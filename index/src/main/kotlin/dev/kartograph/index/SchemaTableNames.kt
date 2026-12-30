@@ -62,10 +62,15 @@ internal class SchemaTableNames(tables: List<SchemaTable>) {
 
         private fun qualified(reference: String): List<SchemaTable> {
             val named = bySimpleName[reference.substringAfterLast('.')].orEmpty()
-            return named.filter { it.qualifiedName == reference }
-                .ifEmpty { named.filter { it.qualifiedName.endsWith(".$reference") } }
-                // 바깥 타입으로 한정한 이름은 바깥 선언을 읽지 못했을 수 있다. 패키지로 한정했으면 프로젝트 밖의 타입이다.
-                .ifEmpty { if (reference.first().isUpperCase()) named else emptyList() }
+            val exact = named.filter { it.qualifiedName == reference }
+            val head = reference.substringBefore('.')
+            // 소문자 첫 조각은 패키지다. 정확한 경로가 없으면 프로젝트 밖의 타입이다.
+            if (exact.isNotEmpty() || !head.first().isUpperCase()) return exact
+            // 바깥 타입을 import했으면(별칭 포함) 그 경로의 선언이고, 바깥 선언을 읽지 못했으면 그 패키지의 선언이 후보다.
+            val heads = file.imports.filter { it.second == head }.map { it.first }
+            if (heads.isNotEmpty()) return named.filter { table -> heads.any { table.qualifiedName == it + reference.substring(head.length) } }
+                .ifEmpty { named.filter { table -> heads.any { it.substringBeforeLast('.', "") == table.file.packageName } } }
+            return named.filter { it.qualifiedName.endsWith(".$reference") }.ifEmpty { named }
         }
 
         private fun imported(path: String): List<SchemaTable> {

@@ -45,7 +45,8 @@ Flutter `MethodChannel` 등록·method handler와 React Native `@ReactModule`·`
 직접 라우트로 승격하지 않는다. 중첩 함수·lambda·분기 안의 if는 직접 라우트 범위 밖이며, 이 한계 개수는
 전체 소스의 누락 개수가 아니다. `when (call.method)`는 처리기 몸체 전체에서 가지를 읽는다. 쉼표로 나눈 조건은 줄이
 바뀌어도 각각 메서드로 내고, 상수·이어 붙인 식·보간처럼 단일 문자열 리터럴이 아닌 조건과 `when (val m = call.method)`처럼 다른 식으로
-감싼 대상은 확정하지 않고 같은 `unscanned-method-conditions`로 센다. `if`와 `when` 어디서도 메서드를 읽지 못했는데 호출 객체를 쓰는
+감싼 대상은 확정하지 않고 같은 `unscanned-method-conditions`로 센다. 수신자는 처리기의 첫 매개변수여야 하며, 다른 객체의 `method`를
+보는 `when`은 읽지 않는다. `if`와 `when` 어디서도 메서드를 읽지 못했는데 호출 객체를 쓰는
 처리기도 센다. `setMethodCallHandler(null)`은 해제이므로 등록 사실이나 미스캔 콜백으로 세지
 않는다. 이름 lookup은 lexical block과 알려진 동명 선언·함수/catch/lambda 매개변수를 지킨다. 단순 lambda
 header에서 타입 표기가 섞여도 모든 매개변수 이름을 shadowing에 반영하며, 일부 이름만 읽히는 복잡한 header는

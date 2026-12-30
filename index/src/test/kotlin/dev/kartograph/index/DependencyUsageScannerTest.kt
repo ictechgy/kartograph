@@ -137,4 +137,45 @@ class DependencyUsageScannerTest {
         visitField(Opcodes.ACC_PUBLIC, "value", "L$type;", null, null).visitEnd()
         visitEnd()
     }.toByteArray()
+
+    @Test
+    fun `generic arguments of local variables are used but are not public api`(@TempDir root: Path) {
+        val source = root.resolve("App.java")
+        source.writeText("""
+            public class App {
+              public int generic() { java.util.List<java.net.URI> entries = new java.util.ArrayList<>(); return entries.size(); }
+              public int plain() { java.time.Instant value = null; return value == null ? 0 : 1; }
+            }
+        """.trimIndent())
+        fun compile(name: String, debug: String): Path = root.resolve(name).createDirectories().also { classes ->
+            assertTrue(ToolProvider.getSystemJavaCompiler().run(null, null, null, debug, "-d", classes.toString(), source.toString()) == 0)
+        }
+        val classes = compile("debug", "-g")
+        val usage = DependencyUsageScanner().scan(listOf(classes))
+        assertContains(usage.referencedClasses, "java/net/URI")
+        assertContains(usage.referencedClasses, "java/time/Instant")
+        assertFalse("java/net/URI" in usage.apiClasses)
+        assertContains(ExternalReferenceScanner().scan(listOf(classes)), "java/net/URI")
+        // 디버그 정보가 없으면 근거도 없다.
+        assertFalse("java/net/URI" in DependencyUsageScanner().scan(listOf(compile("stripped", "-g:none"))).referencedClasses)
+    }
+
+    @Test
+    fun `generic arguments of locals in an inline function body are not public api`() {
+        val writer = ClassWriter(0)
+        writer.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "Body", null, "java/lang/Object", null)
+        writer.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "body", "()V", null, null).apply {
+            visitCode()
+            val start = org.objectweb.asm.Label().also(::visitLabel)
+            visitInsn(Opcodes.RETURN)
+            val end = org.objectweb.asm.Label().also(::visitLabel)
+            visitLocalVariable("entries", "Ljava/util/List;", "Ljava/util/List<Llib/Type;>;", start, end, 0)
+            visitMaxs(0, 1)
+            visitEnd()
+        }
+        writer.visitEnd()
+        fun read(visitor: ReferenceVisitor) = visitor.also { org.objectweb.asm.ClassReader(writer.toByteArray()).accept(it, 0) }.referenced
+        assertContains(read(ReferenceVisitor()), "lib/Type")
+        assertFalse("lib/Type" in read(ReferenceVisitor(localSignatures = false)))
+    }
 }

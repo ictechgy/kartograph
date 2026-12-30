@@ -156,7 +156,9 @@ public object LanguageTraversalCodec {
         require(content.length <= 64 * 1024 * 1024) { "persistence facts exceed 64 MiB" }
         val document = SnapshotJsonParser(content, generalNumbers = true).parse() as? Map<*, *>
             ?: throw IllegalArgumentException("persistence facts must be a bridge-facts document")
-        require(document["format"] == "bridge-facts" && document["target"] == "persistence") { "persistence facts must be a persistence bridge-facts document" }
+        // `schema`는 사실이 0건이면 계약대로 명시적 null target과 빈 facts를 낸다. 모델링 근거가 없는 정상 문서다.
+        val empty = "target" in document && document["target"] == null && (document["facts"] as? List<*>)?.isEmpty() == true
+        require(document["format"] == "bridge-facts" && (document["target"] == "persistence" || empty)) { "persistence facts must be a persistence bridge-facts document" }
         // 다른 프로젝트 루트의 문서는 같은 usr·줄이라도 이 순회의 호출을 근거하지 않는다(isthmus도 같은 project만 잇는다).
         require(document["project"] == project) { "persistence facts must come from the same --project root" }
         val facts = document["facts"] as? List<*> ?: throw IllegalArgumentException("bridge-facts document has no facts array")

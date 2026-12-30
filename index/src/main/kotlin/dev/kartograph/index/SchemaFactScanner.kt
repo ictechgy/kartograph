@@ -342,10 +342,10 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                 val location = file.location(match.range.first)
                 when (match.groupValues[1]) {
                     "Query" -> {
-                        // Room은 쿼리 안의 엔티티명을 테이블명으로 해석한다.
+                        // Room SQL의 이름은 SQLite의 물리 테이블·뷰 이름이다. 같은 철자의 Kotlin 타입이나 import 별칭으로 바꾸지 않는다.
                         val expr = args.values.firstNamed("value")
                             ?: args.values.firstOrNull()?.takeUnless { it.isNamedArgument() }
-                        emitSqlExpression(expr, location, entities, facts, stats, translateEntities = true)
+                        emitSqlExpression(expr, location, facts, stats)
                     }
                     "RawQuery" -> {
                         // 관측 쿼리는 호출 시점에 도착한다 — 항상 동적 사실이다.
@@ -363,10 +363,10 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                 if (!inside) stats.unattributedColumns++
             }
         }
-        if (file.jdbc) scanSqlCalls(file, JDBC_SQL_CALL, entities, facts, stats, consumed)
-        if (file.springJdbc) springJdbcCall(file)?.let { scanSqlCalls(file, it, entities, facts, stats, consumed) }
+        if (file.jdbc) scanSqlCalls(file, JDBC_SQL_CALL, facts, stats, consumed)
+        if (file.springJdbc) springJdbcCall(file)?.let { scanSqlCalls(file, it, facts, stats, consumed) }
         if (file.jooq) {
-            scanSqlCalls(file, JOOQ_SQL_CALL, entities, facts, stats, consumed)
+            scanSqlCalls(file, JOOQ_SQL_CALL, facts, stats, consumed)
             JOOQ_RELATION_CALL.findAll(file.masked).forEach { match ->
                 val open = match.range.last
                 val end = balancedEnd(file.code, open)
@@ -390,7 +390,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             scanExposedUses(file, exposedTables, facts, stats)
             scanSchemaUtils(file, exposedTables, facts, stats)
         }
-        scanSqlLiterals(file, entities, facts, stats, consumed)
+        scanSqlLiterals(file, facts, stats, consumed)
     }
 
     /** SQLDelight `.sq`/`.sqm` 파일 전체를 SQL로 읽는다 — 라벨(`name:`)은 렉서가 무시한다. */
@@ -616,7 +616,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             // reference("col", OtherTable)의 테이블 인자는 부모 관계 참조다.
             if (match.groupValues[1] in REFERENCE_FACTORIES) {
                 args.drop(1).forEach { arg ->
-                    IDENTIFIER.find(arg.trim().substringAfterLast('='))?.groupValues?.get(1)
+                    exposedReference(arg.trim().substringAfterLast('='), exposedTables)
                         ?.let { parent ->
                             val target = exposedTables[parent]
                             if (target != null) {
@@ -639,7 +639,8 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         stats: ScanStats,
     ) {
         EXPOSED_USE.findAll(file.masked).forEach { match ->
-            val receiver = match.groupValues[1]
+            // 한정자를 버리면 `b.Users`가 같은 패키지의 `Users`로 확정된다. 전체 경로로 찾고, 풀리지 않으면 단순 이름으로 다시 찾지 않는다.
+            val receiver = qualifiedReceiver(file.masked, match.groups[1]!!.range)
             val location = file.location(match.range.first)
             val channel = exposedTables[receiver]
             if (channel != null) {
@@ -659,8 +660,9 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                         // 같은 호출 안에서 같은 수신자는 한 번만 센다 — 조건식의
                         // `Users.id` 같은 참조가 수신자 사실을 중복으로 만들지 않게 한다.
                         val seenReceivers = mutableSetOf(receiver)
-                        EXPOSED_RECEIVER.findAll(file.code.substring(open + 1, end)).forEach { inner ->
-                            val innerName = inner.groupValues[1]
+                        val arguments = file.code.substring(open + 1, end)
+                        EXPOSED_RECEIVER.findAll(arguments).forEach { inner ->
+                            val innerName = qualifiedReceiver(arguments, inner.range)
                             if (!seenReceivers.add(innerName)) return@forEach
                             val target = exposedTables[innerName]
                             if (target != null) {
@@ -677,6 +679,31 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         }
     }
 
+    /**
+     * [name]의 타입 이름 앞에 쓴 한정자까지 이은 경로다(`b . Users` → `b.Users`). `this.`는 뗀다. 앞이 이름이 아닌 식이면(`tables().Users`)
+     * 어느 선언인지 모르므로 색인에 없는 `?.Users`를 돌려준다.
+     */
+    private fun qualifiedReceiver(text: String, name: IntRange): String {
+        val simple = text.substring(name)
+        val from = (name.first - MAX_QUALIFIER).coerceAtLeast(0)
+        val before = text.substring(from, name.first)
+        if (!before.trimEnd().endsWith('.')) return simple
+        val qualifier = QUALIFIER_BEFORE.find(before)?.value?.filterNot(Char::isWhitespace)?.removePrefix("this.") ?: return "?.$simple"
+        return qualifier + simple
+    }
+
+    /**
+     * `reference("city", b.Cities)`의 테이블 인자다. 소문자 조각은 패키지, 첫 대문자 조각부터 타입이다. 이어지는 대문자 조각은 중첩
+     * 객체(`Tables.Cities`)로 풀릴 때만 붙인다. 대문자 조각이 없으면 첫 이름이다.
+     */
+    private fun exposedReference(argument: String, exposedTables: SchemaTableNames.Scope): String? {
+        val segments = QUALIFIED_NAME.find(argument)?.value?.split('.')?.map(String::trim) ?: return null
+        val type = segments.indexOfFirst { it.first().isUpperCase() }
+        if (type < 0) return segments.first()
+        val paths = (type until segments.size).takeWhile { segments[it].first().isUpperCase() }.map { segments.take(it + 1).joinToString(".") }
+        return paths.lastOrNull { exposedTables[it] != null } ?: paths.first()
+    }
+
     /** `SchemaUtils.create(Users)` 같은 DDL 호출의 테이블 인자를 읽는다. */
     private fun scanSchemaUtils(
         file: SourceFile,
@@ -690,8 +717,9 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             if (end <= open) return@forEach
             val location = file.location(match.range.first)
             val seenReceivers = mutableSetOf<String>()
-            EXPOSED_RECEIVER.findAll(file.code.substring(open + 1, end)).forEach { inner ->
-                val innerName = inner.groupValues[1]
+            val arguments = file.code.substring(open + 1, end)
+            EXPOSED_RECEIVER.findAll(arguments).forEach { inner ->
+                val innerName = qualifiedReceiver(arguments, inner.range)
                 if (!seenReceivers.add(innerName)) return@forEach
                 val target = exposedTables[innerName]
                 if (target != null) {
@@ -718,7 +746,6 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     private fun scanSqlCalls(
         file: SourceFile,
         pattern: Regex,
-        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: MutableList<IntRange>,
@@ -733,7 +760,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             val args = callArguments(file.code, open, end)
             if (args.all { it.isBlank() }) return@forEach
             val expr = args.firstOrNull()?.takeUnless { it.isNamedArgument() }
-            emitSqlExpression(expr, file.location(match.range.first), entities, facts, stats)
+            emitSqlExpression(expr, file.location(match.range.first), facts, stats)
         }
     }
 
@@ -741,14 +768,12 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     private fun emitSqlExpression(
         expression: String?,
         location: BridgeLocation,
-        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
-        translateEntities: Boolean = false,
     ) {
         val (value, dynamic) = expression?.let(::literalOrDynamicChannel) ?: (null to true)
         if (value != null && !dynamic) {
-            emitSql(value, location, entities, facts, stats, translateEntities = translateEntities)
+            emitSql(value, location, facts, stats)
         } else {
             stats.unjoinedDynamic++
             facts += dynamicFact(expression, location)
@@ -756,29 +781,18 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     }
 
     /**
-     * 디코딩된 SQL 문자열에서 관계를 읽는다.
-     * [translateEntities]는 Room `@Query`·JPQL처럼 엔티티명이 테이블명으로 해석되는
-     * 문맥에서만 켠다 — JDBC의 `"FROM Region"`은 진짜 테이블 이름일 수 있다.
+     * 디코딩된 SQL 문자열에서 관계를 읽는다. 이름은 SQL에 적힌 물리 이름 그대로다.
      * [strict]는 게이트 없는 리터럴용이다 — 소문자 키워드는 산문으로 보고 발화하지 않는다.
      */
     private fun emitSql(
         sql: String,
         location: BridgeLocation,
-        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         strict: Boolean = false,
-        translateEntities: Boolean = false,
     ) {
         val (relations, unresolved) = sqlRelations(sql, strict)
-        relations.forEach { relation ->
-            val tables = if (translateEntities) entities.channels(relation.name) else emptySet()
-            val name = if (tables.isEmpty()) relation.name else tables.singleOrNull()
-            if (name != null) facts += relationFact(name, location) else {
-                stats.unresolvedEntities++
-                facts += dynamicFact(relation.name, location)
-            }
-        }
+        relations.forEach { relation -> facts += relationFact(relation.name, location) }
         if (unresolved > 0) {
             stats.unjoinedDynamic += unresolved
             facts += dynamicFact(sql, location)
@@ -788,7 +802,6 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
     /** 게이트 호출이 소비하지 않은 문자열 리터럴 전부를 SQL 모양으로 걸러 스캔한다. */
     private fun scanSqlLiterals(
         file: SourceFile,
-        entities: SchemaTableNames.Scope,
         facts: MutableList<BridgeFact>,
         stats: ScanStats,
         consumed: List<IntRange>,
@@ -819,12 +832,7 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
             } else {
                 val decoded = if (raw) decodeRawLiteral(body) else decodeLiteral(body)
                 if (looksLikeSql(decoded, strict = true)) {
-                    // 게이트 없는 리터럴은 네이티브 SQL이다 — 엔티티명 번역은
-                    // Room/JPQL `@Query` 경로에서만 의미가 있어 여기선 끈다.
-                    emitSql(
-                        decoded, location, entities, facts, stats,
-                        strict = true, translateEntities = false,
-                    )
+                    emitSql(decoded, location, facts, stats, strict = true)
                 } else if (looksLikeSql(decoded)) {
                     // SQL 동사를 가졌지만 대문자 형태가 아닌 리터럴 — 산문일 가능성이
                     // 커 관계를 만들지 않지만, 버린 개수는 limitation으로 남긴다.
@@ -1041,7 +1049,6 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
         val KOTLIN_MODIFIERS = setOf("public", "private", "protected", "internal", "open", "final", "abstract", "override", "lateinit", "const")
         val GETTER = Regex("\\s+(?:@[A-Za-z_][A-Za-z0-9_.:]*(?:\\([^()]*\\))?\\s*)*(?:inline\\s+)?get\\s*\\(\\s*\\)")
         val CLASS_LITERAL = Regex("([A-Za-z_][A-Za-z0-9_.]*)\\s*(?:::class|\\.class)")
-        val IDENTIFIER = Regex("([A-Za-z_][A-Za-z0-9_]*)")
         // `=` 뒤에 `=`가 이어지면 비교 식(`flag == x`)이라 명명 인자가 아니다.
         val NAMED_ARGUMENT = Regex("^[A-Za-z_][A-Za-z0-9_.]*\\s*=(?!=)")
         val STRING_ITEM = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
@@ -1058,6 +1065,10 @@ public class SchemaFactScanner(private val projectRoot: Path, private val jpaNam
                 "fullJoin|crossJoin|naturalJoin|exists|count)\\b",
         )
         val EXPOSED_RECEIVER = Regex("\\b([A-Z][A-Za-z0-9_]*)\\b")
+        val QUALIFIER_BEFORE = Regex("(?<![\\w.)\\]?!])(?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)+$")
+
+        /** 타입 이름 앞에서 한정자를 찾는 길이다. */
+        const val MAX_QUALIFIER = 256
         val JOIN_VERBS = setOf("join", "innerJoin", "leftJoin", "rightJoin", "fullJoin", "crossJoin", "naturalJoin")
         val COLUMN_FACTORY = Regex(
             "\\b(integer|long|short|byte|uinteger|ubyte|ushort|ulong|float|double|bool|boolean|char|" +
