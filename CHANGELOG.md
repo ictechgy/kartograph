@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-30
+
 ### Fixed
 
 - `bridges`가 Flutter 처리기의 `when (call.method)`를 줄이 아니라 가지 단위로 읽는다. 쉼표로 나눈 조건 중 일부만 나오거나 가지 안의
@@ -1689,7 +1691,8 @@ before/current snapshot을 다시 캡처한다. 기존 impact JSON/API는 유지
 - `bridge-facts`의 프로젝트와 위치를 상대경로로 제한하고 사용되지 않는 빈 test-support module을 제거했다.
 - 배포본에 내장된 ASM과 Kotlin/JetBrains runtime dependency의 제3자 라이선스를 함께 제공한다.
 
-[Unreleased]: https://github.com/ictechgy/kartograph/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/ictechgy/kartograph/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/ictechgy/kartograph/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/ictechgy/kartograph/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/ictechgy/kartograph/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/ictechgy/kartograph/releases/tag/v0.25.0
