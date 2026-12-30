@@ -52,3 +52,10 @@
 - [Scripts/AGENTS.md](Scripts/AGENTS.md) — 실행 안전성과 PR gate
 - [fixtures/AGENTS.md](fixtures/AGENTS.md) — compiler 코퍼스의 양방향 기대값
 - [.github/AGENTS.md](.github/AGENTS.md) — CI 상태·권한·배포 경계
+
+## Lean Harness 및 루프 브레이커
+
+- 정본 규칙: [isthmus `docs/HARNESS.md`](https://github.com/ictechgy/isthmus/blob/4064b54080772d0df01e9c6a2ef11cdb03ad3473/docs/HARNESS.md) · 공유 스킬: [`graph-harness`](https://github.com/ictechgy/isthmus/blob/4064b54080772d0df01e9c6a2ef11cdb03ad3473/.agents/skills/graph-harness/SKILL.md).
+- 모든 PR 본문 상단에 Tier(0/1/2) 스펙 카드를 적고, `.github/workflows/graph-harness.yml`이 생성하는 `evidence.json` 아티팩트로 검증한다.
+- AI 리뷰는 **Soft Gate**(머지 차단권 없음, 반례 후보 생성기)이며 `merge-base` 통과·`HEAD` 실패인 **신규 회귀만** 차단한다.
+- 리뷰-수정 루프는 최대 **2라운드**(`Review-Round <= 2`)로 제한하며, 동일 비테스트 파일의 30일 3회 `fix` 핫스팟이나 `+40 LoC` 단일 반례 패치는 Tier 2 근본 스펙 또는 측정된 `limitations` 전환을 요구한다.
