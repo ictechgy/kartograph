@@ -1,9 +1,12 @@
 package dev.kartograph.cli
 
 import dev.kartograph.core.CodeGraph
+import dev.kartograph.core.EdgeKind
+import dev.kartograph.core.GraphEdge
 import dev.kartograph.core.GraphNode
 import dev.kartograph.core.NodeId
 import dev.kartograph.core.NodeKind
+import dev.kartograph.core.SourceLocation
 import dev.kartograph.export.LanguageTraversalCodec
 import dev.kartograph.export.McpJsonCodec
 import dev.kartograph.export.QuerySnapshot
@@ -121,6 +124,70 @@ class TraversalCliTest {
         val render = rows.getValue("method:p/Screen#render(Lp/Api;)V")
         assertEquals(listOf(0L), render["roots"], "a root reached from another root lists only the other root")
         assertEquals(listOf(0L, 1L), rows.getValue("method:p/Http#get()V")["roots"])
+    }
+
+    @Test
+    fun `agent format compacts the same traversal and keeps the defaults`(@TempDir root: Path) {
+        val graph = capture(root)
+        val target = "method:p/Http#get()V"
+        val traversal = arrayOf("--graph-file", graph.toString(), "--project", root.toString(), "--generated-at", "2026-09-27T00:00:00Z")
+        val full = run("impact", target, "--format", "language-traversal", *traversal)
+        val document = document(full)
+        val execution = run("impact", target, "--format", "agent", *traversal)
+        assertEquals(0, execution.status, execution.error)
+        val lines = execution.output.trimEnd().lines()
+        val rows = reached(document).values
+        assertEquals("[IMPACT] Http.get (src/p/Http.java:1) | reached:${rows.size} | depth:${rows.maxOf { it["depth"] as Long }}", lines.first())
+        assertEquals(rows.size, lines.count { it.startsWith("  d") })
+        assertContains(lines, "  d1 src/p/RealApi.java:1 RealApi.call [direct] | package p; class RealApi implements Api { public void call() { Http.get(")
+        assertEquals("unknown: ${(document["limitations"] as List<*>).size} repo-wide limitation(s) (see --format language-traversal)", lines.last())
+        assertTrue(execution.output.length < full.output.length / 3)
+
+        val main = "method:p/Main#main([Ljava/lang/String;)V"
+        assertTrue(run("reach", main, "--format", "agent", *traversal).output.startsWith("[REACH] Main.main (src/p/Main.java:1) | reached:"))
+        assertEquals(run("reach", main, *traversal).output, run("reach", main, "--format", "language-traversal", *traversal).output)
+        val default = run("impact", target, "--graph-file", graph.toString())
+        assertEquals("kartograph-impact", document(default)["format"])
+        assertEquals(default.output, run("impact", target, "--graph-file", graph.toString(), "--format", "json").output)
+
+        val missing = run("impact", target, "p.Gone", "--format", "agent", *traversal)
+        assertEquals(64, missing.status)
+        assertContains(missing.output, "\nnot-found: p.Gone\n")
+    }
+
+    @Test
+    fun `agent format caps symbols at 20 and counts the rest`(@TempDir root: Path) {
+        val target = GraphNode(NodeId("method:p/T#run()V"), "run", NodeKind.METHOD)
+        val callers = List(23) { GraphNode(NodeId("method:p/C$it#call()V"), "call", NodeKind.METHOD) }
+        val graph = root.resolve("graph.json").also { Files.writeString(it, QuerySnapshotCodec.render(QuerySnapshot(
+            CodeGraph(callers + target, callers.map { caller -> GraphEdge(caller.id, target.id, EdgeKind.CALL) }), emptyList(), emptyList()))) }
+        val lines = run("impact", target.id.value, "--format", "agent", "--graph-file", graph.toString(), "--project", root.toString()).output.lines()
+        assertEquals("[IMPACT] T.run | reached:23 | depth:1", lines.first())
+        assertEquals(20, lines.count { it.startsWith("  d") })
+        assertContains(lines, "  ... +3 more (re-run with --format language-traversal for full list)")
+    }
+
+    /** 위치는 snapshot이 정하므로 project 밖 파일, 소스가 아닌 파일, 옮긴 파일의 내용은 싣지 않는다. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    fun `agent previews read only project sources`(@TempDir temporary: Path) {
+        val project = Files.createDirectories(temporary.resolve("project/src")).parent
+        Files.writeString(temporary.resolve("Outside.kt"), "outside")
+        Files.createSymbolicLink(project.resolve("src/Link.kt"), temporary.resolve("Outside.kt"))
+        Files.writeString(project.resolve("src/local.properties"), "token")
+        Files.writeString(project.resolve("src/A.kt"), "first\nsecond\n")
+        val lines = SourceLines(project.toRealPath())
+        assertEquals("second", lines.read(SourceLocation("src/A.kt", 2)))
+        listOf(SourceLocation("src/A.kt", 9), SourceLocation("src/A.kt"), SourceLocation("../Outside.kt", 1), SourceLocation("src/Link.kt", 1),
+            SourceLocation("src/local.properties", 1), SourceLocation("src/Gone.kt", 1), SourceLocation("src/\u0000.kt", 1)).forEach { assertNull(lines.read(it), it.path) }
+    }
+
+    @Test
+    fun `agent previews are left out when the snapshot inputs are stale`(@TempDir root: Path) {
+        val graph = capture(root)
+        Files.write(root.resolve("classes/p/Http.class"), byteArrayOf(0), java.nio.file.StandardOpenOption.APPEND)
+        val output = run("impact", "method:p/Http#get()V", "--format", "agent", "--graph-file", graph.toString(), "--project", root.toString()).output
+        assertContains(output, "  d1 src/p/RealApi.java:1 RealApi.call [direct]\n")
     }
 
     @Test
@@ -474,6 +541,8 @@ class TraversalCliTest {
             arrayOf(*base, *project, "--revision", "abc\u2028") to "--revision must be non-empty",
             arrayOf(*base, *project, "--symbol", "method:p/B#run()V\u2029") to "invalid symbol",
             arrayOf(*base, *project, "--symbol", "method:p/B#run()V\u007f") to "invalid symbol",
+            arrayOf("impact", "method:p/A#run()V", "--format", "agent", "--graph-file", graph.toString(), *project, "--all") to "not supported with",
+            arrayOf("impact", "method:p/A#run()V", "--format", "agent", "--graph-file", graph.toString(), "--source-edits") to "source edits require json",
             arrayOf("impact", "method:p/A#run()V", "--format", "text", "--graph-file", graph.toString()) to "invalid impact format",
             arrayOf("reach", "method:p/A#run()V", "--format", "json", "--graph-file", graph.toString(), *project) to "supports only",
         ).forEach { (arguments, message) ->
@@ -499,6 +568,7 @@ class TraversalCliTest {
             arrayOf("impact", "--format", "language-traversal", "-h") to "kartograph impact --format language-traversal <usr>",
             arrayOf("impact", "--help", "--format", "language-traversal") to "kartograph impact --format language-traversal <usr>",
             arrayOf("reach", "--format", "language-traversal", "--help") to "kartograph reach <usr>",
+            arrayOf("impact", "--format", "agent", "--help") to "kartograph impact --format language-traversal <usr>",
             arrayOf("reach", "-h") to "kartograph reach <usr>",
         ).forEach { (arguments, usage) ->
             val execution = run(*arguments)

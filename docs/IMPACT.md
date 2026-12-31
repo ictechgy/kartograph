@@ -471,6 +471,22 @@ kartograph reach <usr>... --graph-file graph.json --project .
   쓴 로컬 연결을 주면 project 밖 입력(의존성 JAR, 옮긴 build 디렉터리)도 확인한다. `matched`면 한계를 싣지 않고, 아니면
   `graph-file-freshness-unverified:`·`graph-file-freshness-stale:`로 원인을 싣는다. stale이어도 문서는 낸다.
 
+### 에이전트용 압축 텍스트 (`--format agent`)
+
+`impact`와 `reach`의 `--format agent`는 같은 순회를 JSON 대신 심볼당 한 줄로 낸다. 옵션과 종료 코드는 순회 문서와 같고,
+isthmus 입력이 아니다.
+
+```text
+[IMPACT] Repository.load (src/sample/Repository.kt:12) | reached:23 | depth:3
+  d1 src/sample/Screen.kt:40 Screen.render [direct] | repository.load()
+  ... +3 more (re-run with --format language-traversal for full list)
+unknown: 4 repo-wide limitation(s) (see --format language-traversal)
+```
+
+가까운 심볼부터 20개까지 싣고 나머지와 한계는 개수로 적는다. 순회가 잘렸으면 머리 줄에 `truncated:<이유>`를, 해석하지 못한
+root가 있으면 `not-found:` 줄을 더한다. 위치를 모르는 심볼은 그 자리에 USR을 적는다. 소스 미리보기는 `--project` 안의
+Kotlin·Java 소스에서만 읽으며, snapshot 입력이 바뀌었으면(`graph-file-freshness-stale`) 싣지 않는다.
+
 ### 테스트 소스 (`--include-tests`)
 
 테스트 소스는 production과 따로 컴파일되는 별도 프로그램으로 본다. production 코드는 테스트 class를 참조·생성하지

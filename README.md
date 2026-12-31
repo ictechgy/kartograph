@@ -183,6 +183,8 @@ kartograph routes --role client --project . --wrappers http-wrappers.json app/sr
 kartograph routes --role server --project . --service api --graph-file graph.json
 # Multi-root reverse traversal for isthmus trace, rooted at every route-call symbol (language-traversal v1).
 kartograph impact --format language-traversal --roots-from routes.json --graph-file graph.json --project .
+# The same traversal as compact text for a coding agent: one line per symbol, at most 20.
+kartograph impact 'method:sample/Repository#load()V' --format agent --graph-file graph.json --project .
 kartograph skill --project .
 ```
 
