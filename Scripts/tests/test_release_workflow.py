@@ -499,7 +499,8 @@ class ReleaseJobBoundaryTest(unittest.TestCase):
             self.assertEqual({"contents": "read"}, job.get("permissions"))
             self.assertNotIn("environment", job)
             self.assertEqual([], job_dependencies(job))
-            self.assertEqual("45", job.get("timeout-minutes"))
+        self.assertEqual("45", self.coverage.get("timeout-minutes"))
+        self.assertEqual("75", self.verify.get("timeout-minutes"))
         self.assertNotIn("outputs", self.coverage)
         self.assertEqual(list(COVERAGE_BLOCKS),
                          [step.get("name") for step in self.coverage["steps"] if "run" in step
