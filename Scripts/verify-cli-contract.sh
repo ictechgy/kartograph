@@ -67,6 +67,7 @@ expect_status 0 "impact --help" impact --help
 expect_status 0 "impact --format language-traversal --help" impact --format language-traversal --help
 expect_status 0 "impact --format language-traversal -h" impact --format language-traversal -h
 expect_status 0 "reach --format language-traversal --help" reach --format language-traversal --help
+expect_status 0 "impact --format agent --help" impact --format agent --help
 expect_status 0 "skill --help" skill --help
 expect_status 0 "cycles --help" cycles --help
 expect_status 0 "rules --help" rules --help
@@ -139,6 +140,7 @@ expect_output '"format": "code-graph"' "graph의 교환 JSON 문서" graph --cla
 expect_output '"limitations"' "graph JSON의 한계 필드" graph --classes "$TEMPORARY_DIRECTORY/classes" --format json
 "$BINARY" snapshot --classes "$TEMPORARY_DIRECTORY/classes" --project "$TEMPORARY_DIRECTORY" > "$TEMPORARY_DIRECTORY/graph.json" 2>/dev/null
 expect_output '"graphRevision": "sha256:' "language-traversal의 그래프 내용 해시" reach class:Probe --graph-file "$TEMPORARY_DIRECTORY/graph.json" --project "$TEMPORARY_DIRECTORY" --generated-at 2026-09-27T00:00:00Z
+expect_output '^\[REACH\] Probe' "agent 형식의 압축 텍스트" reach class:Probe --format agent --graph-file "$TEMPORARY_DIRECTORY/graph.json" --project "$TEMPORARY_DIRECTORY"
 expect_output '"revision": "given-rev"' "language-traversal의 --revision 값" reach class:Probe --graph-file "$TEMPORARY_DIRECTORY/graph.json" --project "$TEMPORARY_DIRECTORY" --revision given-rev
 expect_output 'class-hops-narrowed: 0 ' "좁힌 class hop 모드의 한계 문구" reach class:Probe --graph-file "$TEMPORARY_DIRECTORY/graph.json" --project "$TEMPORARY_DIRECTORY" --class-hops member-only
 expect_output '"roles": \["client"\]' "routes의 http 클라이언트 문서" routes --role client --project "$TEMPORARY_DIRECTORY" empty

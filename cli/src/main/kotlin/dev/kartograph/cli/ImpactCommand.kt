@@ -28,10 +28,10 @@ internal object ImpactCommand {
         val formatIndex = arguments.indexOf("--format")
         val format = if (formatIndex >= 0) arguments.getOrNull(formatIndex + 1) else null
         val sourceOptions = setOf("--source-edits", "--source-limit", "--source-offset")
-        if (format == "language-traversal" && arguments.any { it in sourceOptions })
+        if (format in TraversalCommand.FORMATS && arguments.any { it in sourceOptions })
             return usage(error, "source edits require json format")
-        if (format == "language-traversal") return TraversalCommand.run(arguments, TraversalDirection.DEPENDENTS, output, error)
-        if (formatIndex >= 0 && format != "json") return usage(error, "invalid impact format: use json or language-traversal")
+        if (format in TraversalCommand.FORMATS) return TraversalCommand.run(arguments, TraversalDirection.DEPENDENTS, output, error)
+        if (formatIndex >= 0 && format != "json") return usage(error, "invalid impact format: use json, language-traversal or agent")
         if (formatIndex >= 0) return run(arguments.filterIndexed { index, _ -> index != formatIndex && index != formatIndex + 1 }, output, error)
         val values = mutableMapOf<String, MutableList<String>>()
         val symbols = mutableListOf<String>()
@@ -262,7 +262,8 @@ internal object ImpactCommand {
           --revision <hash>        require the current snapshot to carry this commit label
           --base-revision <hash>   require the base snapshot to carry this commit label
           --snapshot-max-mib <n>  current/base snapshot read maximum in MiB, 1..1024 (default 64)
-          --format <format>        json (default, kartograph-impact v1) or language-traversal (isthmus trace input;
+          --format <format>        json (default, kartograph-impact v1), language-traversal (isthmus trace input) or agent
+                                   (the same traversal as compact text, one line per symbol;
                                    see `kartograph impact --format language-traversal --help`)
 
         Capture matching project/variant inputs with `snapshot --include-paths` after building.

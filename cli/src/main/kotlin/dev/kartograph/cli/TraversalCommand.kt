@@ -8,6 +8,7 @@ import dev.kartograph.analysis.TraversalDirection
 import dev.kartograph.analysis.TraversalDispatch
 import dev.kartograph.analysis.TraversalEdges
 import dev.kartograph.analysis.TraversalRootResolver
+import dev.kartograph.export.AgentTraversalRenderer
 import dev.kartograph.export.ExternalInputBindingsCodec
 import dev.kartograph.export.LanguageTraversalCodec
 import dev.kartograph.export.LanguageTraversalMetadata
@@ -24,9 +25,13 @@ import java.time.format.DateTimeParseException
  * `impact --format language-traversal`(역방향)과 `reach`(정방향)가 공유하는 `language-traversal` v1 생산자다.
  *
  * 기존 `impact` JSON(`kartograph-impact` v1)은 바꾸지 않고, 다중 root 귀속·근거 등급·잇지 못한 호출을 싣는
- * 새 형식만 여기서 낸다. 선택·탐색 정책은 analysis의 [LanguageTraversal]에 있다.
+ * 새 형식만 여기서 낸다. 선택·탐색 정책은 analysis의 [LanguageTraversal]에 있다. 두 명령의 `--format agent`는 같은 순회를
+ * [AgentTraversalRenderer]의 압축 텍스트로 낸다.
  */
 internal object TraversalCommand {
+    /** 순회가 내는 형식이다. `impact`는 이 값일 때만 순회를 고른다. */
+    val FORMATS: Set<String> = setOf("language-traversal", "agent")
+
     private val VALUE_OPTIONS = setOf(
         "--graph-file", "--symbol", "--roots-from", "--project", "--depth", "--dispatch", "--generated-at",
         "--revision", "--snapshot-max-mib", "--max-reached", "--format", "--input-bindings", "--class-hops", "--persistence-facts",
@@ -43,21 +48,21 @@ internal object TraversalCommand {
         val parsed = try { parse(arguments) } catch (invalid: TraversalUsageException) { return usage(error, invalid.text) }
         val values = parsed.first
         val format = values["--format"]?.single()
-        if (format != null && format != "language-traversal") return usage(error, "${command(direction)} supports only --format language-traversal")
+        if (format != null && format !in FORMATS) return usage(error, "${command(direction)} supports only --format language-traversal or agent")
         val options = options(values, parsed.second, error) ?: return 64
         return execute(options, direction, output, error)
     }
 
     /**
      * 도움말 요청인지 본다. `impact --help`가 안내하는 `impact --format language-traversal --help`처럼 형식 선택 한 쌍이
-     * 함께 오므로, `--format language-traversal`을 뗀 나머지가 `--help`나 `-h` 하나뿐이면 도움말이다.
+     * 함께 오므로, 순회 형식([FORMATS]) 선택을 뗀 나머지가 `--help`나 `-h` 하나뿐이면 도움말이다.
      *
      * @param arguments 명령 이름을 뗀 인자 목록.
      * @return 도움말을 출력해야 하면 true.
      */
     private fun isHelpRequest(arguments: List<String>): Boolean {
         val formatIndex = arguments.indexOf("--format")
-        val hasTraversalFormat = formatIndex >= 0 && arguments.getOrNull(formatIndex + 1) == "language-traversal"
+        val hasTraversalFormat = formatIndex >= 0 && arguments.getOrNull(formatIndex + 1) in FORMATS
         val remaining = if (hasTraversalFormat) arguments.filterIndexed { index, _ -> index != formatIndex && index != formatIndex + 1 } else arguments
         return remaining == listOf("--help") || remaining == listOf("-h")
     }
@@ -67,6 +72,7 @@ internal object TraversalCommand {
         val graphFile: String, val roots: List<String>, val project: String, val depth: Int, val dispatch: TraversalDispatch,
         val generatedAt: String, val revision: String?, val maximumBytes: Int, val maximumMiB: Int, val maxReached: Int,
         val includeTests: Boolean, val inputBindings: String?, val classHops: TraversalClassHops, val persistenceFacts: String?,
+        val agent: Boolean,
     )
 
     /** 사용 오류 문구를 파서 밖으로 전달한다. 입력 값을 문구에 넣지 않는다. */
@@ -91,7 +97,7 @@ internal object TraversalCommand {
 
     /** 기존 impact 전용 옵션은 새 형식에서 의미가 없으므로 조용히 무시하지 않고 거부한다. */
     private fun unsupported(option: String): String =
-        if (option in IMPACT_ONLY) "$option is not supported with --format language-traversal" else "unknown traversal option: $option"
+        if (option in IMPACT_ONLY) "$option is not supported with --format language-traversal or agent" else "unknown traversal option: $option"
 
     private fun options(values: Map<String, List<String>>, positional: List<String>, error: PrintStream): Options? {
         val graphFile = values["--graph-file"]?.single() ?: return null.also { usage(error, "provide exactly one --graph-file") }
@@ -114,7 +120,8 @@ internal object TraversalCommand {
         }
         val roots = rootRequests(positional + values["--symbol"].orEmpty(), values["--roots-from"]?.single(), error) ?: return null
         return Options(graphFile, roots, project, depth, dispatch, generatedAt, revision, limit.maximumBytes, limit.maximumMiB, maxReached,
-            "--include-tests" in values, values["--input-bindings"]?.single(), classHops, values["--persistence-facts"]?.single())
+            "--include-tests" in values, values["--input-bindings"]?.single(), classHops, values["--persistence-facts"]?.single(),
+            values["--format"]?.single() == "agent")
     }
 
     /** isthmus는 모든 문서의 project가 같은 realpath 문자열이어야 조인한다. routes와 같은 규칙으로 만든다. */
@@ -193,10 +200,17 @@ internal object TraversalCommand {
         // --revision도 snapshot 라벨도 없을 때만 git으로 확인한다. git 격리 때문에 확인하지 못했으면 그 사실을 한계로 남긴다.
         val inspection = if (options.revision == null && snapshot.revision == null) GitRevision.inspect(Path.of(options.project)) else null
         val limitations = traversal.limitations + scope.limitations + snapshot.limitations + listOfNotNull(freshness, inspection?.limitation)
+        val result = traversal.copy(limitations = limitations)
+        if (options.agent) {
+            // 입력이 바뀐 snapshot의 줄 번호는 지금 소스의 다른 줄을 가리킬 수 있으므로 미리보기를 싣지 않는다.
+            val stale = freshness?.startsWith("graph-file-freshness-stale:") == true
+            output.print(if (stale) AgentTraversalRenderer.render(result) else AgentTraversalRenderer.render(result, SourceLines(Path.of(options.project))::read))
+            return if (traversal.rootNotFound) 64 else 0
+        }
         val revision = options.revision ?: snapshot.revision ?: inspection?.revision
         val metadata = LanguageTraversalMetadata(options.generatedAt, options.project, revision,
             LanguageTraversalCodec.graphRevision(scope.graph, assembled.edges, snapshot.enclosuresCaptured, snapshot.callbackFactsCaptured))
-        output.print(LanguageTraversalCodec.render(traversal.copy(limitations = limitations), metadata))
+        output.print(LanguageTraversalCodec.render(result, metadata))
         return if (traversal.rootNotFound) 64 else 0
     }
 
@@ -241,6 +255,10 @@ internal object TraversalCommand {
           --revision <rev>         source revision to record; must equal the snapshot's revision label when it has one.
                                    Default: the snapshot's label, else the git HEAD when the project directory has no
                                    uncommitted or untracked changes, else omitted
+          --format <format>        language-traversal${if (direction == TraversalDirection.DEPENDENTS) "" else " (default)"} or agent: the same traversal as compact text for a coding
+                                   agent, not an isthmus input. One line per symbol, nearest first, at most
+                                   ${AgentTraversalRenderer.MAX_SYMBOLS}; omitted symbols and limitations are counted. Source previews are read from
+                                   --project and left out when the snapshot inputs are stale
           --snapshot-max-mib <n>   snapshot read maximum in MiB, 1..1024 (default 64)
           --include-tests          also traverse test-source declarations (src/test, src/androidTest, src/testFixtures, ...)
           --input-bindings <file>  local input bindings written with the snapshot (Gradle plugin or `snapshot merge`) so

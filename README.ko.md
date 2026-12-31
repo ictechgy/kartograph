@@ -177,6 +177,8 @@ kartograph routes --role client --project . --wrappers http-wrappers.json app/sr
 kartograph routes --role server --project . --service api --graph-file graph.json
 # isthmus trace용 다중 root 역방향 순회(language-traversal v1). route-call을 감싼 심볼 전부가 root다.
 kartograph impact --format language-traversal --roots-from routes.json --graph-file graph.json --project .
+# 같은 순회를 코딩 에이전트용 압축 텍스트로 낸다. 심볼당 한 줄, 최대 20줄이다.
+kartograph impact 'method:sample/Repository#load()V' --format agent --graph-file graph.json --project .
 kartograph skill --project .
 ```
 

@@ -10,6 +10,7 @@ import dev.kartograph.analysis.isUnresolvedTarget
 import dev.kartograph.core.CodeGraph
 import dev.kartograph.core.GraphNode
 import dev.kartograph.core.KartographVersion
+import dev.kartograph.core.SourceLocation
 import dev.kartograph.core.qualifiedName
 
 /**
@@ -112,10 +113,8 @@ public object LanguageTraversalCodec {
 
     /** `dispatch`를 항상 실어 근거 등급과 잇지 못한 호출의 완전한 신고를 선언한다. */
     public fun render(result: LanguageTraversalResult, metadata: LanguageTraversalMetadata): String {
-        val rootsTruncated = result.reached.any { it.roots.size > MAX_ROOTS_PER_REACHED }
+        val rootsTruncated = rootsTruncated(result)
         val reasons = truncationReasons(result)
-        val limitations = result.limitations + if (rootsTruncated) listOf("roots-per-reached: some declarations are reached from " +
-            "more than $MAX_ROOTS_PER_REACHED roots; only the $MAX_ROOTS_PER_REACHED smallest root indices are listed") else emptyList()
         val document = sortedMapOf<String, Any?>(
             "format" to "language-traversal", "version" to 1,
             "tool" to sortedMapOf("name" to "kartograph", "version" to KartographVersion.current),
@@ -125,7 +124,7 @@ public object LanguageTraversalCodec {
             "roots" to result.roots.map(::root), "reached" to result.reached.map(::reached),
             "rootsTruncated" to if (rootsTruncated) true else null,
             "truncated" to reasons.isNotEmpty(), "truncationReasons" to reasons.ifEmpty { null },
-            "limitations" to limitations.distinct().sorted(),
+            "limitations" to limitations(result),
         ).filterValues { it != null }
         return jsonValue(document) + "\n"
     }
@@ -187,7 +186,15 @@ public object LanguageTraversalCodec {
         return facts.mapNotNull { fact -> ((fact as? Map<*, *>)?.get("symbol") as? Map<*, *>)?.get("usr") as? String }
     }
 
-    private fun truncationReasons(result: LanguageTraversalResult): List<String> = buildList {
+    private fun rootsTruncated(result: LanguageTraversalResult): Boolean = result.reached.any { it.roots.size > MAX_ROOTS_PER_REACHED }
+
+    /** 문서에 싣는 한계 문구다. `--format agent`가 같은 수를 센다. */
+    internal fun limitations(result: LanguageTraversalResult): List<String> =
+        (result.limitations + if (rootsTruncated(result)) listOf("roots-per-reached: some declarations are reached from " +
+            "more than $MAX_ROOTS_PER_REACHED roots; only the $MAX_ROOTS_PER_REACHED smallest root indices are listed") else emptyList())
+            .distinct().sorted()
+
+    internal fun truncationReasons(result: LanguageTraversalResult): List<String> = buildList {
         if (result.depthTruncated) add("depth")
         if (result.reachedTruncated) add("reached-limit")
         if (result.rootNotFound) add("root-not-found")
@@ -211,10 +218,13 @@ public object LanguageTraversalCodec {
 
     private fun unresolved(count: Int): Int? = if (count <= 0) null else minOf(count, MAX_UNRESOLVED_CALLS)
 
-    /** 줄·열이 없으면 생략하고 1로 채우지 않는다. 파일 이름만 남은(프로젝트 경로를 확정 못 한) 위치는 싣지 않는다. */
+    /** 파일 이름만 남은(프로젝트 경로를 확정 못 한) 위치는 싣지 않는다. */
+    internal fun location(node: GraphNode): SourceLocation? = node.location?.takeIf { '/' in it.path }
+
+    /** 줄·열이 없으면 생략하고 1로 채우지 않는다. */
     private fun symbol(node: GraphNode): Map<String, Any?> = sortedMapOf(
         "usr" to node.id.value, "qualifiedName" to node.qualifiedName, "kind" to node.kind.name.lowerCamel(),
-        "location" to node.location?.takeIf { '/' in it.path }?.let { location ->
+        "location" to location(node)?.let { location ->
             sortedMapOf("path" to location.path, "line" to location.line,
                 "column" to location.column?.takeIf { location.line != null }).filterValues { it != null }
         },
