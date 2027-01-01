@@ -2,62 +2,71 @@
 
 <img src="icon.png" alt="kartograph's bird mascot" width="112" height="112" align="right">
 
-Queryable dependency graphs for Kotlin/Android codebases. A sister project of cartograph (Swift) that shares its design and exchange contracts.
+**See what a Kotlin, Java or Android change can reach before you make it, in a few lines a coding agent can read.**
 
-> [한국어](README.ko.md)
+[한국어 문서](README.ko.md)
 
-The name is **K**otlin + cartograph. Where cartograph maps iOS, kartograph maps Android.
+kartograph reads the class files your build already produces, together with Kotlin metadata, the Android manifest, XML and keep rules, and turns them into one dependency graph. Change impact, unused code, cycles and layer rules are all queries over that graph.
 
-## What it does
+## 30-second quick start
 
-kartograph builds a dependency graph from compiled Kotlin/Android code and explains why a declaration is reachable, retained, or unreachable:
+```bash
+# Install the CLI (needs JDK 17+)
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/kartograph-0.28.0.zip
+unzip -q kartograph-0.28.0.zip && export PATH="$PWD/kartograph-0.28.0/bin:$PATH"
 
-- The source of truth is what the compiler recorded, not text search.
-- Unused code, dependency cycles, layer rules, and architecture metrics all come from one graph.
-- Every verdict carries evidence. No verdict approves a deletion.
-- `query` and `skill` were built for agent consumers from day one.
+# In your project: build, capture the compiled classes, then ask about a class you plan to change
+./gradlew classes
+kartograph snapshot --classes build/classes/kotlin/main --project . --include-paths > graph.json
+kartograph impact OrderRepository --format agent --graph-file graph.json --project .
+```
 
-Android has one unfair advantage: "looks unused but must not be deleted" has been codified for over a decade as **ProGuard/R8 keep rules**. The retention knowledge the Swift side had to collect by hand already lives in this ecosystem.
+Each declaration the change can reach takes one line. This is an excerpt of real output from this repository:
 
-## Status
+```text
+[IMPACT] AgentTraversalRenderer (export/src/main/kotlin/dev/kartograph/export/AgentTraversalRenderer.kt) | reached:6 | depth:5
+  d1 cli/src/main/kotlin/dev/kartograph/cli/TraversalCommand.kt:161 TraversalCommand.execute [direct] | val snapshot = try {
+  d2 cli/src/main/kotlin/dev/kartograph/cli/TraversalCommand.kt:47 TraversalCommand.run [direct] | if (isHelpRequest(arguments)) { output.print(help(direction)); return 0
+unknown: 15 repo-wide limitation(s) (see --format language-traversal)
+```
 
-The current source version is declared in [VERSION](VERSION). Released versions and artifacts are on [GitHub Releases](https://github.com/ictechgy/kartograph/releases). The truth-source experiments settled on JVM bytecode plus official Kotlin metadata as the primary graph; the rationale is in [`docs/DECISION-truth-source.md`](docs/DECISION-truth-source.md).
+Java, Android and multi-module builds only need different class directories: see [Choose your class directories](#choose-your-class-directories).
 
-Working today:
+## When to use `grep` or LSP, and when to use `kartograph`
 
-- `impact` checks the potential effect of a planned symbol edit, or of the files changed since a base commit, using captured graphs. It reports base/current paths, deletions, runtime evidence and uncertainty identically to people, agents and CI. See [change impact](docs/IMPACT.md) and the [scored public replays](https://github.com/ictechgy/kartograph/blob/b7bcc1570d1adc851abf77be9f728f186ada1b9b/experiments/change-impact/README.md).
-- `graph` renders compiled class roots as DOT, streamed `code-graph` JSON, NDJSON, or fixed-header Neo4j CSV. With `--include-paths --project` it also resolves project-relative source paths. Per-root `--module-name`, optional external stubs, origin filtering, and bounded dispatch candidates support large exports. Repeating `--classes` merges several module/variant outputs; when a JVM class appears in more than one root, the first root always wins. See [graph export contracts](docs/GRAPH-EXPORT.md).
-- `dead` reports unreachable class declarations from Android retention roots (manifest, XML, `@Keep`, keep rules, inheritance hierarchies, DI/serialization annotations, JNI and framework callbacks) and the JVM launcher's `main`. It supports `--explain`, baselines, expiring `--suppress` entries, `--since`, and machine-readable reports (text/gradle/github-actions/sarif/json/markdown). JSON, SARIF and markdown findings carry a `confidence` tier (static / needs-runtime-review / runtime-observed / unmeasured) derived from the unresolved runtime channels measured in the declaration's own source file or from user-supplied runtime evidence. Recursive includes and consumer rules are supported. Keep rules that produced no retention evidence are reported as `unmatched-keep-rule` input diagnostics with file:line provenance — a measurement, not proof the rule can be removed. When findings exist, inputs that were not supplied (keep rules, dependency classpath, or a manifest with component declarations) are reported as `input-hint` diagnostics so a possibly over-reported result is visible before it is trusted. Optional `--runtime-classes` and `--coverage` inputs (user-supplied class lists and JaCoCo/Kover XML) mark findings whose class was observed as `runtime-observed` confidence; they change neither findings nor exit codes.
-- `why <symbol>` answers in one step why a declaration is retained, reachable, or unreachable: retention evidence with file:line provenance, the representative path from a retention root, direct callers, a test-only marker, and a measured confidence tier for unreachable declarations. The answer is a reachability fact, not a deletion approval.
-- `query`/`bridges`/`skill` give agents the users, dependencies and reachability of a single symbol, plus Flutter/React Native bridge facts, instead of a full graph dump. `query` also reports measured counts of unresolved runtime paths and conservative dispatch candidates. React Native coverage spans core `@ReactModule`/`@ReactMethod` and Expo Modules (`class X : Module()` with `ModuleDefinition { Name(...) / Function(...) / View(...) }`); Expo `module-export`/`component-export` facts carry `"mechanism": "expo"` so isthmus keeps Expo and core resolution paths separate.
-- Direct bytecode calls now carry optional `references` with the caller source file and call-site line on depth-one `query` neighbors. Kotlin inline mappings are used only when they identify the caller's own source file. Declaration locations remain separate; bytecode does not provide exact columns or offsets. New saved snapshots preserve this evidence in both normal and compact encoding, while older snapshots report its absence.
-- `dependencies` compares a declared dependency list (TSV: coordinate, scope, artifact) with bytecode references from the supplied class roots and reports `unused-dependency` findings. It does not run the build or collect coverage; processor and runtime-only scopes are counted but not judged. See [declared dependencies](docs/DEPENDENCIES.md). Version 0.12.0 adds `--library`
-  API/implementation advice, `--resolved-dependencies` ownership checks, all six report formats,
-  and JVM/Android `kartographDependencies` tasks. Version 0.13.0 adds exact baselines, expiring suppressions, and capture of all observed diagnostics before filtering.
-- Optional [processor source attribution](docs/PROCESSOR-GENERATION.md) records actual JSR-269 Filer outputs and their generating artifact through completed compiler receipts. The collector is built separately from the tagged source; attribution does not change reachability or dependency-unused decisions.
-- `cycles`/`rules`/`metrics` analyze module/package cycles with weakest edges, fail-closed layer YAML, and Martin Ca/Ce/I/A/D metrics.
-- The Gradle plugin registers `kartographDead<Variant>` and `kartographGraph<Variant>` per Android variant over the AGP public Variant API.
-- The Gradle plugin's `kartographSnapshot` and `kartographSnapshot<Variant>` tasks capture JVM main/test and Android main/unit-test inputs automatically, together with compiler witnesses, for repeated impact queries. Android application variants also cover the generated `R.jar` through a `processResources` producer witness. See [automatic capture and toolchain configuration](docs/IMPACT.md#jvm-빌드에서-자동-캡처) and the [build provenance contract](docs/BUILD-PROVENANCE.md). Build directories may live outside the repository, and `kartograph snapshot merge` combines per-module snapshots into one verifiable snapshot for `routes`/`impact` ([multi-module capture](docs/IMPACT.md#여러-모듈과-저장소-밖-build-디렉터리)).
-- Optional [incremental parsing](docs/INDEX-CACHE.md) reuses unchanged class facts and dependency JAR headers. Current inputs are still checked and the analysis is rebuilt on every capture.
-- The [MCP stdio server](docs/MCP.md) exposes `query_symbol`, `impact`, `change_impact` and `freshness` over fixed local snapshots, using the same reports as the CLI; `discover_symbols` recovers exact selectors.
-- Keep-rule parsing fails closed with file and line instead of silently dropping unsupported syntax. Errors and evidence never print absolute paths.
+| Task | Best tool | Why |
+|---|---|---|
+| Find text, comments, strings or a uniquely named symbol | **`grep`** | Answers in milliseconds, with no build |
+| Jump to a definition, list direct usages, rename | **LSP / IDE** | Already in your editor, and it sees unsaved edits |
+| Everything a change can reach, through several hops of calls and overrides | **`kartograph impact`** | Follows the compiled graph and labels how strong each path is |
+| Code that looks unused on Android | **`kartograph dead` / `why`** | Accounts for the manifest, XML, keep rules, DI and serialization, which a text search cannot connect |
+| Cycles, layer rules and new findings in CI | **`kartograph cycles` / `rules`**, [PR gate](docs/PR-CHECK.md) | Needs the whole graph |
+| A web, iOS or Flutter caller, or a SQL table on the other side | **[`isthmus`](https://github.com/ictechgy/isthmus)** | The link is a string, which no Kotlin or Java compiler follows |
 
-Class loading, reflective construction, and known method/field access are connected through bounded intra-method value tracking; external dispatch uses conservative hierarchy candidates. `META-INF/services` registrations in class roots and in explicit CLI `--service-resources` inputs retain their providers. The Gradle plugin supplies the selected variant's Java resource source directories. In the external-call JSON, the matching API model and the resolution result are separate fields. Optional [compiler collectors](docs/COMPILER-EVIDENCE.md) add javac/Kotlin 2.4.10 constant references and javac Dagger 2.59 selected bindings to snapshots. These collectors must be built and connected explicitly; their supported patterns and remaining gaps are documented. The primary graph and retention policy still apply. Callgraph precision remains an experiment.
+The price is a build and a capture. On this repository the capture and each `impact` call took about 5 seconds, and the graph is only as fresh as the last build. Reflection and dynamic registration can still hide callers, so a result is never a "safe to delete" verdict. Our [evaluation](https://github.com/ictechgy/kartograph/blob/b7bcc1570d1adc851abf77be9f728f186ada1b9b/experiments/impact-evaluation/README.md) found concrete benefits for review before an edit, but has not shown a general productivity gain for AI agents.
 
-See [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) for what the graph cannot see, and [`docs/PHASE2-VALIDATION.md`](docs/PHASE2-VALIDATION.md) for measured retention behavior.
+## Part of `isthmus`: the Kotlin / Java / Android engine
 
-The analyzer also tracks immutable arguments and String/Class return values through bounded project static helpers. In [five executed comparison fixtures](https://github.com/ictechgy/kartograph/blob/b7bcc1570d1adc851abf77be9f728f186ada1b9b/experiments/runtime-returns/README.md) this recovers three previously missed reflection paths while keeping every unused control distinct. The same report compares SearchDeadCode and current R8, including optimization controls and a remaining unknown-input failure. It does not establish overall accuracy or speed superiority. Static field values and reflective reads receive additional bounded tracking, with unknown assignments and analysis limits retained. Exact private/final instance helpers, including Kotlin object/companion methods, get the same bounded String/Class return tracking. This recovers the runtime targets of four more executed Java/Kotlin cases; overridable methods and unknown receiver state remain unresolved. The [expanded evaluation](https://github.com/ictechgy/kartograph/blob/b7bcc1570d1adc851abf77be9f728f186ada1b9b/experiments/impact-evaluation/README.md) records concrete pre-edit review benefits on Java/Kotlin, and also the AI repair result: 6/12 passes in each condition with no graph queries. A general AI productivity gain remains unproven.
+[isthmus](https://github.com/ictechgy/isthmus) is the front door to a family of eight language engines, and kartograph is its **Kotlin / Java / Android engine**. Use kartograph alone for questions inside JVM code. Start from isthmus when a change crosses into a server, a web or iOS client, Flutter, React Native or a database:
 
-## Installation and compatibility
+```bash
+npx isthmus-cli try ./server ./android-app   # runs kartograph for directories that contain build.gradle(.kts)
+```
 
-Download the CLI archive from GitHub Releases. The Gradle plugin `io.github.ictechgy.kartograph` becomes installable once its version appears on the [Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph); a GitHub Release and Portal approval are separate events.
+`isthmus-cli` is the npm package name; plain `npx isthmus` runs an unrelated package. To export the Kotlin and Java side yourself, see [Facts for isthmus](#facts-for-isthmus).
 
-- Building kartograph from source is verified with JDK 17 or 21 and Gradle 9.6.1.
-- Android graph/dead tasks: AGP 8.7+, Gradle 8.10+, JDK 17+ (verified with AGP 8.7.3 / Gradle 8.10.2 and with AGP 9.x).
-- Automatic snapshots: JVM Java/Kotlin on Gradle 9.6.1 and JDK 17/21, plus the [tested Android combinations](docs/IMPACT.md#android-variant-자동-캡처). The Kotlin compiler adapter is verified with KGP 2.4.10; other KGP versions are not guaranteed. The minimum Android combination was tested on Gradle 8.10.2, although KGP itself recommends 8.14.4 or later.
-- The CLI launcher raises HotSpot's four Tier4 (C2) thresholds to 4x their tiered defaults (`-XX:Tier4InvocationThreshold=20000 -XX:Tier4MinInvocationThreshold=2400 -XX:Tier4CompileThreshold=60000 -XX:Tier4BackEdgeThreshold=160000`). `JAVA_OPTS`/`KARTOGRAPH_OPTS` come later on the command line and override them; `JAVA_TOOL_OPTIONS`/`JDK_JAVA_OPTIONS` are read earlier and do not. If you disable tiered compilation (`-XX:-TieredCompilation` or `-XX:CompilationMode=high-only`), also pass HotSpot's values for that mode: `-XX:Tier4InvocationThreshold=5000 -XX:Tier4MinInvocationThreshold=600 -XX:Tier4CompileThreshold=10000 -XX:Tier4BackEdgeThreshold=15000`.
+## Install
 
-The install example targets [0.28.0 on the Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.28.0). Confirm Portal availability separately from the GitHub CLI release. The checkout currently builds with Gradle 9.8.1 and KGP 2.4.21; the consumer verification matrix above records separate tested versions.
+### CLI
+
+Download `kartograph-<version>.zip` or `.tar` from [GitHub Releases](https://github.com/ictechgy/kartograph/releases), check it against `SHA256SUMS`, unpack it and run `bin/kartograph`. Releases also include CycloneDX runtime SBOMs. Detached signatures are not published.
+
+```bash
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing   # on Linux: sha256sum -c SHA256SUMS --ignore-missing
+```
+
+### Gradle plugin
 
 ```kotlin
 plugins {
@@ -65,87 +74,116 @@ plugins {
 }
 ```
 
-Download `kartograph-<version>.zip` or `.tar` from a GitHub release. For 0.5.0 and later, check its SHA256 against the matching entry in `SHA256SUMS` before unpacking, then run `bin/kartograph`. Releases also include CycloneDX runtime SBOMs. Detached signatures are not published.
+The install example pins [0.28.0 on the Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.28.0). The Portal and GitHub Releases publish separately, so check both when you upgrade.
 
-0.22.0 is published on [GitHub Releases](https://github.com/ictechgy/kartograph/releases/tag/v0.22.0)
-and the [Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.22.0).
-The public CLI archives, collector ZIP and Portal plugin passed independent installation checks.
-The published archives retain their original preparation-era documentation.
-The 0.21.0 tag and release page exist, but its failed release produced no distribution assets or Portal plugin.
-When upgrading from 0.20.0, rebuild direct JVM library consumers for the `GraphNode` and
-`QuerySnapshot` ABI changes and use matching CLI, plugin and optional collector versions.
-As checked on 2026-10-17, [v0.23.0](https://github.com/ictechgy/kartograph/releases/tag/v0.23.0)
-has its seven assets and its [release run](https://github.com/ictechgy/kartograph/actions/runs/38721915580)
-completed the Gradle plugin publish step. It remains a GitHub prerelease.
-Independent public-asset/Portal-consumer verification of 0.23.0 is still pending. Those assets and their
-original documentation are unchanged. Publication and successful independent installation are separate results.
-As checked on 2026-10-18, [v0.24.0](https://github.com/ictechgy/kartograph/releases/tag/v0.24.0) was the latest stable GitHub release with seven assets.
-Its [release run](https://github.com/ictechgy/kartograph/actions/runs/39039052702) passed packaged readiness and plugin publication; independent public consumption is a separate check.
-As checked on 2026-10-19, [v0.25.0](https://github.com/ictechgy/kartograph/releases/tag/v0.25.0) is the latest stable GitHub release with seven assets,
-from tag commit `d7238cd5d6465219d0c1378a99e7394258b8577b`.
-Its [exact-source readiness](https://github.com/ictechgy/kartograph/actions/runs/39183549453) and
-[release run](https://github.com/ictechgy/kartograph/actions/runs/39186955097) passed. All 20 ZIP/TAR semantic pairs
-passed against two retained-plugin AGP8.7.3 fixture builds: 17 impact pairs are strict; three freshness pairs
-omit only the validated root `hashNanos` timing field. ZIP, TAR and plugin hashes match release metadata.
-The `publishPlugins` task succeeded; public Portal visibility and independent Portal installation remain separate checks.
-Published assets retain their original documentation.
-Use matching CLI, plugin, collector and library artifacts. The new source-use APIs and explicit
-`snapshot --include-source-uses`, `query --source-uses` and `impact --source-edits` flags are additive.
-Saved source-use reports are partial/historical evidence with `currentness: notChecked`, separate from ordinary graph results.
-A 0.22 reader drops the optional source-use extension when reserializing. Recapture missing evidence, and recapture both
-base/current snapshots with the same tool version when required; do not relabel old snapshots or mix module versions.
-Old compiled-client and descriptor checks cover selected APIs, not every client or Kotlin source compatibility.
-See the [upgrade notes](CHANGELOG.md) and [source-use compatibility guide](docs/COMPILER-EVIDENCE.md#0230-upgrade-and-api-compatibility).
+Use the same version of the CLI, the plugin, the optional compiler collectors and any kartograph library.
 
-Version 0.24.0 adds enum expansion candidates for explicit fallback and finite literal membership decisions.
-Enable compiler `enumDecisions=true` and `snapshot --include-enum-decisions`, then compare fresh compatible
-baseline/current snapshots with `impact --enum-expansion`. Results retain current source locations,
-added constants, reasons and unresolved coverage. Both enum and source-use capture flags can be enabled together.
-Rebuild direct library clients for the changed `GraphNode`/`QuerySnapshot` public shape, use matching collector/CLI
-builds, and rebuild clients when their enum definitions change. Follow the
-[0.24.0 migration](docs/COMPILER-EVIDENCE.md#0240-upgrade-and-enum-migration) and
-[enum expansion guide](docs/IMPACT.md#opt-in-enum-expansion-candidates).
-These are review candidates, not runtime behavior proof. The published 0.23.0 artifacts do not contain this feature.
-The JDK 17 collector suite does not execute the conditional Java 21 null/pattern syntax branch.
+### Compatibility
 
-Version 0.26.0 adds native `impact --git-base` and MCP `change_impact` for Git base/head or working-tree changes.
-Build and capture both revisions with matching CLI/plugin/library versions, then connect their source and build inputs;
-revision labels alone do not establish freshness. Existing impact output remains compatible. The opt-in report retains
-historical callers, separate revision paths, file-wide seed precision, stale/unknown inputs and traversal budgets.
-See [change analysis and migration](docs/IMPACT.md) and the [bounded real-change validation](docs/GIT-IMPACT-VALIDATION.md).
-These are review and static test candidates, not failure predictions or permission to skip tests.
-Public 0.26.0 assets and Portal installation have not yet been verified; release preparation is not publication.
+| Use | Requirements and tested versions |
+|---|---|
+| CLI | JDK 17 or later |
+| Android `dead` and `graph` tasks | AGP 8.7+, Gradle 8.10+, JDK 17+ (tested with AGP 8.7.3 / Gradle 8.10.2 and with AGP 9.x) |
+| Automatic JVM snapshots | Gradle 9.6.1 on JDK 17 and 21 |
+| Automatic Android snapshots | The [tested combinations](docs/IMPACT.md#android-variant-자동-캡처) |
+| Kotlin compiler adapter | KGP 2.4.10. Other KGP versions are not guaranteed |
+| Building kartograph itself | JDK 17 or 21. This checkout uses Gradle 9.8.1 and KGP 2.4.21 |
 
-See [0.26.0 input/reporting migration](docs/FEEDBACK-026.md),
-[Android CLI and plugin input setup](docs/ANDROID-CLI-INPUTS.md), and
-[bounded Android callback evidence](docs/ANDROID-CALLBACK-INPUTS.md) for the feedback fixes and remaining limits.
-For DataBinding `requireAll`, overload and explicit overlay observations, see
-[DataBinding candidate evidence](docs/DATA-BINDING-EVIDENCE.md). XML candidates retain runtime uncertainty in `dead` and `why`.
+The minimum Android combination was tested on Gradle 8.10.2, although KGP itself recommends 8.14.4 or later.
 
-Version 0.25.0 adds captured application layout XML impact through exact non-final R fields and recorded literal includes.
-Use matching CLI/plugin/library builds and recapture both revisions. Coverage remains partial; module snapshots with resource
-evidence cannot be aggregated. See [layout capture and migration](docs/ANDROID-RESOURCE-IMPACT.md) for the tested AGP8.7.3
-combination, trusted-build boundary, freshness checks and unsupported runtime/dynamic cases.
+<details>
+<summary>Upgrade notes by version</summary>
+
+Every change is in the [changelog](CHANGELOG.md). These versions need action when you upgrade:
+
+| Version | What to do |
+|---|---|
+| 0.26.0 | `impact --git-base` and MCP `change_impact` compare real Git changes. Build and capture both revisions with the same kartograph version. See the [input and reporting migration](docs/FEEDBACK-026.md) and the [validation on real changes](docs/GIT-IMPACT-VALIDATION.md) |
+| 0.25.0 | Recapture both revisions to use [Android layout impact](docs/ANDROID-RESOURCE-IMPACT.md). Module snapshots that hold resource evidence cannot be merged |
+| 0.24.0 | Rebuild code that uses the kartograph libraries, because the public shape of `GraphNode` and `QuerySnapshot` changed. See the [migration](docs/COMPILER-EVIDENCE.md#0240-upgrade-and-enum-migration) |
+| 0.23.0 | A 0.22 reader drops source-use evidence when it saves a snapshot again. Recapture instead of relabeling old snapshots. See the [compatibility guide](docs/COMPILER-EVIDENCE.md#0230-upgrade-and-api-compatibility) |
+| 0.22.0 | Rebuild code compiled against an earlier `QuerySnapshot` or `GraphNode` |
+| 0.21.0 | Skip this version. Its release failed, so it has no downloads and no Portal plugin |
+
+</details>
+
+<details>
+<summary>JVM options set by the CLI launcher</summary>
+
+The launcher raises HotSpot's four Tier4 (C2) thresholds to 4x their tiered defaults: `-XX:Tier4InvocationThreshold=20000 -XX:Tier4MinInvocationThreshold=2400 -XX:Tier4CompileThreshold=60000 -XX:Tier4BackEdgeThreshold=160000`.
+
+- `JAVA_OPTS` and `KARTOGRAPH_OPTS` come later on the command line and override them. `JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS` are read earlier and do not.
+- If you disable tiered compilation (`-XX:-TieredCompilation` or `-XX:CompilationMode=high-only`), also pass HotSpot's values for that mode: `-XX:Tier4InvocationThreshold=5000 -XX:Tier4MinInvocationThreshold=600 -XX:Tier4CompileThreshold=10000 -XX:Tier4BackEdgeThreshold=15000`.
+
+</details>
+
+## Commands
+
+| Command | What it answers | Details |
+|---|---|---|
+| `impact` | What can this symbol, file or Git change reach? | [Change impact](docs/IMPACT.md) |
+| `reach` | What does this symbol depend on, at any depth? | [Traversal](docs/IMPACT.md#isthmus-trace용-순회-문서-language-traversal-v1) |
+| `query` | Who uses this symbol, and what does it use? | [Agent contract](docs/PHASE4-AGENT.md) |
+| `why` | Why is this declaration retained, reachable or unreachable? | [Unused code](#find-unused-code) |
+| `dead`, `baseline` | Which declarations are unreachable, and which of those are new? | [Adoption](docs/PHASE3-ADOPTION.md) |
+| `dependencies` | Which declared dependencies does the bytecode never use? | [Dependencies](docs/DEPENDENCIES.md) |
+| `cycles`, `rules`, `metrics` | Where are the cycles and layer violations, and what are the Martin metrics? | [Validation](docs/PHASE5-VALIDATION.md) |
+| `graph` | The whole graph as DOT, JSON, NDJSON or Neo4j CSV | [Graph export](docs/GRAPH-EXPORT.md) |
+| `bindings` | Which Android DataBinding adapters can an XML attribute reach? | [DataBinding](docs/DATA-BINDING-EVIDENCE.md) |
+| `snapshot`, `verify-snapshot` | Save a graph, merge modules, and check that a saved graph matches the current inputs | [Capture](docs/IMPACT.md#jvm-빌드에서-자동-캡처) |
+| `bridges`, `routes`, `schema` | The Kotlin and Java side of native bridges, HTTP routes and SQL tables | [Facts for isthmus](#facts-for-isthmus) |
+| `mcp`, `skill` | The same reports for coding agents | [Coding agents](#use-it-from-a-coding-agent) |
+
+Run `kartograph <command> --help` for every option. Exit codes: `0` success, `1` findings under `--strict` or a crossed threshold, `2` tool failure, `64` usage error or a symbol that is ambiguous or not found.
 
 ## Usage
 
+### Choose your class directories
+
+`--classes` takes a directory or JAR of compiled classes. Repeat it for every module and language you want in the graph. If a class appears in more than one, the first wins.
+
+| Build | Class directory |
+|---|---|
+| Kotlin/JVM | `build/classes/kotlin/main` |
+| Java | `build/classes/java/main` |
+| Android, AGP 8 | `app/build/tmp/kotlin-classes/debug` |
+| Android, AGP 9 built-in Kotlin | `app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes` |
+
+Snapshots are read and written up to 64 MiB. For a large app, capture with `--compact --snapshot-max-mib 1024` and pass the same `--snapshot-max-mib` to every command that reads the file. `graph --format json` output cannot replace a snapshot, because it lacks the retention evidence. See [Android CLI inputs](docs/ANDROID-CLI-INPUTS.md) for dependency classpaths and variants.
+
+### Check a change before you make it
+
 ```bash
-# Dependency graph as DOT.
-cli/build/install/kartograph/bin/kartograph graph \
-  --classes path/to/build/tmp/kotlin-classes/debug \
-  --format dot
+# Everything that can reach the symbol (impact), or everything it uses (reach)
+kartograph impact OrderRepository --format agent --graph-file graph.json --project .
+kartograph reach  OrderRepository --format agent --graph-file graph.json --project .
 
-# Exchange JSON for other tools. --include-paths resolves each source file name
-# against --project and reports the project-relative path with its pathKind origin.
-# The kartographGraph<Variant> Gradle task writes the same document.
-cli/build/install/kartograph/bin/kartograph graph \
-  --classes path/to/build/tmp/kotlin-classes/debug \
-  --format json \
-  --include-paths \
-  --project path/to/project
+# One symbol with its direct neighbors, reachability and exact JVM id, as JSON
+kartograph query OrderRepository --graph-file graph.json --depth 2 --limit 100
+```
 
-# Unreachable declarations. The output is a reachability fact, not a deletion approval.
-cli/build/install/kartograph/bin/kartograph dead \
+A saved graph does not follow your edits. Build and capture again after a change. To compare a branch with its base commit, or to select changed files, see [change impact](docs/IMPACT.md).
+
+### Use it from a coding agent
+
+`--format agent` prints up to 20 symbols, nearest first:
+
+| Marker | Meaning |
+|---|---|
+| `d1`, `d2`, … | Number of hops from the symbol you asked about |
+| `[direct]` | Every step is a call or reference the compiler resolved |
+| `[bound]` | A step goes through an interface or override with a single project implementation, or a known runtime callback |
+| `[candidate]` | A step is only a possible target from the class hierarchy. Read the source before relying on it |
+| `... +N more` | Symbols left out. Use `--format language-traversal` for the full list |
+| `truncated:` / `not-found:` | The traversal stopped early, or a symbol did not match |
+| `unknown: N` | Number of limitations that apply to the whole analysis. It does not mean "nothing else is affected" |
+
+`kartograph skill --project .` installs instructions for Claude Code. The [MCP server](docs/MCP.md) offers `query_symbol`, `impact`, `change_impact`, `freshness` and `discover_symbols` over a saved graph. It loads the graph once, so repeated questions skip the startup cost.
+
+### Find unused code
+
+```bash
+kartograph dead \
   --classes path/to/compiled/classes \
   --project path/to/project \
   --manifest app/src/main/AndroidManifest.xml \
@@ -155,52 +193,56 @@ cli/build/install/kartograph/bin/kartograph dead \
   --classpath path/to/dependency/classes.jar \
   --test-classes path/to/test/classes \
   --strict
-
-# Pin current findings, then gate only new ones on strict.
-# A relative --write path resolves against --project, not the calling shell.
-cli/build/install/kartograph/bin/kartograph baseline --write .kartograph-baseline.json \
-  --classes path/to/compiled/classes --project path/to/project \
-  --manifest app/src/main/AndroidManifest.xml --resources app/src/main/res \
-  --namespace dev.example.app
-cli/build/install/kartograph/bin/kartograph dead \
-  --classes path/to/compiled/classes --project path/to/project \
-  --manifest app/src/main/AndroidManifest.xml --resources app/src/main/res \
-  --namespace dev.example.app --baseline .kartograph-baseline.json \
-  --since origin/main --report-format sarif --strict
 ```
 
-```bash
-# One symbol instead of a full graph dump.
-kartograph query UserService --classes path/to/classes --project . --depth 2 --limit 100
-kartograph bridges --project . --format json
-# Opt-in Flutter BasicMessageChannel facts for Kotlin/JVM sources.
-kartograph bridges --project . --target flutter --messages --graph-file build/reports/kartograph/main-graph.json
-# Persistence relation uses for isthmus: Room/JDBC/Exposed/jOOQ, SQL-shaped literals, SQLDelight .sq/.sqm.
-kartograph schema --project . --format json
-# Client HTTP route calls for isthmus: declared wrappers, java.net.URL requests, Retrofit, Spring RestTemplate/RestClient/WebClient/@HttpExchange.
-kartograph routes --role client --project . --wrappers http-wrappers.json app/src/main
-# Spring MVC/WebFlux route declarations for isthmus; a fresh snapshot supplies bytecode values and handler usrs.
-kartograph routes --role server --project . --service api --graph-file graph.json
-# Multi-root reverse traversal for isthmus trace, rooted at every route-call symbol (language-traversal v1).
-kartograph impact --format language-traversal --roots-from routes.json --graph-file graph.json --project .
-# The same traversal as compact text for a coding agent: one line per symbol, at most 20.
-kartograph impact 'method:sample/Repository#load()V' --format agent --graph-file graph.json --project .
-kartograph skill --project .
-```
+Android has recorded "looks unused, but must stay" for over a decade, in ProGuard/R8 keep rules. kartograph reads them along with the manifest, XML, `@Keep`, inheritance, DI and serialization annotations, JNI and framework callbacks. Missing inputs make the report too long, so `dead` prints an `input-hint` when one was not supplied. Keep-rule syntax it does not support fails with the file and line.
+
+- **One declaration:** `kartograph why <symbol>` with the same inputs shows the retention evidence, a path from a root, the direct callers and whether only tests use it.
+- **Existing findings:** `kartograph baseline --write .kartograph-baseline.json` with the same inputs records today's findings. `dead --baseline .kartograph-baseline.json --strict` then fails only on new ones. A relative `--write` path starts from `--project`.
+- **Reports:** `--report-format` takes `text`, `gradle`, `github-actions`, `sarif`, `json` or `markdown`. Use `--suppress` for exceptions with an expiry date and `--since <ref>` to show changed files only.
+- **Pull requests:** `--since` misses code that became unused because its caller was deleted elsewhere. The [PR gate](docs/PR-CHECK.md) checks the whole graph.
+- **Confidence:** JSON, SARIF and markdown findings carry `static`, `needs-runtime-review`, `runtime-observed` or `unmeasured`. Class lists (`--runtime-classes`) and JaCoCo/Kover XML (`--coverage`) mark what actually ran. They never remove a finding or change the exit code.
+
+<details>
+<summary>What <code>dead</code> reports, and what it leaves out</summary>
+
+**Reported:** unreachable classes, interfaces, objects, enums and annotation classes, plus non-private top-level functions of Kotlin files.
+
+**Never reported:**
+
+- Unused public, protected or internal members of a reachable class.
+- Annotation classes with SOURCE retention, because class files do not record their uses.
+- Inline functions, property accessors, compile-time constants, native methods, a launcher `main` and synthesized declarations.
+- Classes retained by the manifest, XML layouts, service registration, generated code, DI, serialization or a runtime entry point, together with all their direct members, private ones included. Examples are a class with only an `@Inject` constructor, an `@Expose` DTO, a Room `@TypeConverter` class, and a class with JUnit `@Test` or Retrofit methods.
+
+A class that owns a compile-time constant stays retained, except when the constant is `private` and nothing that could read it (the same nest or Kotlin file) is reachable. Every report states the constant and annotation cases as `INLINE_CONSTANT_REFERENCES`, `FRAMEWORK_ANNOTATION_OWNERS` and `SOURCE_RETENTION_ANNOTATIONS`.
+
+A keep rule that retained nothing appears as `unmatched-keep-rule` with its file and line. That is a measurement, not proof that you can remove the rule.
+
+**Private members.** `--include-private-members` adds private methods, fields and properties of reachable classes, and private top-level functions. Pass it to `baseline` and `query` too, or set `includePrivateMembers` in Gradle.
+
+- It can report fewer classes than the default mode, because `-keepclassmembers` targets are retained together with their owners. A signature it cannot interpret widens to all direct members of the matching classes.
+- A write to a field counts as a use, so this is not an unread-field check.
+- Constructors, native and synthesized members, compile-time constants, file facades and members of unreachable owners are left out.
+- Private helpers of assumed external entry points are retained as `EXTERNAL_MEMBER_ENTRY`, which can hide unused code. Reflection and serialization conventions are not fully proven, so check your keep rules and runtime tests as well.
+
+**Generated code.** If a class directory contains only generated code, list it in both `--classes` and `--generated-classes` (Gradle: `generatedClassRoots`). Its declarations stay in the graph, marked `synthesized` and `generatedInput`. Do not mark a directory that mixes generated and handwritten code. The Gradle extension applies to every variant, so set a debug-only directory on the debug task.
+
+</details>
+
+### Check architecture
 
 ```bash
-kartograph cycles --classes path/to/classes --strict
-kartograph rules --classes path/to/classes --config .kartograph.yml --strict
+kartograph cycles  --classes path/to/classes --strict
+kartograph rules   --classes path/to/classes --config .kartograph.yml --strict
 kartograph metrics --classes path/to/classes
 ```
 
-The Gradle plugin writes reports to `build/reports/kartograph/<variant>.txt` and graph documents to `build/reports/kartograph/<variant>-graph.json`:
+`cycles` points at the weakest edge of each module or package cycle. `rules` fails if it cannot read the layer configuration.
+
+### Run it from Gradle
 
 ```kotlin
-plugins {
-    id("io.github.ictechgy.kartograph")
-}
-
 kartograph {
     keepRules.from("proguard-rules.pro", "path/to/dependency/consumer-rules.pro")
     strict.set(true)
@@ -211,269 +253,177 @@ kartograph {
 ```
 
 ```bash
-./gradlew kartographDeadDebug
-./gradlew kartographGraphDebug
+./gradlew kartographDeadDebug      # build/reports/kartograph/debug.txt
+./gradlew kartographGraphDebug     # build/reports/kartograph/debug-graph.json
+./gradlew kartographSnapshotDebug  # Android; kartographSnapshot on the JVM
 ```
 
-AGP does not expose dependency consumer rules as a merged file through the public Variant API, so pass those files explicitly. The dead task never reuses up-to-date/cache results, because keep-rule includes are only discovered while it runs. The graph task skips reuse only when source-path resolution is on, since that reads project sources it has not declared.
+- The snapshot tasks also record evidence from the compiler tasks, so `verify-snapshot` can tell whether a graph still matches the build. See [build provenance](docs/BUILD-PROVENANCE.md).
+- `kartograph snapshot merge` combines per-module snapshots. Build directories may live outside the repository ([multi-module capture](docs/IMPACT.md#여러-모듈과-저장소-밖-build-디렉터리)).
+- AGP does not expose dependency consumer rules through its public API, so pass those files yourself.
+- The dead task always runs again, because keep-rule includes are discovered only while it runs. The graph task does so only when source-path resolution is on.
+- `kartographDependencies` checks declared dependencies on JVM and Android projects.
 
-### Saved graph queries and generated inputs
+### Facts for isthmus
 
-These features are included in the 0.10.1 binaries.
-Use `snapshot` to capture the graph, retention evidence, baseline state, and measured limitations once.
-Pass the same manifest/resource/namespace/keep/consumer/classpath inputs and the same private-member option as the live query.
+These commands write JSON that [isthmus](https://github.com/ictechgy/isthmus) joins with other languages. When the code does not prove a name or path, the fact stays `dynamic` or is counted as a limitation. kartograph does not guess.
 
 ```bash
-kartograph snapshot --classes path/to/classes --project . \
-  --keep-rules proguard-rules.pro > graph.snapshot.json
-kartograph query UserService --graph-file graph.snapshot.json --depth 2 --limit 100
+kartograph bridges --project . --format json                           # Flutter and React Native handlers
+kartograph schema  --project . --format json --graph-file graph.json   # SQL tables and columns used by the code
+kartograph routes  --role client --project . --graph-file graph.json > routes.json   # HTTP calls the app makes
+kartograph routes  --role server --project . --graph-file graph.json   # Spring MVC and WebFlux routes
+kartograph impact  --format language-traversal --roots-from routes.json --graph-file graph.json --project .
 ```
 
-Snapshots are written and read up to 64 MiB by default. For a large app, write the lossless compact form and raise the
-bound on both sides; `routes`, `bridges` and `schema` accept `--snapshot-max-mib` with `--graph-file` too (unreleased).
+Capture `graph.json` with `--include-paths`, and use the same `--project` for every command. The graph adds exact JVM ids, which isthmus needs to trace from a route to its callers.
 
-```bash
-kartograph snapshot --compact --snapshot-max-mib 1024 --classes path/to/classes --project . > graph.snapshot.json
-kartograph routes --role client --project . --graph-file graph.snapshot.json --snapshot-max-mib 1024
-```
+<details>
+<summary><code>bridges</code>: Flutter and React Native</summary>
 
-Saved queries do not reread current sources or rules and report a `saved-graph` limitation. Recapture after changes.
-Ordinary `graph --format json` output lacks retention context and cannot be used as a query snapshot.
+- **Flutter:** `MethodChannel` handlers by default. `--target flutter --messages` exports `BasicMessageChannel` handlers and `--target flutter --events` exports `EventChannel` handlers, each in a separate document.
+- **React Native:** core `@ReactModule` / `@ReactMethod`, and Expo Modules (`ModuleDefinition { Name(...) / Function(...) / View(...) }`). Expo facts carry `"mechanism": "expo"`.
+- **React Native events:** `--rn-events` exports explicit `getJSModule(...RCTDeviceEventEmitter::class.java).emit(...)` calls. Expo and codegen events, and emitters held in variables or wrappers, are not resolved. This flag cannot be combined with `--messages` or `--events`.
+- `generatedAt` is the extraction time, and `sourceModifiedAt` is the source file time. Neither proves that the graph is current.
 
-Mark compiled outputs that contain only generated code with `--generated-classes`, while still including them in `--classes`.
-The marker is shared by `dead`, `baseline`, `graph`, `query`, and `snapshot`.
+Rules and boundaries are in the [agent contract](docs/PHASE4-AGENT.md#bridge-facts).
 
-```bash
-kartograph graph --classes path/to/normal/classes --classes path/to/generated/classes \
-  --generated-classes path/to/generated/classes --format json
-```
+</details>
 
-Nodes and edges remain, with `synthesized` and `generatedInput` marking their origin. Do not mark roots that mix generated and handwritten code. In Gradle, configure `kartograph.generatedClassRoots` or the variant task's `generatedClassRoots`; each marked root must also be a project class input of that task. Class names are not used to infer this origin.
+<details>
+<summary><code>schema</code>: Room, JDBC, Exposed, jOOQ, SQLDelight, JPA and Spring Data</summary>
 
-The extension applies to every variant. For variant-specific outputs, configure `generatedClassRoots` on the named variant tasks instead; a debug-only root at extension level cannot match the release task's inputs.
+**Read from Kotlin and Java sources:** Room annotations; JDBC calls in files that import `java.sql` or `javax.sql`; Spring `JdbcTemplate`, `NamedParameterJdbcTemplate` and `JdbcClient`; Exposed tables; jOOQ plain SQL; SQL-shaped string literals; SQLDelight `.sq` and `.sqm` files. Ktorm, jdbi and Criteria string paths are not supported. An empty scan writes `"target": null`.
 
-### Private members
+**JPA and Spring Data:**
 
-Private-member diagnostics are opt-in via `dead --include-private-members` (added in 0.2.0, not in 0.1.x). On top of the default class report, this adds private methods and fields/properties of reachable, non-synthesized classes. Use the same option for baselines and `query`. In Gradle: `kartograph { includePrivateMembers.set(true) }`.
+- Entity mappings become table and column names under the Hibernate naming strategy found in your build and configuration files: Spring Boot 3 or 4, or plain Hibernate 6 or 7. Fix it with `--jpa-naming spring-boot-3|spring-boot-4|hibernate-6|hibernate-7`.
+- If the version is unknown, only the names that differ between strategies stay dynamic. A custom strategy or globally quoted identifiers leave every JPA name dynamic.
+- Derived query names, `@Query` JPQL and native SQL, named queries, inherited CRUD methods and `EntityManager` calls are read too.
+- The naming rules are [checked against schema exports from real Hibernate 6 and 7](experiments/jpa-persistence/README.md).
 
-This mode conservatively retains `-keepclassmembers` targets together with their owners, so it can report fewer class findings than class-only mode. Constructors, natives, synthesized members, compile-time constants, file facades, and members under unreachable owners are not reported. Field writes count as uses, so this is not an unread-field check. An unexplainable `-keepclassmembers` signature widens to all direct members of the matching classes, while ordinary `-keep` parsing still fails closed. Members reachable from assumed-external entry points keep their private helpers too (explained as `EXTERNAL_MEMBER_ENTRY`, which can under-report). Private reflection/serialization conventions are not fully proven, so review keep/consumer rules and runtime tests alongside.
+With a fresh `--graph-file`, each repository call is attributed to the method that makes it. Pass the resulting document to `reach` or `impact` with `--persistence-facts <file>`, and those calls no longer count as unresolved.
 
-## Development and verification
+</details>
 
-To block **all newly introduced diagnostics** in a PR, follow the [PR gate guide](docs/PR-CHECK.md). The released `Scripts/check-pr.py` reads the base commit's baseline and also checks untouched files. `--since` is a changed-files filter, so it differs from the PR gate, which must catch the blast radius of a caller deletion. Measurements on public samples (Hilt/Compose/KSP), and the limits that remain, are in the [public validation record](docs/PUBLIC-VALIDATION.md).
+<details>
+<summary><code>routes --role client</code>: Retrofit, Spring clients, <code>java.net.URL</code> and your own wrappers</summary>
 
-The following development checks require a source checkout and JDK 17+.
+- **Retrofit:** verb annotations in Kotlin and Java, including `@HTTP`. Base URLs are followed through local values, properties, functions, Dagger/Hilt `@Provides` and Koin, then joined by the RFC 3986 rules OkHttp uses. The templates [match requests recorded from Retrofit 2.12.0](experiments/phase4-retrofit/README.md).
+- **Spring:** `RestTemplate`, `RestClient`, `WebClient` and `@HttpExchange` interfaces. See [Spring HTTP clients](docs/SPRING-CLIENTS.md).
+- **Wrappers:** declare your own HTTP helpers in an isthmus `http-wrappers` v1 file and pass it with `--wrappers`. Only entries with `"language": "kotlin"` are used.
+- **Kept dynamic:** `@Url`, `@Path(encoded = true)`, and constants the scanned sources do not prove, such as one declared separately for each build flavor.
+- **Unresolved base URL:** the fact keeps `pathAnchor: base` and a `baseRef` that you can link in an isthmus workspace (`match.baseRefs`). `unresolved-base-url:` counts them.
+- **Interceptors that rewrite URLs** drop the base only for the Retrofit instances proven to use them. If a rewrite cannot be tied to a client, every base is dropped. Both cases appear as `url-rewrite-interceptors:`.
+- **Other clients**, such as direct OkHttp calls or Ktor, are counted as limitations.
+
+Literal URLs lose their user info, query and fragment, and segments that look like secrets or webhooks are masked. Test sources are left out unless you pass `--include-tests`. With `--graph-file`, a Retrofit fact points at the interface method that declares the annotation, so `impact` finds every caller. `missing-route-usrs:` counts the facts left without a JVM id. The full rules are in the [0.18.0 changelog](CHANGELOG.md).
+
+</details>
+
+<details>
+<summary><code>routes --role server</code>: Spring MVC and WebFlux</summary>
+
+Each handler mapping becomes one `route-decl` fact: `@RequestMapping` and its shortcuts, `@HttpExchange` on controllers, custom meta-annotations, inherited mappings, and context paths from the default profile in your repository. With a fresh `--graph-file`, annotation values come from the bytecode, where the compiler has already folded constants.
+
+Functional routers, other profiles and routes the framework adds itself (`/error`, actuator, static resources) are reported as limitations. In the [recorded comparison](docs/SPRING-ROUTES.md) with Spring's own actuator, precision was 100% on three public Spring Boot apps and two synthetic ones.
+
+</details>
+
+<details>
+<summary><code>impact --format language-traversal</code> and <code>reach</code>: documents for <code>isthmus trace</code></summary>
+
+One pass covers many roots. For each declaration, the document records every root that reaches it, a shortest path, the strength of the evidence (`direct`, `bound`, `candidate`) and the calls that could not be resolved.
+
+- `--dispatch direct|bound|candidates|all` chooses which edges to follow. The default is `candidates`, which does not fan out into every lambda that matches a `FunctionN` or SAM type.
+- Test sources are a separate program and are left out unless you pass `--include-tests`.
+- `revision` is `--revision`, then the label saved in the snapshot, then Git `HEAD`, but only when the project directory has no uncommitted or untracked files. Otherwise it is omitted.
+- `graphRevision` is a hash of the graph content, so forward and reverse documents from one snapshot agree.
+
+Callback handling, class hops and the other rules are in [change impact](docs/IMPACT.md#isthmus-trace용-순회-문서-language-traversal-v1).
+
+</details>
+
+<details>
+<summary><code>--external-retentions</code>: keep handlers that Dart or JavaScript calls</summary>
+
+`isthmus retentions --for kartograph` (isthmus 0.8.0+) lists the native handlers that Dart or JavaScript calls. Pass that file to `dead`, `query` or `snapshot` with `--external-retentions <file>`, together with the usual inputs.
+
+- Every JVM id must exist in the graph. A malformed or unmatched document fails as a whole instead of being applied in part.
+- The called member and its enclosing types are retained. Sibling methods are not.
+- `dead --explain` shows `EXTERNAL_BRIDGE` with the Dart or JavaScript caller, channel and method.
+- Optional provenance (wire version 1) travels with the graph through snapshots, merges and reports, and adds caveats when the source is stale or unsupported. It does not prove that the source facts are complete or current.
+- The file must be a regular file, not a symbolic link, of at most 16 MiB. Provenance is limited to 1 MiB, 256 source headers, 4,096 limitations and 64 levels of nesting. Write the file completely before you pass it.
+
+</details>
+
+## Read results safely
+
+A finding, including `unreachable`, is a fact about the inputs you supplied. **kartograph never says that code is safe to delete.** Reflection, JNI, dynamic registration, a missing variant or classpath, and stale build output can all change the answer. Before you edit, read the evidence (`why` or `dead --explain`), the runtime paths and that variant's tests.
+
+- [Limitations](docs/LIMITATIONS.md) describes what the graph cannot see.
+- [SECURITY.md](SECURITY.md) explains how local inputs are handled and what to review before you publish a report.
+
+<details>
+<summary>How runtime behavior and optional evidence are handled</summary>
+
+- **Reflection and class loading:** values are tracked within bounds, through methods, static helpers, and private or final instance helpers. [Five executed samples](https://github.com/ictechgy/kartograph/blob/b7bcc1570d1adc851abf77be9f728f186ada1b9b/experiments/runtime-returns/README.md) recovered three paths that were missed before. Overridable methods and unknown receivers stay unresolved. This does not establish that kartograph is more accurate or faster than other tools.
+- **Calls through library types** link to every possible override in the class hierarchy. Narrowing them is still an experiment.
+- **Services:** `META-INF/services` entries in class directories and `--service-resources` keep their providers.
+- **Call lines:** direct calls in `query` carry the caller's file and line. Bytecode has no columns. Older snapshots report that this evidence is missing.
+- **[Compiler collectors](docs/COMPILER-EVIDENCE.md)** (optional, built separately) add constant references, selected Dagger bindings and source uses. They also support [enum expansion candidates](docs/IMPACT.md#opt-in-enum-expansion-candidates): places where a new enum constant may fall into an existing default branch.
+- **[Processor attribution](docs/PROCESSOR-GENERATION.md)** (optional) records which annotation processor generated a file. It does not change reachability.
+- **Android inputs:** [callbacks](docs/ANDROID-CALLBACK-INPUTS.md) and [layout resources](docs/ANDROID-RESOURCE-IMPACT.md) each have their own coverage limits.
+- **[Index cache](docs/INDEX-CACHE.md)** (optional) reuses unchanged class facts. Current inputs are still checked on every capture.
+
+</details>
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Change impact](docs/IMPACT.md) | Capture, Git comparison, JSON contract and traversal |
+| [MCP](docs/MCP.md) | Connecting a coding agent to a saved graph |
+| [PR gate](docs/PR-CHECK.md) and [adoption](docs/PHASE3-ADOPTION.md) | Baselines, suppression, reports and CI |
+| [Agent contract](docs/PHASE4-AGENT.md) | `query` output, bridge facts and the agent skill |
+| [Limitations](docs/LIMITATIONS.md) | What the analysis cannot see |
+| [Public validation](docs/PUBLIC-VALIDATION.md), [retention](docs/PHASE2-VALIDATION.md) and [architecture](docs/PHASE5-VALIDATION.md) checks | Measured results on public samples and fixtures |
+| [Why bytecode and Kotlin metadata](docs/DECISION-truth-source.md), [research](docs/RESEARCH.md) | The experiments and sources behind the design |
+| [Product scope](docs/PRD.md), [plan](docs/PLAN.md) | What kartograph will and will not do |
+
+Most documents under `docs/` are in Korean.
+
+## Development
+
+You need a source checkout and JDK 17 or later. [CONTRIBUTING.md](CONTRIBUTING.md) explains the workflow.
 
 ```bash
 ./gradlew test
 ./gradlew :koverVerify
-./gradlew :cli:installDist
+./gradlew :cli:installDist   # cli/build/install/kartograph/bin/kartograph
 Scripts/verify-cli-contract.sh
+```
+
+<details>
+<summary>All verification scripts</summary>
+
+```bash
 Scripts/verify-fixture-corpus.sh
 Scripts/verify-gradle-plugin-fixture.sh
 Scripts/verify-agent-surface.sh
 python3 -m unittest discover -s Scripts/tests -v
 python3 Scripts/verify-runtime-corpus.py # 13 Java/Kotlin cases; JDK 17
 python3 Scripts/verify-runtime-contracts.py # 6 differential cases; SDK Build Tools 35.0.0
-python3 experiments/compiler-references/run.py # source checkout only; JDK 17
-python3 experiments/dagger-bindings/run.py # source checkout only; JDK 17
-python3 experiments/callgraph-precision/run.py # source checkout only; JDK 17
+python3 experiments/compiler-references/run.py # JDK 17
+python3 experiments/dagger-bindings/run.py # JDK 17
+python3 experiments/callgraph-precision/run.py # JDK 17
 Scripts/verify-release-readiness.sh # two clean builds, never publishes
 ```
 
-## Interpreting results safely
-
-A finding, including `unreachable`, is a fact about the input graph you supplied. **It never says any code is safe to delete.** Reflection, JNI, dynamic registration, missing variants or classpaths, and stale build outputs can all change the result. Before changing code, review `--explain`, the runtime paths, and that variant's tests. The full boundaries are in [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md). How local inputs are handled, and what to review before publishing reports, is in [`SECURITY.md`](SECURITY.md).
-
-`dead` reports a fixed scope. It lists unreachable types (classes, interfaces, objects, enums, and annotation classes other than SOURCE-retention annotations, whose uses class files do not record) and non-private top-level functions of Kotlin file facades; inline functions, property accessors, compile-time constants, native methods, launcher `main`, and synthesized declarations are excluded. `--include-private-members` adds private members of reachable classes and private top-level functions. Unused public, protected, or internal members of a reachable class are never reported. Owners of compile-time constants stay retained, except that a `private` constant does not keep a class when nothing in the scope that can read it (its nest, or its Kotlin file) is reachable. Classes retained by manifest, XML layout, service registration, generated-code, dependency-injection, serialization, or runtime-entry evidence (for example a class with only an `@Inject` constructor, an `@Expose` DTO, a Room `@TypeConverter` class, or a class with JUnit `@Test` or Retrofit methods) are roots together with all their direct members, so neither they nor those members, private ones included, are reported. The `INLINE_CONSTANT_REFERENCES`, `FRAMEWORK_ANNOTATION_OWNERS` and `SOURCE_RETENTION_ANNOTATIONS` limitations state the constant and annotation cases in every report.
-
-| Document | Contents |
-|---|---|
-| [`docs/PRD.md`](docs/PRD.md) | What, for whom, how far, and what it will not do |
-| [`docs/PLAN.md`](docs/PLAN.md) | Staged plan. Phase 0 is a **source-decision experiment**, not code |
-| [`docs/PHASE3-ADOPTION.md`](docs/PHASE3-ADOPTION.md) | Baseline, `--since`, machine reports, and the Gradle adoption contract |
-| [`docs/PHASE4-AGENT.md`](docs/PHASE4-AGENT.md) | Query, measured limitations, bridge-facts, and the agent skill contract |
-| [`docs/PHASE5-VALIDATION.md`](docs/PHASE5-VALIDATION.md) | Cycles, layer rules, Martin metrics, self-analysis, and performance evidence |
-| [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | Analysis boundaries and safe reading of findings |
-| [`docs/RESEARCH.md`](docs/RESEARCH.md) | Confirmed facts, unconfirmed claims, and sources |
+</details>
 
 ## License
 
-kartograph is MIT licensed. Copyright and license texts of the dependencies bundled in distributions ship together in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/).
+kartograph is [MIT licensed](LICENSE). Copyright and license texts of bundled dependencies are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/).
 
-## External bridge evidence
-
-`dead --external-retentions <file>` reads v0 documents from isthmus 0.8.0+
-`retentions --for kartograph`. Every actual JVM node ID must exist in the indexed graph; malformed
-or unmatched input fails without partial application. The called member's containing-type chain is retained. The normal opt-in private-member
-entry policy still applies; the owner expansion itself does not select sibling methods. `dead --explain` shows EXTERNAL_BRIDGE with the
-original Dart/JS caller locations, channel, method and omitted caller count. Supply the normal
-required dead arguments as well.
-
-Optional document-level `provenance` (wire version 1) preserves the original source headers and
-join limitations independently of the matched JVM roots. `dead`, `dead --explain`, live `query`,
-saved-query/MCP results and all dead report formats display bounded context caveats. A stale or
-unsupported context does not remove matching roots. Legacy or empty source metadata remains
-unavailable context; it does not mean complete coverage. Nonempty unmatched identifiers still
-fail the entire analysis, with caveats and no partial findings. Zero-retention documents retain
-all document context.
-
-Source and limitation arrays retain their original order and duplicate entries; canonicalization
-sorts object keys only. Absent source metadata remains distinct from an explicitly empty source
-array in saved context.
-
-`query` and `snapshot` also accept one `--external-retentions <file>`. Snapshot capture fingerprints
-the document and reads it inside the capture checks. Plain/compact snapshots preserve the admitted
-context as canonical raw document strings and validate it again when loading. Snapshot merge keeps
-contexts even if no matched node remains, and never rebases original cross-language projects or
-caller paths. These observations remain separate from compiler build-witness provenance. They do
-not establish freshness, source/index completeness or permission to delete code.
-
-The provenance envelope uses a bounded portable JSON profile: at most 1 MiB canonical UTF-8,
-256 source headers, 4,096 limitations and 64 nested containers. Duplicate keys, invalid Unicode,
-fraction/exponent numeric tokens, negative zero and integers outside the JavaScript safe range
-are rejected before version dispatch. Unknown positive envelope versions remain opaque and
-unsupported after the same admission checks. Source timestamps use real Gregorian dates with
-case-insensitive T/Z, hours and offset hours 00–23, minutes 00–59, seconds 00–59 and preserved
-fraction digits; leap seconds are unsupported. The CLI reads at most 16 MiB from a regular,
-non-symlink document with before/after identity checks. JDK file APIs do not provide a portable
-nonblocking open, so these checks do not claim atomic protection against hostile concurrent
-replacement by a special file. Supply a completed, stable input.
-
-This addition is included in 0.22.0 and is absent from the 0.21.0 tag. It changes the public JVM constructor
-and generated `copy`/default-call signatures of `QuerySnapshot`; clients compiled against an
-earlier `QuerySnapshot` must be rebuilt together with the updated export library. Source-level
-default arguments and existing snapshot wire versions remain compatible. The existing
-`ExternalRetentionCodec.parse(String)` and `AdoptionReporter.render` JVM entry points are retained.
-This public shape uses the published pre-1.0 minor version 0.22.0.
-
-`bridges --rn-events [--target react-native]` exports explicit
-`getJSModule(...RCTDeviceEventEmitter::class.java).emit(...)` calls (Java `.class` is also supported)
-in a separate v2 `react-native-event` document. `--graph-file` can attach actual JVM identities.
-Capture snapshots with `snapshot --include-paths` so bridge source paths can match indexed methods.
-Expo/codegen events and emitter variables/wrappers are not resolved. This flag is separate from
-Flutter `--events` and `--messages`. Both extensions are available from 0.11.0. In 0.13.0, bridge `generatedAt` records extraction time and optional `sourceModifiedAt` separately records observed source mtime; neither proves compiler freshness.
-
-`schema --project <dir> [--format json] [--graph-file <snapshot>] [--jpa-naming <profile>]` (available from 0.17.0) emits a
-`bridge-facts` document with `"target": "persistence"` for isthmus. It scans Kotlin and Java sources for
-Room annotations (`@Entity`, `@DatabaseView`, `@Query`, `@ColumnInfo`, `@ForeignKey`, and the
-DAO operation annotations), JDBC call arguments when a `java.sql`/`javax.sql` import gates the
-file, Spring JDBC calls on receivers declared as `JdbcTemplate`/`NamedParameterJdbcTemplate`/`JdbcClient`
-(and their `*Operations` interfaces), Exposed `Table` objects and DSL receivers, jOOQ plain-SQL calls,
-SQL-shaped string literals, and SQLDelight `.sq`/`.sqm` files. Other frameworks (Ktorm, jdbi, Criteria
-string paths) are not claimed. Dynamic or unresolved evidence stays visible as `dynamic` facts and measured
-limitations; an empty scan emits `"target": null`. `--graph-file` attaches JVM symbol identities only when the
-snapshot is fresh.
-
-JPA and Spring Data (unreleased): entity mappings (`@Table(name, schema)`, `@Column`, `@JoinColumn(s)`,
-`@JoinTable`, `@Embedded`/`@Embeddable` with `@AttributeOverride(s)`, the three inheritance strategies with
-`@DiscriminatorColumn` and `@PrimaryKeyJoinColumn`, `@ElementCollection`/`@CollectionTable`/`@OrderColumn`,
-`@Transient`, `@MappedSuperclass`, Java getter property access) become table and column facts under the
-Hibernate naming strategy detected from build and configuration files: Spring Boot 3 (Hibernate 6
-`CamelCaseToUnderscoresNamingStrategy` + `SpringImplicitNamingStrategy`), Spring Boot 4 (Hibernate 7
-`PhysicalNamingStrategySnakeCaseImpl`, which also splits before digits and leaves quoted names alone), or plain
-Hibernate 6/7 defaults. `--jpa-naming spring-boot-3|spring-boot-4|hibernate-6|hibernate-7` fixes the profile.
-When the version is unknown, only names that differ across the candidate profiles become dynamic; a custom
-strategy (settings value, strategy class or `@Bean`) or globally quoted identifiers leave every JPA name dynamic.
-The rules are checked against real Hibernate 6 and 7 schema export in `fixtures/jpa-naming/vectors.json`
-([experiment](experiments/jpa-persistence/README.md)). Spring Data repositories (including generic base
-interfaces) contribute derived query names (Spring Data `PartTree` property paths), `@Query` JPQL (entity and
-alias paths resolved to tables and columns), native `@Query` SQL, named queries and inherited CRUD methods;
-`EntityManager` `createQuery`/`createNativeQuery`/`createNamedQuery`/`find` calls are read too. With
-`--graph-file`, every repository call site becomes facts located at the call and owned by the calling method's
-JVM id — the only identity a handler's forward `reach` is guaranteed to contain, because inherited CRUD methods
-have no project node. Pass that document to `reach`/`impact --format language-traversal` with
-`--persistence-facts <file>`: calls to inherited Spring Data repository methods that it attributes to the calling
-method at the call line are then not counted in `unresolvedCalls` (`persistence-modeled-calls:` reports how many).
-Unmodelled mappings, unresolved query paths and non-JPA repositories are counted as limitations instead of guessed.
-
-`routes --role client --project <dir> [--wrappers <http-wrappers.json>] [--include-tests] [--service <name>] [<source-root>...]`
-(unreleased) emits a `bridge-facts` document with `"target": "http"` and `"roles": ["client"]` for the
-isthmus http domain. Each `route-call` fact carries the HTTP method (or `methodDynamic`), the canonical
-path template (or a `dynamic` fact with a proven `channelPrefix`), `pathAnchor`, and the location of the
-call expression. It recognizes calls of wrappers declared in an isthmus `http-wrappers` v1 file (only
-`"language": "kotlin"` entries), `java.net.URL` requests opened in the same function with a provable path
-and method, and Retrofit verb annotations in Kotlin and Java (named elements, `@HTTP`, fully qualified
-`@retrofit2.http.*`). Retrofit paths follow RFC 3986 resolution as OkHttp applies it: `/x` is root, `x` is relative
-to the base URL, and `.`/`..` segments are removed; `@Url`, `@Path(encoded = true)`, a `..` above an unknown base
-path, and constants whose value the scanned sources do not prove (declared outside the project or the given source roots,
-computed, or declared once per build flavor) stay dynamic. The templates agree with the requests Retrofit 2.12.0
-sent to OkHttp MockWebServer for a synthetic service corpus
-([experiments/phase4-retrofit](experiments/phase4-retrofit/README.md)). String resolution covers literals,
-constants of any scanned file (Kotlin `const val` and top-level `val`, Java `static final String` and interface fields)
-chosen in language scope order, Kotlin templates whose interpolation fills a whole segment,
-and query tails (a literal `?`, or a trailing local proven to start with `?`). Literal URLs lose userinfo, query and fragment, and high-entropy
-or webhook segments are masked. Test source sets are excluded unless `--include-tests` marks those facts
-`testSource`. Other clients (OkHttp, Ktor, …), stale wrapper declarations, and undeclared sinks surface as
-limitations instead of guessed facts.
-Retrofit base URLs are joined by following where each service interface is created: `Retrofit.Builder()…baseUrl(x)…build()
-.create(Api::class.java)` (also `Api.class`, `create<Api>()`, and `Class<T>`/reified creator functions), through local `val`s,
-properties (`= …`, `by lazy`, getters, every assignment of a `var`/Java field), function bodies, Dagger/Hilt `@Provides`
-providers matched by qualifier (`@Inject` constructors and fields, `@Provides` parameters) and Koin `single`/`factory` with
-`get()`. A base that resolves to a literal (string, template, same-file or cross-file constant, read-only property, `HttpUrl`
-wrapper, or an in-repo `buildConfigField` literal of the nearest module) gives `authority` and a `root` template composed by
-the RFC 3986 rules above (`users/{id}` + `https://h/v1/` → `/v1/users/{}`; `/x` stays `/x`); several bases give one fact each.
-Otherwise the fact keeps `pathAnchor: base` and carries `baseRef` — the source-qualified id (`kt:<pkg>.<Type>.<member>`) of the
-declaration holding the Retrofit instance — for workspace links `match.baseRefs`, and `unresolved-base-url:` counts those
-services. Runtime values and ambiguous DI bindings never yield an authority. Test-source `create` calls are ignored.
-OkHttp request rewrites (`url-rewrite-interceptors:`) drop the base only of the Retrofit instances whose client provably carries
-them: each URL-rewriting interceptor (class, object, lambda, anonymous object) is followed to the `addInterceptor`/
-`addNetworkInterceptor` call it reaches, and each Retrofit `client(…)`/`callFactory(…)` to its OkHttpClient (builder chains,
-`newBuilder()` copies, local builders, `@Provides`, Koin). Authenticators and event listeners not proven to keep the URL, and custom
-`Call.Factory` implementations, count as rewrites. Such an instance gets its own limitation, with a client-side `limitationScopes`
-entry bounding its hidden requests when every rewrite provably changes only scheme/host/port. If any rewrite or any client with a
-resolved base cannot be bound (interceptor lists, builders passed around, unattached rewrites), every base is dropped as before.
-With `--graph-file`, a Retrofit fact's `symbol.usr` is the service interface method that declares the annotation
-(for an inherited method, the super-interface that declares it). Call sites invoke that method, so reverse traversal
-(`impact --format language-traversal --roots-from`) reaches every caller, including calls through a sub-interface.
-Facts left without a JVM identity are counted by `missing-route-usrs:`, which names a snapshot/routes
-`--project` root mismatch when the source paths show one.
-Spring server-to-server calls are recognized too: `RestTemplate` request methods (`getForObject`, `exchange`, ...), `RestClient`
-and `WebClient` `get()`/`post()`/.../`method(...)` followed by `.uri(...)` (template strings, `UriComponentsBuilder` chains, `URI`
-values, builder lambdas), on a receiver proven to be such a client, and `@HttpExchange` interface methods (one fact per method,
-`symbol.usr` = the interface method). Base URLs follow builder chains (`baseUrl`, `RestTemplateBuilder.rootUri`,
-`DefaultUriBuilderFactory`), `@Bean` methods chosen by type, `@Qualifier`, `@Primary` or name, and `@Value("${key}")` properties
-from the in-repo default profile, and are joined the way Spring does it — string concatenation with `//` collapsed for
-`UriBuilderFactory` (`/api` + `users` is `/apiusers`), root only for `/`-prefixed templates with `rootUri` — verified against Spring
-Framework 6.2.19 / Boot 3.5.16 sources and an execution oracle (32 of 32 calls match). Unresolved bases keep `pathAnchor: base` with a
-`baseRef` (the `@Bean` method, property or field supplying the client) and are counted by `unresolved-base-url:`; facts carry no
-`service`, so link server members by `match.hosts` or `match.baseRefs`. Details, source citations and the two-service isthmus trace
-are in [Spring HTTP clients](docs/SPRING-CLIENTS.md).
-
-`routes --role server --project <dir> [--graph-file <snapshot> [--input-bindings <file>]] [--service <name>] [--include-tests] [<source-root>...]`
-(unreleased) emits `"roles": ["server"]` and `"dispatch": "specificity"` with one `route-decl` fact per Spring MVC or
-WebFlux handler mapping: `@RequestMapping`, `@GetMapping`…`@PatchMapping`, `@HttpExchange`/`@GetExchange`… on
-`@Controller` classes, custom annotations meta-annotated with them (`@AliasFor`), mappings inherited from interfaces and
-superclasses, class × method paths, and `ANY` for method-less mappings. With a fresh `--graph-file` the snapshot's class
-roots supply the annotation values (constants already folded by the compiler) and `symbol.usr` is the handler's JVM id,
-the same id space as `impact`/`reach`; sources always supply the annotation location. The in-repo default profile supplies
-`server.servlet.context-path` / `spring.webflux.base-path` and `${key:default}` placeholders (`configDefault` when only the
-default applies). Facts carry `trailingSlash` (`strict` for Spring Boot 3+, `optional` for Boot 2, omitted when unknown),
-`narrowed`, `paramConstraints` for regex path variables, and catch-all prefix expansion for `/**` and `{*path}`. Unresolved
-paths stay `dynamic`; places Spring matches with an empty value (a trailing `*`, a partial-segment variable) also emit
-empty-value variant facts. Functional routers, framework-provided routes (`/error`, actuator, static resources, ...), other
-profiles and unresolved prefixes are reported as server-side limitations; providers whose requests can be bounded carry
-isthmus http `limitationScopes` (for example `/error` for every method, static resources for `GET`/`HEAD` only), so calls
-outside them stay error-judgeable. Rules, Spring sources and the actuator oracle
-results (100% precision on three public Spring Boot apps and two synthetic MVC/WebFlux apps) are in
-[Spring server routes](docs/SPRING-ROUTES.md).
-
-`impact --format language-traversal` (reverse) and `reach` (forward) (unreleased) emit an isthmus
-`language-traversal` v1 document for `trace`: one pass over many roots, with every root that reaches each
-declaration, a shortest-path witness, per-root lower-bound `evidence` (`direct`, `bound`, `candidate`) and
-`unresolvedCalls`. Lambda and anonymous-class bodies belong to their enclosing declaration through captured
-`EnclosingMethod` facts, so `FunctionN`/SAM `invoke` fan-out is not followed by default
-(`--dispatch direct|bound|candidates|all`, default `candidates`). `revision` is `--revision <rev>` when given,
-else the snapshot's revision label, else the git `HEAD` only when the project directory has no uncommitted or
-untracked changes (omitted otherwise, so isthmus never treats an analysis of edited sources as current).
-`graphRevision` is `sha256:` over the graph content — node ids and kinds, edges with their kinds and origins,
-evidence tiers and lexical enclosures, locations excluded — so reverse and forward documents from one snapshot agree.
-Roots and `--revision` containing control characters (C0, DEL, C1, U+2028, U+2029) are rejected with exit 64 because
-isthmus rejects such ids. Functions that invoke or forward a lambda argument (for example a UI section running an
-`onClick` callback) are linked to the lambda body as `callback` evidence (`bound` when every invocation is inside the
-project, `candidate` when the value reaches library code or escapes) and are listed only for that call context, never
-expanded to their other callers. Test-source declarations (`src/test`, `src/androidTest`, ...) are a separate program:
-they are not traversed by default, so bound dispatch counts production implementations only (`--include-tests` restores
-them). Snapshot inputs are verified like `routes` (`--input-bindings` for inputs outside the project). The default
-`impact` output is unchanged. See
-[change impact](docs/IMPACT.md#isthmus-trace용-순회-문서-language-traversal-v1).
+The name is **K**otlin + cartograph. [cartograph](https://github.com/ictechgy/cartograph), its sister project, does the same for Swift.
