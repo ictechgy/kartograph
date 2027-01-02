@@ -12,8 +12,8 @@ kartograph reads the class files your build already produces, together with Kotl
 
 ```bash
 # Install the CLI (needs JDK 17+)
-curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/kartograph-0.28.0.zip
-unzip -q kartograph-0.28.0.zip && export PATH="$PWD/kartograph-0.28.0/bin:$PATH"
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.29.0/kartograph-0.29.0.zip
+unzip -q kartograph-0.29.0.zip && export PATH="$PWD/kartograph-0.29.0/bin:$PATH"
 
 # In your project: build, capture the compiled classes, then ask about a class you plan to change
 ./gradlew classes
@@ -62,7 +62,7 @@ npx isthmus-cli try ./server ./android-app   # runs kartograph for directories t
 Download `kartograph-<version>.zip` or `.tar` from [GitHub Releases](https://github.com/ictechgy/kartograph/releases), check it against `SHA256SUMS`, unpack it and run `bin/kartograph`. Releases also include CycloneDX runtime SBOMs. Detached signatures are not published.
 
 ```bash
-curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/SHA256SUMS
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.29.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS --ignore-missing   # on Linux: sha256sum -c SHA256SUMS --ignore-missing
 ```
 
@@ -70,11 +70,11 @@ shasum -a 256 -c SHA256SUMS --ignore-missing   # on Linux: sha256sum -c SHA256SU
 
 ```kotlin
 plugins {
-    id("io.github.ictechgy.kartograph") version "0.28.0"
+    id("io.github.ictechgy.kartograph") version "0.29.0"
 }
 ```
 
-The install example pins [0.28.0 on the Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.28.0). The Portal and GitHub Releases publish separately, so check both when you upgrade.
+The install example pins [0.29.0 on the Plugin Portal](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.29.0). The Portal and GitHub Releases publish separately, so check both when you upgrade.
 
 Use the same version of the CLI, the plugin, the optional compiler collectors and any kartograph library.
 
