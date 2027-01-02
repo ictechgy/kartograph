@@ -12,8 +12,8 @@ kartograph는 빌드가 이미 만들어 둔 class 파일에 Kotlin metadata, An
 
 ```bash
 # CLI 설치 (JDK 17 이상 필요)
-curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/kartograph-0.28.0.zip
-unzip -q kartograph-0.28.0.zip && export PATH="$PWD/kartograph-0.28.0/bin:$PATH"
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.29.0/kartograph-0.29.0.zip
+unzip -q kartograph-0.29.0.zip && export PATH="$PWD/kartograph-0.29.0/bin:$PATH"
 
 # 내 프로젝트에서: 빌드하고, 컴파일된 class를 캡처한 뒤, 고치려는 class를 묻는다
 ./gradlew classes
@@ -62,7 +62,7 @@ npm 패키지 이름은 `isthmus-cli`다. `npx isthmus`는 관계없는 패키�
 [GitHub Releases](https://github.com/ictechgy/kartograph/releases)에서 `kartograph-<version>.zip`이나 `.tar`를 받아 `SHA256SUMS`와 대조하고, 압축을 푼 뒤 `bin/kartograph`를 실행한다. release에는 CycloneDX runtime SBOM도 들어 있다. 별도 서명은 배포하지 않는다.
 
 ```bash
-curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.28.0/SHA256SUMS
+curl -fLO https://github.com/ictechgy/kartograph/releases/download/v0.29.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS --ignore-missing   # Linux: sha256sum -c SHA256SUMS --ignore-missing
 ```
 
@@ -70,11 +70,11 @@ shasum -a 256 -c SHA256SUMS --ignore-missing   # Linux: sha256sum -c SHA256SUMS 
 
 ```kotlin
 plugins {
-    id("io.github.ictechgy.kartograph") version "0.28.0"
+    id("io.github.ictechgy.kartograph") version "0.29.0"
 }
 ```
 
-설치 예제는 [Plugin Portal 0.28.0](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.28.0)을 쓴다. Portal과 GitHub Releases는 따로 공개되므로 버전을 올릴 때는 양쪽을 모두 확인한다.
+설치 예제는 [Plugin Portal 0.29.0](https://plugins.gradle.org/plugin/io.github.ictechgy.kartograph/0.29.0)을 쓴다. Portal과 GitHub Releases는 따로 공개되므로 버전을 올릴 때는 양쪽을 모두 확인한다.
 
 CLI, plugin, 선택 사항인 compiler collector, kartograph 라이브러리는 모두 같은 버전으로 맞춘다.
 

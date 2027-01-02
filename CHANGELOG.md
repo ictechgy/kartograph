@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2027-01-02
+
+### Changed
+
+- Align `kartograph mcp` protocol negotiation to the 9-tool common MCP v1 standard (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` with `2025-11-25` fallback).
+
 ## [0.28.0] - 2027-01-01
 
 ### Added
@@ -1703,7 +1709,8 @@ before/current snapshot을 다시 캡처한다. 기존 impact JSON/API는 유지
 - `bridge-facts`의 프로젝트와 위치를 상대경로로 제한하고 사용되지 않는 빈 test-support module을 제거했다.
 - 배포본에 내장된 ASM과 Kotlin/JetBrains runtime dependency의 제3자 라이선스를 함께 제공한다.
 
-[Unreleased]: https://github.com/ictechgy/kartograph/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/ictechgy/kartograph/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/ictechgy/kartograph/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ictechgy/kartograph/compare/v0.27.2...v0.28.0
 [0.27.2]: https://github.com/ictechgy/kartograph/compare/v0.27.1...v0.27.2
 [0.27.1]: https://github.com/ictechgy/kartograph/compare/v0.27.0...v0.27.1
