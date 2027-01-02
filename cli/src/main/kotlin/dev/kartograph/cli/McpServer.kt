@@ -103,7 +103,9 @@ internal class McpServer(private val call: (String, Map<String, Any?>) -> Map<St
                                         params.keys.any { it !in setOf("protocolVersion", "capabilities", "clientInfo", "_meta") })
                                         failure(id, -32602, "Invalid initialize parameters")
                                     else {
-                                        send(result(id, mapOf("protocolVersion" to PROTOCOL,
+                                        val requested = params["protocolVersion"] as String
+                                        val negotiated = if (requested in SUPPORTED_PROTOCOLS) requested else PROTOCOL
+                                        send(result(id, mapOf("protocolVersion" to negotiated,
                                             "capabilities" to mapOf("tools" to mapOf("listChanged" to false)),
                                             "serverInfo" to mapOf("name" to "kartograph", "version" to KartographVersion.current),
                                             "instructions" to "Captured bytecode and metadata only. Call freshness before trusting live inputs. Restart to load new snapshots. Unknowns do not authorize safe deletion or skipped tests. One tool call at a time; cancellation suppresses responses but may not stop computation.")))
@@ -182,6 +184,7 @@ internal class McpServer(private val call: (String, Map<String, Any?>) -> Map<St
 
     companion object {
         const val PROTOCOL = "2025-11-25"
+        val SUPPORTED_PROTOCOLS = setOf("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
         const val MAX_REQUEST = 256 * 1024
         const val MAX_RESPONSE = 1024 * 1024
         private fun validId(id: Any?) = id is String || id is Long || id is BigInteger
